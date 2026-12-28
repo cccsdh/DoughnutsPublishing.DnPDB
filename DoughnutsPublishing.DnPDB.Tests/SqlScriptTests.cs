@@ -1,0 +1,89 @@
+using System.Globalization;
+using System.Text;
+using DoughnutsPublishing.DnPDB;
+
+[assembly: Parallelize(Scope = ExecutionScope.MethodLevel)]
+
+namespace DoughnutsPublishing.DnPDB.Tests;
+
+/// <summary>
+/// Runs Sql/*.sql. A line "## E011 Numeric types" starts a case with a new database. Blocks are separated by empty lines; what a
+/// statement gives follows after a line "--> ": rows with " | " between values, "count n", or "error SQLSTATE".
+/// </summary>
+[TestClass]
+public class SqlScriptTests
+{
+    private static readonly string Folder = Path.Combine(AppContext.BaseDirectory, "Sql");
+
+    public static IEnumerable<object[]> Cases()
+    {
+        foreach (var file in Directory.GetFiles(Folder, "*.sql").Order())
+            foreach (var line in File.ReadLines(file))
+                if (line.StartsWith("## ")) yield return [Path.GetFileName(file), line[3..].Trim()];
+    }
+
+    protected virtual string Memory => "Database=:memory:";
+
+    [TestMethod]
+    [DynamicData(nameof(Cases))]
+    public void Script(string file, string name)
+    {
+        var lines = File.ReadAllLines(Path.Combine(Folder, file)).SkipWhile(l => l != "## " + name).Skip(1).TakeWhile(l => !l.StartsWith("## "));
+        using var db = new DnpDbConnection(Memory);
+        db.Open();
+        var failures = new StringBuilder();
+        foreach (var block in Blocks(lines))
+        {
+            var arrow = block.FindIndex(l => l.StartsWith("-->"));
+            var sql = string.Join("\n", arrow < 0 ? block : block[..arrow]);
+            var expected = arrow < 0 ? "ok" : string.Join("\n", block[arrow..]).Replace("--> ", "").Replace("-->", "").Trim('\n');
+            var actual = Run(db, sql, expected);
+            if (actual != expected) failures.AppendLine($"{sql}\n  expected: {expected.Replace("\n", "\n            ")}\n  actual:   {actual.Replace("\n", "\n            ")}\n");
+        }
+        if (failures.Length > 0) Assert.Fail("\n" + failures);
+    }
+
+    private static IEnumerable<List<string>> Blocks(IEnumerable<string> lines)
+    {
+        var block = new List<string>();
+        foreach (var line in lines)
+        {
+            if (line.Length > 0) { block.Add(line); continue; }
+            if (block.Count > 0) yield return block;
+            block = [];
+        }
+        if (block.Count > 0) yield return block;
+    }
+
+    internal static string Run(DnpDbConnection db, string sql, string expected = "")
+    {
+        try
+        {
+            using var command = db.CreateCommand();
+            command.CommandText = sql;
+            using var r = command.ExecuteReader();
+            var rows = new List<string>();
+            do
+            {
+                while (r.Read()) rows.Add(string.Join(" | ", Enumerable.Range(0, r.FieldCount).Select(i => Text(r, i))));
+            }
+            while (r.NextResult());
+            if (expected == "ok") return "ok";
+            return expected.StartsWith("count ") ? $"count {r.RecordsAffected}" : rows.Count == 0 ? "none" : string.Join("\n", rows);
+        }
+        catch (DnpDbException ex) { return expected.StartsWith("error ") ? $"error {ex.SqlState}" : $"error {ex.SqlState} {ex.Message}"; }
+    }
+
+    internal static string Text(DnpDbDataReader r, int i) => r.GetValue(i) switch
+    {
+        DBNull => "NULL",
+        bool b => b ? "TRUE" : "FALSE",
+        byte[] b => "X'" + Convert.ToHexString(b) + "'",
+        DateOnly d => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+        TimeOnly t => t.ToString("HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture),
+        DateTime d => d.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture),
+        DateTimeOffset d => d.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFFzzz", CultureInfo.InvariantCulture),
+        IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
+        var o => o.ToString()!
+    };
+}

@@ -1,0 +1,223 @@
+namespace DoughnutsPublishing.DnPDB.Engine;
+
+/// <summary>
+/// The rows and indexes of a table in one version of the database. A row has one value more than the table has columns: its row id.
+/// Index keys are the indexed values followed by the row id.
+/// </summary>
+internal sealed class TableData
+{
+    private readonly object _token;
+    public readonly TableDef Def;
+    public readonly CowTree<long, SqlValue[], LongComparer> Rows;
+    /// <summary>One for each index of the definition; null where the row id serves.</summary>
+    public readonly CowTree<SqlValue[], long, KeyComparer>?[] Indexes;
+    public readonly SequenceState? Identity;
+    public long NextRowId;
+
+    public TableData(TableDef def, object token, SequenceState? identity)
+    {
+        _token = token;
+        Def = def;
+        Identity = identity;
+        Rows = new(token);
+        Indexes = new CowTree<SqlValue[], long, KeyComparer>?[def.Indexes.Length];
+        for (var i = 0; i < Indexes.Length; i++)
+            if (!(def.Indexes[i].Primary && def.RowIdColumn >= 0)) Indexes[i] = new(token);
+    }
+
+    private TableData(TableData other, object token, TableDef def, SequenceState? identity)
+    {
+        _token = token;
+        Def = def;
+        Identity = identity;
+        NextRowId = other.NextRowId;
+        Rows = other.Rows.Fork(token);
+        Indexes = Array.ConvertAll(other.Indexes, i => i?.Fork(token));
+    }
+
+    public bool Owned(object token) => _token == token;
+    public TableData Fork(object token) => new(this, token, Def, Identity);
+    /// <summary>The same rows under a definition that changes nothing about how they are stored.</summary>
+    public TableData Redefine(TableDef def, object token, SequenceState? identity) => new(this, token, def, identity);
+
+    private static SqlValue[] KeyOf(IndexDef index, SqlValue[] row)
+    {
+        var key = new SqlValue[index.Columns.Length + 1];
+        for (var i = 0; i < index.Columns.Length; i++) key[i] = row[index.Columns[i]];
+        key[^1] = row[^1];
+        return key;
+    }
+
+    /// <summary>Adds a row, checking unique constraints. Sets the row id in the last value.</summary>
+    public void Insert(SqlValue[] row)
+    {
+        long id;
+        if (Def.RowIdColumn >= 0)
+        {
+            id = row[Def.RowIdColumn].Bits;
+            if (Rows.TryGet(id, out _)) throw Duplicate(Def.PrimaryKey!, row);
+        }
+        else id = row[^1].IsNull ? NextRowId++ : row[^1].Bits;
+        row[^1] = SqlValue.Int(id);
+        for (var i = 0; i < Indexes.Length; i++)
+        {
+            if (Indexes[i] is not { } tree) continue;
+            var index = Def.Indexes[i];
+            var key = KeyOf(index, row);
+            if (index.Unique && !(index.NullsDistinct && HasNull(key)))
+            {
+                var c = tree.Seek(key[..^1]);
+                if (c.Next() && StartsWith(c.Key, key, key.Length - 1)) throw Duplicate(index, row);
+            }
+            tree.Set(key, id);
+        }
+        Rows.Set(id, row);
+    }
+
+    public void Delete(SqlValue[] row)
+    {
+        Rows.Remove(row[^1].Bits);
+        for (var i = 0; i < Indexes.Length; i++) Indexes[i]?.Remove(KeyOf(Def.Indexes[i], row));
+    }
+
+    /// <summary>Replaces rows as one step, so that they may exchange unique values. Pairs keep their row id unless it is the key.</summary>
+    public void Update(List<(SqlValue[] Old, SqlValue[] New)> changes)
+    {
+        var moved = Def.RowIdColumn >= 0 && changes.Exists(c => c.Old[^1].Bits != c.New[Def.RowIdColumn].Bits);
+        if (moved)
+        {
+            foreach (var (old, _) in changes) Delete(old);
+            foreach (var (_, row) in changes) Insert(row);
+            return;
+        }
+        for (var i = 0; i < Indexes.Length; i++)
+        {
+            if (Indexes[i] is not { } tree) continue;
+            var index = Def.Indexes[i];
+            List<SqlValue[]>? added = null;
+            foreach (var (old, row) in changes)
+            {
+                if (Array.TrueForAll(index.Columns, c => SqlValue.Same(old[c], row[c]))) continue;
+                tree.Remove(KeyOf(index, old));
+                (added ??= []).Add(row);
+            }
+            if (added == null) continue;
+            foreach (var row in added)
+            {
+                var key = KeyOf(index, row);
+                if (index.Unique && !(index.NullsDistinct && HasNull(key)))
+                {
+                    var c = tree.Seek(key[..^1]);
+                    if (c.Next() && StartsWith(c.Key, key, key.Length - 1)) throw Duplicate(index, row);
+                }
+                tree.Set(key, row[^1].Bits);
+            }
+        }
+        foreach (var (_, row) in changes) Rows.Set(row[^1].Bits, row);
+    }
+
+    // ---- Loading from a file: rows first, in any order and without checks, then the indexes
+
+    public void Load(SqlValue[] row) => Rows.Set(row[^1].Bits, row);
+    public void Unload(long id) => Rows.Remove(id);
+
+    public void BuildIndexes()
+    {
+        var last = Rows.Last();
+        NextRowId = Def.RowIdColumn < 0 && last.Previous() ? last.Key + 1 : 0;
+        for (var i = 0; i < Indexes.Length; i++)
+        {
+            if (Indexes[i] is not { } tree) continue;
+            // In order, which fills the nodes
+            var keys = new List<SqlValue[]>(Rows.Count);
+            var cursor = Rows.First();
+            while (cursor.Next()) keys.Add(KeyOf(Def.Indexes[i], cursor.Value));
+            keys.Sort((a, b) => default(KeyComparer).Compare(a, b));
+            foreach (var key in keys) tree.Set(key, key[^1].Bits);
+        }
+    }
+
+    public void Clear()
+    {
+        Rows.Clear();
+        foreach (var i in Indexes) i?.Clear();
+    }
+
+    private static bool HasNull(SqlValue[] key)
+    {
+        for (var i = 0; i < key.Length - 1; i++)
+            if (key[i].IsNull) return true;
+        return false;
+    }
+
+    public static bool StartsWith(SqlValue[] key, SqlValue[] prefix, int length)
+    {
+        for (var i = 0; i < length; i++)
+            if (!SqlValue.Same(key[i], prefix[i])) return false;
+        return true;
+    }
+
+    private DnpDbException Duplicate(IndexDef index, SqlValue[] row)
+    {
+        var values = string.Join(", ", index.Columns.Select(c => row[c].ToString() is { Length: > 60 } s ? s[..60] + "..." : row[c].ToString()));
+        var what = index.Primary ? "primary key" : index.Constraint ? "unique constraint" : "unique index";
+        return Err.Make("23505", $"Duplicate value ({values}) for {what} \"{index.Name}\" of table \"{Def.Name}\".");
+    }
+}
+
+/// <summary>One version of the whole database.</summary>
+internal sealed class Root
+{
+    private readonly object _token = new();
+    private readonly TableData?[] _tables;
+    public Catalog Catalog { get; private set; }
+    /// <summary>Row changes for the log file; null for a database in memory.</summary>
+    public List<(int Table, SqlValue[] Row, bool Deleted)>? Log { get; }
+    /// <summary>Whether a table was emptied without logging its rows.</summary>
+    public bool Truncated;
+
+    private Root(Catalog catalog, TableData?[] tables, List<(int, SqlValue[], bool)>? log)
+    {
+        Catalog = catalog;
+        _tables = tables;
+        Log = log;
+    }
+
+    public static Root Empty => new(Catalog.Empty, [], null);
+
+    /// <summary>A copy that can be changed while others read this one.</summary>
+    public Root Fork(List<(int, SqlValue[], bool)>? log) => new(Catalog, (TableData?[])_tables.Clone(), log) { Truncated = Truncated && log != null };
+
+    public TableData Table(int id) => _tables[id] ?? throw Err.Internal($"Table {id} is gone.");
+
+    public TableData TableForWrite(int id)
+    {
+        var t = Table(id);
+        if (!t.Owned(_token)) _tables[id] = t = t.Fork(_token);
+        return t;
+    }
+
+    /// <summary>A copy with other tables, for DDL. This root keeps the old ones.</summary>
+    public Root WithTable(Catalog catalog, TableDef def, Func<object, TableData?> make)
+    {
+        var tables = _tables;
+        Array.Resize(ref tables, Math.Max(tables.Length, def.Id + 1));
+        if (ReferenceEquals(tables, _tables)) tables = (TableData?[])tables.Clone();
+        var r = new Root(catalog, tables, Log);
+        tables[def.Id] = make(r._token);
+        return r;
+    }
+
+    public Root WithCatalog(Catalog catalog) => new(catalog, (TableData?[])_tables.Clone(), Log);
+
+    /// <summary>An independent database with the same content. Only the sequences have to be copied.</summary>
+    public Root Clone()
+    {
+        var catalog = Catalog;
+        foreach (var s in Catalog.Sequences) catalog = catalog.With(s.Schema, s.Name, s with { State = s.State.Copy() });
+        var r = new Root(catalog, (TableData?[])_tables.Clone(), null);
+        for (var i = 0; i < r._tables.Length; i++)
+            if (r._tables[i] is { Identity: { } identity } t) r._tables[i] = t.Redefine(t.Def, r._token, identity.Copy());
+        return r;
+    }
+}

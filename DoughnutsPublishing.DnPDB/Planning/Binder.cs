@@ -1,0 +1,518 @@
+namespace DoughnutsPublishing.DnPDB.Engine;
+
+internal sealed record Col(string Name, SqlType Type, bool Nullable = true)
+{
+    /// <summary>The table column it comes from, if any.</summary>
+    public (string Schema, string Table, string Column)? Origin { get; init; }
+}
+
+/// <summary>A query ready to run. Its rows appear in one slot.</summary>
+internal sealed record Bound_(Op Op, int Slot, Col[] Cols);
+
+/// <summary>A table or subquery in FROM.</summary>
+internal sealed class Source(string? alias, string? schema, int slot, Col[] cols)
+{
+    public string? Alias => alias;
+    public string? Schema => schema;
+    public int Slot => slot;
+    public Col[] Cols => cols;
+    public TableDef? Table { get; init; }
+    /// <summary>Columns that USING or NATURAL merged; only a qualified name reaches them.</summary>
+    public HashSet<string> Hidden { get; } = [];
+    public XCol Column(int i) => new(slot, i, cols[i].Type, cols[i].Name);
+}
+
+internal sealed class Grouping
+{
+    public required int KeySlot, Slot;
+    public List<X> Keys { get; } = [];
+    public List<Expr?> KeyExprs { get; } = [];
+    public List<AggCall> Calls { get; } = [];
+    /// <summary>Whether columns that depend on the primary key among the keys can be added.</summary>
+    public bool Simple;
+    public bool HasComplexKeys => KeyExprs.Exists(e => e is not (null or ColumnExpr));
+    /// <summary>Set while binding what is below the grouping, such as the arguments of an aggregate.</summary>
+    public bool Below;
+}
+
+internal sealed class Scope(Scope? parent, Cte_? ctes)
+{
+    public Scope? Parent => parent;
+    public Cte_? Ctes => ctes;
+    public List<Source> Sources { get; init; } = [];
+    public List<(string Name, X Value)> Merged { get; init; } = [];
+    public Grouping? Group;
+    public int WindowSlot = -1;
+    public List<WinCall>? Windows;
+    public Dictionary<string, WindowSpec>? NamedWindows;
+    /// <summary>Why aggregates are not allowed here, such as "WHERE".</summary>
+    public string? Place;
+
+    public SlotSet Slots
+    {
+        get
+        {
+            var s = parent?.Slots ?? SlotSet.Empty;
+            foreach (var source in Sources) s |= SlotSet.Of(source.Slot);
+            if (Group != null) s |= SlotSet.Of(Group.KeySlot) | SlotSet.Of(Group.Slot);
+            if (WindowSlot >= 0) s |= SlotSet.Of(WindowSlot);
+            return s;
+        }
+    }
+}
+
+/// <summary>A WITH query in view. While a recursive one is being bound, it has no plan and refers to the previous round.</summary>
+internal sealed record Cte_(string Name, Op? Plan, Col[] Cols, int Cache, int Marker, Cte_? Next);
+
+/// <summary>Resolves names and types of one statement, and makes the plan.</summary>
+internal sealed partial class Binder(Root root, string schema, SqlType[] parameters, bool strict)
+{
+    private int _slots, _caches;
+    private readonly List<string> _views = [];
+
+    public bool Strict => strict;
+    public int Slots => _slots;
+    public int Caches => _caches;
+    /// <summary>The sizes that join orders were chosen for.</summary>
+    public Dictionary<int, int> Sizes { get; } = [];
+
+    public int NewSlot() => _slots++;
+    public int NewCache() => _caches++;
+
+    // ---- Names
+
+    public T? Find<T>(ObjectName name) where T : class =>
+        (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? root.Catalog.Find(Catalog.DefaultSchema, name.Name)) as T;
+
+    public TableDef Table(ObjectName name, int position = -1)
+    {
+        if (Find<TableDef>(name) is { } t) return t;
+        if (Find<ViewDef>(name) != null) throw Err.Make("42809", $"{name} is a view, and cannot be changed.", position);
+        throw NoTable(root.Catalog, name, position);
+    }
+
+    public static DnpDbException NoTable(Catalog catalog, ObjectName name, int position = -1)
+    {
+        var similar = catalog.Tables.Select(t => t.Name).Concat(catalog.Views.Select(v => v.Name)).FirstOrDefault(n => string.Equals(n, name.Name, StringComparison.OrdinalIgnoreCase));
+        var hint = similar != null && similar != name.Name ? $" There is one named \"{similar}\"; quote the name to keep its case." : "";
+        return Err.Make("42P01", $"There is no table {name}.{hint}", position);
+    }
+
+    // ---- Queries
+
+    public Bound_ Query(Query q, Scope? outer, Cte_? ctes)
+    {
+        System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
+        foreach (var w in q.With ?? []) ctes = With(w, q.Recursive, outer, ctes);
+        if (q.Body is SelectBody select) return Select(select, q, outer, ctes);
+        var b = q.Body is NestedBody nested ? Query(nested.Query, outer, ctes) : Body(q.Body, outer, ctes);
+        if (q.OrderBy == null && q.Offset == null && q.Fetch == null) return b;
+
+        var scope = new Scope(outer, ctes) { Sources = [new Source(null, null, b.Slot, b.Cols)], Place = "ORDER BY" };
+        var keys = q.OrderBy?.ConvertAll(o => Key(o, Ordinal(o.E, b.Cols.Length) is { } n ? scope.Sources[0].Column(n) : Bind(o.E, scope)));
+        return b with { Op = OrderAndLimit(b.Op, keys, Limits(q, outer, ctes)) };
+    }
+
+    private Limit? Limits(Query q, Scope? outer, Cte_? ctes)
+    {
+        if (q.Offset == null && q.Fetch == null) return null;
+        var scope = new Scope(outer, ctes);
+        return new Limit(Number(q.Offset), Number(q.Fetch), q.FetchPercent, q.WithTies);
+
+        X? Number(Expr? e)
+        {
+            if (e == null) return null;
+            var x = Bind(e, scope);
+            return x.Type.IsNumber || x.Type.IsNull ? x : throw Err.Make("42804", "OFFSET and FETCH take a number.", e.Pos);
+        }
+    }
+
+    private static SortKey Key(SortItem item, X x)
+    {
+        if (x.Type.Code == SqlTypeCode.Json) throw Err.Make("42883", "JSON values have no order.", item.E.Pos);
+        // NULL counts as the smallest value
+        return new SortKey(x, item.Descending, item.NullsFirst ?? !item.Descending);
+    }
+
+    private static int? Ordinal(Expr e, int count)
+    {
+        if (e is not LiteralExpr { Value: { Kind: Kind.Integer, Bits: var n } }) return null;
+        return n >= 1 && n <= count ? (int)n - 1 : throw Err.Make("42P10", $"ORDER BY {n}: the query has {count} column(s).", e.Pos);
+    }
+
+    private static Op OrderAndLimit(Op op, List<SortKey>? keys, Limit? limit)
+    {
+        // What does not change from row to row does not order anything
+        keys?.RemoveAll(k => k.E is XConst);
+        if (keys is { Count: > 0 })
+        {
+            if (limit is not { Ties: true } && InOrder(op, keys, limit != null) is { } ordered) op = ordered;
+            else return new Sort(op, [.. keys], limit);
+        }
+        return limit == null ? op : new LimitOp(op, limit);
+    }
+
+    /// <summary>The same rows read in the order wanted, if an index has it.</summary>
+    private static Op? InOrder(Op op, List<SortKey> keys, bool limited)
+    {
+        if (op is Filter f) return InOrder(f.Child, keys, limited) is { } child ? f.Over(child) : null;
+        if (op is not Scan scan) return null;
+        var descending = keys[0].Descending;
+        if (keys.Exists(k => k.E is not XCol c || c.Slot != scan.Out[0] || k.Descending != descending || k.NullsFirst == descending)) return null;
+        var columns = keys.Select(k => ((XCol)k.E).Ordinal).ToArray();
+        if (columns[0] == scan.Table.RowIdColumn) return scan.Ordered(-1, descending);
+        if (!limited) return null;
+        for (var i = 0; i < scan.Table.Indexes.Length; i++)
+        {
+            var index = scan.Table.Indexes[i];
+            if (index.Columns.Length >= columns.Length && index.Columns.AsSpan(0, columns.Length).SequenceEqual(columns)) return scan.Ordered(i, descending);
+        }
+        return null;
+    }
+
+    private Bound_ Body(QueryBody body, Scope? outer, Cte_? ctes)
+    {
+        switch (body)
+        {
+            case NestedBody n: return Query(n.Query, outer, ctes);
+            case SelectBody s: return Select(s, null, outer, ctes);
+            case ValuesBody v: return Values(v.Rows, outer, ctes, null);
+            case SetBody set:
+                var (l, r) = (Body(set.L, outer, ctes), Body(set.R, outer, ctes));
+                if (l.Cols.Length != r.Cols.Length) throw Err.Make("42826", $"{set.Kind.ToString().ToUpperInvariant()} needs the same number of columns on both sides, not {l.Cols.Length} and {r.Cols.Length}.");
+                var cols = l.Cols.Zip(r.Cols, (a, b) => new Col(a.Name, SqlType.Common(a.Type, b.Type)
+                    ?? throw Err.Make("42804", $"Column {a.Name} is {a.Type} on one side of {set.Kind.ToString().ToUpperInvariant()} and {b.Type} on the other."), a.Nullable || b.Nullable)).ToArray();
+                var slot = NewSlot();
+                return new Bound_(new SetOp(set.Kind, set.All, Shape(l, cols).Op, Shape(r, cols).Op, slot), slot, cols);
+            default: throw Err.Internal(body.GetType().Name);
+        }
+    }
+
+    /// <summary>Converts the columns of a query to other types, where that makes a difference.</summary>
+    private Bound_ Shape(Bound_ b, Col[] cols)
+    {
+        var source = new Source(null, null, b.Slot, b.Cols);
+        var items = cols.Select((c, i) => Coerce(source.Column(i), c.Type)).ToArray();
+        if (Array.TrueForAll(items, x => x is XCol)) return b with { Cols = cols };
+        var slot = NewSlot();
+        return new Bound_(new Project(b.Op, items, slot), slot, cols);
+    }
+
+    /// <summary>VALUES. With targets, as in INSERT, DEFAULT is allowed and becomes a marker the caller handles.</summary>
+    private Bound_ Values(List<List<Expr>> rows, Scope? outer, Cte_? ctes, SqlType[]? targets)
+    {
+        var width = rows[0].Count;
+        if (rows.Exists(r => r.Count != width)) throw Err.Make("42826", "The rows of VALUES do not have the same length.");
+        var scope = new Scope(outer, ctes) { Place = "VALUES" };
+        var bound = rows.ConvertAll(r => r.Select(e => Bind(e, scope)).ToArray());
+        var cols = new Col[width];
+        for (var i = 0; i < width; i++)
+        {
+            var type = targets?[i] ?? bound.Aggregate(SqlType.Null, (t, r) => SqlType.Common(t, r[i].Type)
+                ?? throw Err.Make("42804", $"Column {i + 1} of VALUES mixes {t} and {r[i].Type}.", rows[0][i].Pos));
+            cols[i] = new Col($"C{i + 1}", type);
+            if (targets == null) foreach (var r in bound) r[i] = Coerce(r[i], type);
+        }
+        var slot = NewSlot();
+        return new Bound_(new ValuesOp(slot, [.. bound]), slot, cols);
+    }
+
+    private Cte_ With(Cte w, bool recursive, Scope? outer, Cte_? ctes)
+    {
+        if (recursive && w.Query is { With: null, OrderBy: null, Offset: null, Fetch: null, Body: SetBody { Kind: SetKind.Union } union } && Mentions(union, w.Name))
+        {
+            var seed = Body(union.L, outer, ctes);
+            // Later rounds may have longer values than the first
+            var cols = Rename(seed.Cols, w.Columns, w.Name).Select(c => c with { Nullable = true, Type = c.Type.IsString ? SqlType.VarChar : c.Type.IsDecimal ? SqlType.Numeric : c.Type }).ToArray();
+            int cache = NewCache(), marker = NewSlot(), slot = NewSlot();
+            var step = Body(union.R, outer, new Cte_(w.Name, null, cols, cache, marker, ctes));
+            if (step.Cols.Length != cols.Length) throw Err.Make("42826", $"Both parts of the recursive query {w.Name} need the same number of columns.");
+            for (var i = 0; i < cols.Length; i++)
+                if (SqlType.Common(cols[i].Type, step.Cols[i].Type) == null) throw Err.Make("42804", $"Column {cols[i].Name} of {w.Name} is {cols[i].Type} at first and then {step.Cols[i].Type}.");
+            var op = new Recursive(Shape(seed, cols).Op, Shape(step, cols).Op, union.All, slot, cache, marker);
+            return new Cte_(w.Name, op, cols, NewCache(), -1, ctes);
+        }
+        var b = Query(w.Query, outer, ctes);
+        return new Cte_(w.Name, b.Op, Rename(b.Cols, w.Columns, w.Name), NewCache(), -1, ctes);
+    }
+
+    private static bool Mentions(QueryBody body, string name)
+    {
+        return body switch
+        {
+            SetBody s => Mentions(s.L, name) || Mentions(s.R, name),
+            NestedBody n => InQuery(n.Query),
+            SelectBody s => s.From.Exists(InTable) || s.Where != null && InExpr(s.Where) || s.Items.Exists(i => i.E != null && InExpr(i.E)),
+            _ => false
+        };
+        bool InQuery(Query q) => Mentions(q.Body, name) || (q.With?.Exists(w => InQuery(w.Query)) ?? false);
+        bool InTable(TableRef t) => t switch
+        {
+            NamedTable n => n.Name.Schema == null && n.Name.Name == name,
+            DerivedTable d => InQuery(d.Query),
+            JoinTable j => InTable(j.L) || InTable(j.R),
+            _ => false
+        };
+        bool InExpr(Expr e) => e switch { SubqueryExpr s => InQuery(s.Query), ExistsExpr x => InQuery(x.Query), InQueryExpr i => InQuery(i.Query), _ => false } || e.Kids.Any(InExpr);
+    }
+
+    private static Col[] Rename(Col[] cols, IReadOnlyList<string>? names, string table)
+    {
+        if (names == null) return cols;
+        if (names.Count != cols.Length) throw Err.Make("42811", $"{table} has {cols.Length} column(s), but {names.Count} name(s) are given.");
+        return [.. cols.Select((c, i) => c with { Name = names[i] })];
+    }
+
+    // ---- SELECT
+
+    private Bound_ Select(SelectBody s, Query? q, Scope? outer, Cte_? ctes)
+    {
+        var from = new List<From>();
+        foreach (var t in s.From) from.Add(BindFrom(t, outer, ctes, from));
+        var scope = new Scope(outer, ctes)
+        {
+            Sources = [.. from.SelectMany(f => f.Sources)], Merged = [.. from.SelectMany(f => f.Merged)], NamedWindows = s.Windows, Place = "WHERE"
+        };
+        CheckNames(scope.Sources);
+        var where = new List<X>();
+        if (s.Where != null) Split(Condition(s.Where, scope, "WHERE"), where);
+        var outside = outer?.Slots ?? SlotSet.Empty;
+        var op = from.Count == 0 ? null : Plan(from.Select(f => f.Rel).Aggregate((a, b) => new JoinRel(JoinKind.Inner, a, b, [])), where, outside);
+        if (op == null) op = where.Count == 0 ? new OneRow() : new Filter(new OneRow(), where);
+
+        // Grouping
+        var sortable = q?.OrderBy ?? [];
+        var grouped = s.GroupBy != null || s.Having != null || s.Items.Exists(i => i.E != null && Aggregates(i.E, scope)) || sortable.Exists(o => Aggregates(o.E, scope));
+        bool[][] sets = [[]];
+        if (grouped)
+        {
+            var g = new Grouping { KeySlot = NewSlot(), Slot = NewSlot(), Simple = s.GroupBy is not { Count: > 1 } };
+            var texts = new List<string>();
+            scope.Place = "GROUP BY";
+            var members = (s.GroupBy ?? [[]]).ConvertAll(set => set.ConvertAll(e =>
+            {
+                var x = Bind(e, scope);
+                if (x.Type.Code == SqlTypeCode.Json) throw Err.Make("42883", "JSON values cannot be grouped.", e.Pos);
+                var at = texts.IndexOf(x.ToString());
+                if (at >= 0) return at;
+                texts.Add(x.ToString());
+                g.Keys.Add(x);
+                g.KeyExprs.Add(e);
+                return g.Keys.Count - 1;
+            }));
+            if (g.Keys.Count > 63) throw Err.Make("54000", "GROUP BY takes at most 63 columns.");
+            sets = [.. members.Select(m => g.Keys.Select((_, i) => m.Contains(i)).ToArray())];
+            scope.Group = g;
+        }
+        scope.Place = null;
+        var having = new List<X>();
+        if (s.Having != null) { scope.Place = "HAVING"; Split(Condition(s.Having, scope, null), having); scope.Place = null; }
+
+        // Items and sort keys; these may add aggregates and window functions
+        scope.Windows = [];
+        scope.WindowSlot = NewSlot();
+        var (items, cols) = Items(s, scope);
+        List<SortKey>? keys = null;
+        var slot = NewSlot();
+        if (sortable.Count > 0)
+        {
+            keys = sortable.ConvertAll(o =>
+            {
+                X x;
+                if (Ordinal(o.E, items.Count) is { } n) x = items[n];
+                else if (o.E is ColumnExpr { Parts: [var name] } && Array.FindAll(cols, c => c.Name == name) is { Length: 1 }) x = items[Array.FindIndex(cols, c => c.Name == name)];
+                else x = Bind(o.E, scope);
+                if (!s.Distinct) return Key(o, x);
+                var text = x.ToString();
+                var at = items.FindIndex(i => i.ToString() == text);
+                if (at < 0) throw Err.Make("42P10", "With DISTINCT, ORDER BY can only use what is selected.", o.E.Pos);
+                return Key(o, new XCol(slot, at, cols[at].Type, cols[at].Name));
+            });
+        }
+
+        if (scope.Group is { } group)
+        {
+            // Keys that were added because they depend on the others belong to the only set
+            if (group.Keys.Count > sets[0].Length) sets = [[.. group.Keys.Select(_ => true)]];
+            op = new Aggregate(op, [.. group.Keys], sets, [.. group.Calls], group.KeySlot, group.Slot);
+            if (having.Count > 0) op = new Filter(op, having);
+        }
+        if (scope.Windows.Count > 0) op = new WindowOp(op, [.. scope.Windows], scope.WindowSlot);
+        var limit = q == null ? null : Limits(q, outer, ctes);
+        if (s.Distinct) op = OrderAndLimit(new Distinct(new Project(op, [.. items], slot)), keys, limit);
+        else op = new Project(OrderAndLimit(op, keys, limit), [.. items], slot);
+        return new Bound_(op, slot, cols);
+    }
+
+    private static void CheckNames(List<Source> sources)
+    {
+        var seen = new HashSet<(string?, string)>();
+        foreach (var s in sources)
+            if (s.Alias != null && !seen.Add((s.Schema, s.Alias))) throw Err.Make("42712", $"{s.Alias} is in FROM twice. Give one of them another name.");
+    }
+
+    private (List<X>, Col[]) Items(SelectBody s, Scope scope)
+    {
+        var (items, cols) = (new List<X>(), new List<Col>());
+        foreach (var item in s.Items)
+        {
+            if (!item.Star)
+            {
+                var x = Bind(item.E!, scope);
+                var origin = x is XCol c && scope.Group == null ? scope.Sources.Find(f => f.Slot == c.Slot)?.Cols[c.Ordinal] : null;
+                items.Add(x);
+                cols.Add(new Col(item.Alias ?? (item.E is ColumnExpr named ? named.Name : $"C{cols.Count + 1}"), x.Type, origin?.Nullable ?? x is not XConst { Value.IsNull: false }) { Origin = origin?.Origin });
+                continue;
+            }
+            if (scope.Sources.Count == 0) throw Err.Make("42601", "* needs a FROM.", item.Pos);
+            if (item.Qualifier == null)
+                foreach (var (name, value) in scope.Merged) Add(name, value, null, item.Pos);
+            var sources = item.Qualifier == null ? scope.Sources : scope.Sources.FindAll(f => f.Alias == item.Qualifier[^1] && (item.Qualifier.Length == 1 || f.Schema == item.Qualifier[0]));
+            if (sources.Count == 0) throw Err.Make("42P01", $"There is no {string.Join('.', item.Qualifier!)} in FROM.", item.Pos);
+            foreach (var f in sources)
+                for (var i = 0; i < f.Cols.Length; i++)
+                    if (item.Qualifier != null || !f.Hidden.Contains(f.Cols[i].Name)) Add(f.Cols[i].Name, f.Column(i), f.Cols[i], item.Pos);
+        }
+        return (items, [.. cols]);
+
+        void Add(string name, X x, Col? origin, int position)
+        {
+            items.Add(scope.Group == null ? x : x is XCol c ? Grouped(c, scope, position) : throw Err.Unsupported("* with merged columns and GROUP BY", position));
+            cols.Add(origin ?? new Col(name, x.Type));
+        }
+    }
+
+    private X Condition(Expr e, Scope scope, string? place)
+    {
+        scope.Place = place;
+        var x = Bind(e, scope);
+        return x.Type.Code is SqlTypeCode.Boolean or SqlTypeCode.Null ? x : throw Err.Make("42804", $"A condition must be BOOLEAN, not {x.Type}.", e.Pos);
+    }
+
+    public static void Split(X x, List<X> into)
+    {
+        if (x is XLogic { And: true } and) { Split(and.L, into); Split(and.R, into); }
+        else if (x is not XConst { Value.IsTrue: true }) into.Add(NullSafe(x) ?? x);
+    }
+
+    // a = b OR a IS NULL AND b IS NULL, which EF Core writes all the time. As a condition, where unknown counts as false, it is one comparison.
+    private static XSame? NullSafe(X x)
+    {
+        if (x is not XLogic { And: false, L: XCmp { Op: BinOp.Eq } eq, R: XLogic { And: true, L: XUnary { Name: "IS NULL" } a, R: XUnary { Name: "IS NULL" } b } }) return null;
+        var (l, r, p, q) = (eq.L.ToString(), eq.R.ToString(), a.E.ToString(), b.E.ToString());
+        return l == p && r == q || l == q && r == p ? new XSame(eq.L, eq.R) : null;
+    }
+
+    // ---- FROM
+
+    private sealed record From(Rel Rel, List<Source> Sources, List<(string Name, X Value)> Merged);
+
+    private From BindFrom(TableRef t, Scope? outer, Cte_? ctes, List<From> before)
+    {
+        switch (t)
+        {
+            case NamedTable n: return Named(n, outer, ctes);
+            case DerivedTable d:
+            {
+                // LATERAL sees the tables to its left
+                var scope = d.Lateral ? new Scope(outer, ctes) { Sources = [.. before.SelectMany(b => b.Sources)], Merged = [.. before.SelectMany(b => b.Merged)] } : outer;
+                var b = Query(d.Query, scope, ctes);
+                return Leaf(new Source(d.Alias, null, b.Slot, Rename(b.Cols, d.Columns, d.Alias ?? "The subquery")), new LeafRel(b.Slot, null, b.Op));
+            }
+            case DeltaTable delta:
+            {
+                var (change, table) = Change(delta.Change, ctes);
+                var slot = NewSlot();
+                if (delta.Kind == DeltaKind.Old && delta.Change is InsertStatement || delta.Kind != DeltaKind.Old && delta.Change is DeleteStatement)
+                    throw Err.Make("42601", $"{delta.Kind.ToString().ToUpperInvariant()} TABLE does not go with {(delta.Change is InsertStatement ? "INSERT" : "DELETE")}.", t.Pos);
+                var op = new ChangeScan(slot, change, delta.Kind == DeltaKind.Old, NewCache());
+                return Leaf(new Source(delta.Alias ?? table.Name, null, slot, Rename(ColsOf(table), delta.Columns, delta.Alias ?? table.Name)), new LeafRel(slot, null, op));
+            }
+            case JoinTable j:
+            {
+                var l = BindFrom(j.L, outer, ctes, before);
+                var r = BindFrom(j.R, outer, ctes, [.. before, l]);
+                if (j.Kind is JoinKind.Right or JoinKind.Full && r.Rel.Free.Overlaps(l.Rel.Slots)) throw Err.Make("42P10", "LATERAL cannot stand on the right of a RIGHT or FULL JOIN.", j.Pos);
+                List<Source> sources = [.. l.Sources, .. r.Sources];
+                List<(string, X)> merged = [.. l.Merged, .. r.Merged];
+                var on = new List<X>();
+                var names = j.Using;
+                if (j.Natural)
+                {
+                    var right = r.Sources.SelectMany(s => s.Cols).Select(c => c.Name).ToHashSet();
+                    names = [.. l.Sources.SelectMany(s => s.Cols.Where(c => !s.Hidden.Contains(c.Name))).Select(c => c.Name).Where(right.Contains).Distinct()];
+                }
+                if (names != null)
+                {
+                    var (ls, rs) = (new Scope(null, null) { Sources = l.Sources, Merged = l.Merged }, new Scope(null, null) { Sources = r.Sources, Merged = r.Merged });
+                    foreach (var name in names)
+                    {
+                        var column = new ColumnExpr([name]) { Pos = j.Pos };
+                        X a = Bind(column, ls), b = Bind(column, rs);
+                        on.Add(Compare(BinOp.Eq, a, b, j.Pos));
+                        merged.RemoveAll(m => m.Item1 == name);
+                        X value = j.Kind switch { JoinKind.Right => b, JoinKind.Full => new XCoalesce([a, b], SqlType.Common(a.Type, b.Type)!), _ => a };
+                        merged.Add((name, value));
+                        foreach (var s in sources) if (Array.Exists(s.Cols, c => c.Name == name)) s.Hidden.Add(name);
+                    }
+                }
+                else if (j.On != null)
+                {
+                    var scope = new Scope(outer, ctes) { Sources = sources, Merged = merged };
+                    Split(Condition(j.On, scope, "ON"), on);
+                }
+                Rel rel = j.Kind == JoinKind.Right ? new JoinRel(JoinKind.Left, r.Rel, l.Rel, on) : new JoinRel(j.Kind, l.Rel, r.Rel, on);
+                return new From(rel, sources, merged);
+            }
+            default: throw Err.Internal(t.GetType().Name);
+        }
+
+        static From Leaf(Source s, LeafRel rel) => new(rel, [s], []);
+    }
+
+    private static Col[] ColsOf(TableDef t) => Array.ConvertAll(t.Columns, c => new Col(c.Name, c.Type, c.Nullable) { Origin = (t.Schema, t.Name, c.Name) });
+
+    private From Named(NamedTable n, Scope? outer, Cte_? ctes)
+    {
+        var alias = n.Alias ?? n.Name.Name;
+        var slot = NewSlot();
+        if (n.Name.Schema == null)
+        {
+            for (var w = ctes; w != null; w = w.Next)
+            {
+                if (w.Name != n.Name.Name) continue;
+                Op op = w.Plan == null ? new WorkScan(slot, w.Cache, w.Marker) : new CteScan(w.Name, w.Plan, slot, w.Cache);
+                return new From(new LeafRel(slot, null, op), [new Source(alias, null, slot, Rename(w.Cols, n.Columns, alias))], []);
+            }
+        }
+        if (Find<TableDef>(n.Name) is { } t)
+        {
+            var source = new Source(alias, n.Alias == null ? t.Schema : null, slot, Rename(ColsOf(t), n.Columns, alias)) { Table = t };
+            return new From(new LeafRel(slot, t, null), [source], []);
+        }
+        if (Find<ViewDef>(n.Name) is { } v)
+        {
+            var name = $"{v.Schema}.{v.Name}";
+            if (_views.Contains(name)) throw Err.Make("42P19", $"The view {name} refers to itself.", n.Pos);
+            _views.Add(name);
+            // A view does not depend on the schema of the session
+            var b = new Binder(root, v.Schema, [], false) { _slots = _slots, _caches = _caches }.Inline(this, v.Query);
+            _views.RemoveAt(_views.Count - 1);
+            var cols = Rename(Rename(b.Cols, v.Columns, v.Name), n.Columns, alias);
+            return new From(new LeafRel(b.Slot, null, b.Op), [new Source(alias, n.Alias == null ? v.Schema : null, b.Slot, cols)], []);
+        }
+        if ((n.Name.Schema ?? schema) == Catalog.Information && Information.Find(n.Name.Name) is { } view)
+            return new From(new LeafRel(slot, null, new Computed(slot, view.Name, view.Rows)), [new Source(alias, n.Alias == null ? Catalog.Information : null, slot, Rename(view.Cols, n.Columns, alias))], []);
+        throw NoTable(root.Catalog, n.Name, n.Pos);
+    }
+
+    // Binds with this binder's settings, and hands the numbers used back to the caller
+    private Bound_ Inline(Binder caller, Query q)
+    {
+        _views.AddRange(caller._views);
+        var b = Query(q, null, null);
+        (caller._slots, caller._caches) = (_slots, _caches);
+        foreach (var (k, v) in Sizes) caller.Sizes[k] = v;
+        return b;
+    }
+}

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>dnpdb</AssemblyName>
+    <PackageId>DoughnutsPublishing.DnPDB.Server</PackageId>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>dnpdb</ToolCommandName>
+    <Description>Server for DnPDB, an embedded ISO SQL database in pure .NET, as the command dnpdb. Lets several processes share databases in memory or in files.</Description>
+    <PackageTags>sql;database;server;dnpdb;testing;iso-sql</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DoughnutsPublishing.DnPDB\DoughnutsPublishing.DnPDB.csproj" />
+    <None Include="..\README.md" Pack="true" PackagePath="\" Condition="Exists('..\README.md')" />
+  </ItemGroup>
+</Project>

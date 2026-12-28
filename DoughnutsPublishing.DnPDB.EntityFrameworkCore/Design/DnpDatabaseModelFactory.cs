@@ -1,0 +1,235 @@
+using System.Data;
+using System.Data.Common;
+using System.Globalization;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Scaffolding;
+using Microsoft.EntityFrameworkCore.Scaffolding.Metadata;
+using Microsoft.Extensions.Logging;
+
+namespace DoughnutsPublishing.DnPDB.EntityFrameworkCore.Design;
+
+/// <summary>Reads the tables, views and sequences of a database, for dotnet ef dbcontext scaffold.</summary>
+public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.Scaffolding> logger) : DatabaseModelFactory
+{
+    private const string DefaultSchema = "PUBLIC";
+
+    public override DatabaseModel Create(string connectionString, DatabaseModelFactoryOptions options)
+    {
+        // A mistake in the path must not leave an empty file behind
+        using var connection = new DnpDbConnection(new DnpDbConnectionStringBuilder(connectionString) { Create = false }.ConnectionString);
+        if (!connection.DatabaseExists())
+            throw new InvalidOperationException($"There is no database '{connection.Database}'" + (connection.DataSource.Length > 0 ? $" at {connection.DataSource}." :
+                ". One in memory belongs to the process that made it, so use File=path, or Server=host with a running DnPDB server."));
+        return Create(connection, options);
+    }
+
+    public override DatabaseModel Create(DbConnection connection, DatabaseModelFactoryOptions options)
+    {
+        var opened = connection.State != ConnectionState.Open;
+        if (opened) connection.Open();
+        try { return Read(connection, options); }
+        finally { if (opened) connection.Close(); }
+    }
+
+    private DatabaseModel Read(DbConnection connection, DatabaseModelFactoryOptions options)
+    {
+        // Without a schema, EF means PUBLIC
+        var model = new DatabaseModel { DatabaseName = connection.Database };
+        var tables = new Dictionary<(string Schema, string Name), DatabaseTable>();
+        var wanted = new Filter(options);
+
+        foreach (var r in Query(connection, "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA <> 'INFORMATION_SCHEMA' ORDER BY 1, 2"))
+        {
+            var (schema, name) = (r.Text(0), r.Text(1));
+            if (name == HistoryRepository.DefaultTableName || !wanted.Has(schema, name)) continue;
+            var table = r.Text(2) == "VIEW" ? new DatabaseView { Name = name, Schema = Short(schema), Database = model } : new DatabaseTable { Name = name, Schema = Short(schema), Database = model };
+            tables[(schema, name)] = table;
+            model.Tables.Add(table);
+        }
+        foreach (var missing in wanted.Unused()) logger.Logger.LogWarning("There is no {What}, so nothing was made for it.", missing);
+
+        foreach (var r in Query(connection, """
+            SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, IS_IDENTITY, GENERATION_EXPRESSION
+            FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA <> 'INFORMATION_SCHEMA' ORDER BY 1, 2, ORDINAL_POSITION
+            """))
+        {
+            if (!tables.TryGetValue((r.Text(0), r.Text(1)), out var table)) continue;
+            var (type, value, generated) = (r.Text(3), r.Maybe(5), r.Maybe(7));
+            if (value != null && value.Equals("NULL", StringComparison.OrdinalIgnoreCase)) value = null;
+            table.Columns.Add(new DatabaseColumn
+            {
+                Table = table, Name = r.Text(2), StoreType = type, IsNullable = r.Text(4) == "YES",
+                DefaultValueSql = value, DefaultValue = value == null ? null : Literal(value, type),
+                ComputedColumnSql = generated, IsStored = generated == null ? null : true,
+                ValueGenerated = r.Text(6) == "YES" ? ValueGenerated.OnAdd : null
+            });
+        }
+
+        var constraints = new Dictionary<(string, string, string), string>();
+        foreach (var r in Query(connection, "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, CONSTRAINT_TYPE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE')"))
+            constraints[(r.Text(0), r.Text(1), r.Text(2))] = r.Text(3);
+
+        var indexes = Query(connection, """
+            SELECT i.TABLE_SCHEMA, i.TABLE_NAME, i.INDEX_NAME, i.IS_UNIQUE, i.IS_CONSTRAINT, c.COLUMN_NAME
+            FROM INFORMATION_SCHEMA.INDEXES i JOIN INFORMATION_SCHEMA.INDEX_COLUMNS c
+              ON c.TABLE_SCHEMA = i.TABLE_SCHEMA AND c.TABLE_NAME = i.TABLE_NAME AND c.INDEX_NAME = i.INDEX_NAME
+            ORDER BY 1, 2, 3, c.ORDINAL_POSITION
+            """);
+        foreach (var group in indexes.GroupBy(r => (Schema: r.Text(0), Table: r.Text(1), Name: r.Text(2))))
+        {
+            if (!tables.TryGetValue((group.Key.Schema, group.Key.Table), out var table)) continue;
+            var columns = group.Select(r => Column(table, r.Text(5))).ToList();
+            if (group.First().Text(4) == "NO")
+            {
+                var index = new DatabaseIndex { Table = table, Name = group.Key.Name, IsUnique = group.First().Text(3) == "YES" };
+                foreach (var c in columns) index.Columns.Add(c);
+                table.Indexes.Add(index);
+            }
+            else if (constraints[group.Key] == "PRIMARY KEY")
+            {
+                table.PrimaryKey = new DatabasePrimaryKey { Table = table, Name = group.Key.Name };
+                foreach (var c in columns) table.PrimaryKey.Columns.Add(c);
+            }
+            else
+            {
+                var unique = new DatabaseUniqueConstraint { Table = table, Name = group.Key.Name };
+                foreach (var c in columns) unique.Columns.Add(c);
+                table.UniqueConstraints.Add(unique);
+            }
+        }
+
+        var foreign = Query(connection, """
+            SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME, DELETE_RULE
+            FROM INFORMATION_SCHEMA.FOREIGN_KEY_COLUMNS ORDER BY 1, 2, 3, ORDINAL_POSITION
+            """);
+        foreach (var group in foreign.GroupBy(r => (Schema: r.Text(0), Table: r.Text(1), Name: r.Text(2))))
+        {
+            if (!tables.TryGetValue((group.Key.Schema, group.Key.Table), out var table)) continue;
+            var first = group.First();
+            if (!tables.TryGetValue((first.Text(4), first.Text(5)), out var target))
+            {
+                logger.Logger.LogWarning("Foreign key {Name} of {Table} was left out, because {Target} is not among the chosen tables.", group.Key.Name, group.Key.Table, first.Text(5));
+                continue;
+            }
+            var key = new DatabaseForeignKey
+            {
+                Table = table, PrincipalTable = target, Name = group.Key.Name,
+                OnDelete = first.Text(7) switch
+                {
+                    "CASCADE" => ReferentialAction.Cascade, "SET NULL" => ReferentialAction.SetNull, "SET DEFAULT" => ReferentialAction.SetDefault,
+                    "RESTRICT" => ReferentialAction.Restrict, _ => ReferentialAction.NoAction
+                }
+            };
+            var pairs = group.Select(r => (Own: Column(table, r.Text(3)), Target: Column(target, r.Text(6)))).ToList();
+            // EF only finds the key that is referred to when the columns are in its order
+            var order = Keys(target).FirstOrDefault(k => k.Count == pairs.Count && pairs.All(p => k.Contains(p.Target)));
+            foreach (var (own, principal) in order == null ? pairs : [.. pairs.OrderBy(p => order.IndexOf(p.Target))])
+            {
+                key.Columns.Add(own);
+                key.PrincipalColumns.Add(principal);
+            }
+            table.ForeignKeys.Add(key);
+        }
+
+        foreach (var r in Query(connection, "SELECT SEQUENCE_SCHEMA, SEQUENCE_NAME, DATA_TYPE, START_VALUE, MINIMUM_VALUE, MAXIMUM_VALUE, INCREMENT, CYCLE_OPTION FROM INFORMATION_SCHEMA.SEQUENCES ORDER BY 1, 2"))
+        {
+            if (!wanted.HasSchema(r.Text(0))) continue;
+            var (type, start, min, max, step) = (r.Text(2), r.Number(3), r.Number(4), r.Number(5), r.Number(6));
+            // What a sequence has without saying so need not be in the model
+            var (lowest, highest) = type switch { "SMALLINT" => (short.MinValue, short.MaxValue), "INTEGER" => (int.MinValue, int.MaxValue), _ => (long.MinValue, long.MaxValue) };
+            model.Sequences.Add(new DatabaseSequence
+            {
+                Database = model, Schema = Short(r.Text(0)), Name = r.Text(1), StoreType = type, IncrementBy = (int)step, IsCyclic = r.Text(7) == "YES",
+                StartValue = start == (step > 0 ? 1 : -1) ? null : start,
+                MinValue = min == lowest || step > 0 && min == 1 ? null : min, MaxValue = max == highest || step < 0 && max == -1 ? null : max
+            });
+        }
+        return model;
+    }
+
+    private static string? Short(string schema) => schema == DefaultSchema ? null : schema;
+    private static IEnumerable<IList<DatabaseColumn>> Keys(DatabaseTable t) =>
+        (t.PrimaryKey is { } primary ? new[] { primary.Columns } : []).Concat(t.UniqueConstraints.Select(u => u.Columns)).Concat(t.Indexes.Where(i => i.IsUnique).Select(i => i.Columns));
+
+    private static DatabaseColumn Column(DatabaseTable table, string name) => table.Columns.First(c => c.Name == name);
+
+    // ---- Defaults
+
+    /// <summary>The value of a default that is a plain literal; null when it is anything else, or not surely the same in .NET.</summary>
+    private static object? Literal(string sql, string type)
+    {
+        var c = CultureInfo.InvariantCulture;
+        switch (type.Split('(')[0])
+        {
+            case "BOOLEAN": return sql.ToUpperInvariant() switch { "TRUE" => true, "FALSE" => false, _ => null };
+            case "TINYINT": return sbyte.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var i8) ? i8 : null;
+            case "SMALLINT": return short.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var i16) ? i16 : null;
+            case "INTEGER": return int.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var i32) ? i32 : null;
+            case "BIGINT": return long.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var i64) ? i64 : null;
+            case "NUMERIC": return decimal.TryParse(sql, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, c, out var d) ? d : null;
+            case "VARCHAR" or "CLOB":
+                if (sql.Length < 2 || sql[0] != '\'' || sql[^1] != '\'') return null;
+                var text = sql[1..^1];
+                // A lone quote means that it is more than one literal
+                return text.Replace("''", "").Contains('\'') ? null : text.Replace("''", "'");
+            default: return null;
+        }
+    }
+
+    // ---- Which tables
+
+    private sealed class Filter(DatabaseModelFactoryOptions options)
+    {
+        private readonly HashSet<string> _found = [];
+        private readonly bool _all = !options.Tables.Any() && !options.Schemas.Any();
+
+        public bool HasSchema(string schema)
+        {
+            if (_all) return true;
+            var hit = options.Schemas.FirstOrDefault(s => s.Equals(schema, StringComparison.OrdinalIgnoreCase));
+            if (hit != null) _found.Add("schema " + hit);
+            return hit != null;
+        }
+
+        public bool Has(string schema, string name)
+        {
+            var inSchema = HasSchema(schema);
+            var hits = options.Tables.Where(t =>
+            {
+                var plain = t.Replace("\"", "");
+                return plain.Equals(name, StringComparison.OrdinalIgnoreCase) || plain.Equals($"{schema}.{name}", StringComparison.OrdinalIgnoreCase);
+            }).ToList();
+            foreach (var t in hits) _found.Add("table " + t);
+            return inSchema || hits.Count > 0;
+        }
+
+        public IEnumerable<string> Unused() => options.Schemas.Select(s => "schema " + s).Concat(options.Tables.Select(t => "table " + t)).Where(t => !_found.Contains(t));
+    }
+
+    // ---- Queries
+
+    private readonly struct Row(object[] values)
+    {
+        public string Text(int i) => (string)values[i];
+        public string? Maybe(int i) => values[i] as string;
+        public long Number(int i) => (long)values[i];
+    }
+
+    private static List<Row> Query(DbConnection connection, string sql)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        using var reader = command.ExecuteReader();
+        var rows = new List<Row>();
+        while (reader.Read())
+        {
+            var values = new object[reader.FieldCount];
+            reader.GetValues(values);
+            rows.Add(new Row(values));
+        }
+        return rows;
+    }
+}

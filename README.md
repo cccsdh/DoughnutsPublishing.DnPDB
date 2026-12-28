@@ -1,0 +1,173 @@
+# DoughnutsPublishing.DnPDB
+
+A small SQL database for local development and tests, written entirely in .NET. It runs inside your process, with no native library and no Java. A server for several processes is included, for when you need one. The SQL is ISO SQL:2023, and an Entity Framework Core provider is included.
+
+| Package | Use it to |
+|---|---|
+| `DoughnutsPublishing.DnPDB` | Run SQL through ADO.NET. Contains the engine. No dependencies. |
+| `DoughnutsPublishing.DnPDB.EntityFrameworkCore` | Use it with Entity Framework Core 10: `options.UseDnPDB(...)`. |
+| `DoughnutsPublishing.DnPDB.Server` | Share databases between processes: the command `dnpdb`. |
+
+All need .NET 10.
+
+## ADO.NET
+
+```csharp
+using DoughnutsPublishing.DnPDB;
+
+using var db = new DnpDbConnection("Database=demo");
+db.Open();
+
+using var command = db.CreateCommand();
+command.CommandText = """
+    CREATE TABLE person (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name VARCHAR(50) NOT NULL);
+    INSERT INTO person (name) VALUES ('Ada'), ('Grace');
+    SELECT id, name FROM person WHERE id > @id ORDER BY name FETCH FIRST 10 ROWS ONLY
+    """;
+command.Parameters.AddWithValue("@id", 0);
+
+using var reader = command.ExecuteReader();
+while (reader.Read())
+    Console.WriteLine($"{reader.GetInt32(0)}: {reader.GetString(1)}");
+```
+
+## Where the data is
+
+| Connection string | Data |
+|---|---|
+| `Database=name` | In memory. Every connection in the process that uses the name shares it. It goes when the last one closes, unless `Keep Alive=true`. |
+| `Database=:memory:` | In memory, for this connection only |
+| `File=path` | In memory while open, and saved in a file. One process at a time can open it. |
+| `Server=host;Database=name` | On a [server](#server) |
+
+A commit to a file survives the end of the process, however it ends. To survive a power failure too, add `Sync=true`, which makes each commit wait for the disk.
+
+| Other settings | Default | |
+|---|---|---|
+| `Lock Timeout` | 15 | Seconds to wait for another writer; -1 is without end |
+| `Command Timeout` | 30 | Seconds; 0 is none |
+| `Create` | true | Whether opening may create a file |
+| `Close Delay` | 2 | Seconds that a file stays open after its last connection closes, so that opening it again is fast |
+| `Strict` | false | Reject what is not ISO SQL |
+| `Port`, `Password`, `Connect Timeout` | 9193, none, 15 | For a server |
+
+## Server
+
+For several processes that use the same database: an application and its tests, two services, or an application and a tool.
+
+```
+dotnet tool install --global DoughnutsPublishing.DnPDB.Server
+dnpdb --directory ./data
+```
+
+Each `Database=name` is then the file `name.db` in that directory. Without `--directory`, databases are in memory until the server stops. Clients connect with `Server=localhost;Database=name`; everything else stays the same, in ADO.NET and in Entity Framework Core.
+
+A process can also share its own databases in memory:
+
+```csharp
+using var server = DnpServer.Start(new DnpServerOptions { Port = 0 }); // 0 takes a free port
+var text = server.ConnectionString("demo"); // the same data as Database=demo in this process
+```
+
+- Only this computer can connect. `--listen 0.0.0.0` opens it to others, and needs a password.
+- Set the password in the environment variable `DNPDB_PASSWORD`. Without one, every program on this computer can use the server.
+- The password is never sent, but **the data is not encrypted**. Between computers, use a network that you trust, or a tunnel such as SSH.
+- Everyone who can connect can do everything, including deleting a database.
+- Client and server need the same version of DnPDB.
+- `Database=:memory:` ends when the connection closes.
+
+## Entity Framework Core
+
+```csharp
+var options = new DbContextOptionsBuilder<LibraryContext>().UseDnPDB("File=library.db").Options;
+```
+
+Supported: queries including `APPLY`, `SaveChanges` with generated keys and concurrency tokens, `ExecuteUpdate` and `ExecuteDelete`, transactions and savepoints, `EnsureCreated`, migrations, and scaffolding with `dotnet ef`.
+
+Not supported; each fails with a message that says so:
+
+- Idempotent migration scripts
+- `ToJson()`, `rowversion`, filtered indexes and collations
+- `System.Transactions` (`TransactionScope`)
+
+Good to know:
+
+- `SaveChanges` sends one command per row. In your own process this costs little; through a server, each row adds about 0.4 ms.
+- With `UseTpcMappingStrategy()`, integer keys are not generated. Use `Guid` keys, or `HasDefaultValueSql` with a sequence.
+- Names are quoted, so they keep their case. In your own SQL write `"Books"`, not `Books`, which ISO SQL reads as `BOOKS`.
+- With `Database=:memory:` in the connection string, every context has its own empty database. Pass an open connection to share one.
+
+### Scaffolding
+
+```
+dotnet ef dbcontext scaffold "File=C:\data\shop.db" DoughnutsPublishing.DnPDB.EntityFrameworkCore
+```
+
+This makes classes for tables and views, with keys, indexes, foreign keys, sequences, defaults, and identity and generated columns. `--table` and `--schema` choose some of them. It does not carry over:
+
+- `CHECK` constraints, the start and step of identity columns, and `NULLS NOT DISTINCT`
+- Columns of type `INTERVAL YEAR TO MONTH`, which have no .NET type
+- What a foreign key does `ON UPDATE`
+
+A database in memory belongs to its process, so to scaffold one, share it with a server.
+
+## Tests
+
+Fill a database once and give each test a copy. A copy takes the same short time however much data there is, because it shares the data until one side changes it.
+
+```csharp
+using var seeded = new DnpDatabase();
+// ... create tables and rows through seeded.ConnectionString ...
+
+using var mine = seeded.Clone();
+var options = new DbContextOptionsBuilder<LibraryContext>().UseDnPDB(mine.ConnectionString).Options;
+```
+
+## SQL
+
+Joins, `LATERAL`, `WITH RECURSIVE`, window functions, `GROUPING SETS`, `MERGE`, SQL/JSON, sequences, identity and generated columns, foreign keys with actions, `INFORMATION_SCHEMA`, and `SELECT ... FROM FINAL TABLE (INSERT ...)` to get generated values. [docs/conformance.md](docs/conformance.md) lists each ISO feature, what is missing, and the extensions.
+
+Other dialects' syntax is an error that names the ISO form: `FETCH FIRST n ROWS ONLY` rather than `LIMIT` or `TOP`, `LOCALTIMESTAMP` rather than `GETDATE()`. Errors are `DnpDbException`, with the ISO `SqlState` and the line and column.
+
+`EXPLAIN SELECT ...` shows how a query runs.
+
+## Limits
+
+- All data must fit in memory, also with `File=`.
+- One transaction writes at a time, for the whole database. Readers never wait. If your code holds a write transaction and writes through a second connection, the second one waits and then fails with a lock timeout, even for other rows.
+- `NUMERIC` and `DECFLOAT` have at most 28 digits. Larger values are an error.
+- No users, triggers or stored procedures.
+
+## Speed
+
+Compared with SQLite (`Microsoft.Data.Sqlite` 10.0.16), both in memory, Release build, on an AMD Threadripper 2970WX:
+
+| | DnPDB | SQLite |
+|---|---|---|
+| Find a row by primary key | 1.1 µs | 1.8 µs |
+| Find 20 rows by an index | 9.9 µs | 28.5 µs |
+| Insert a row, one transaction each | 3.3 µs | 3.8 µs |
+| Insert 1000 rows, one transaction | 3.5 ms | 2.2 ms |
+| Update a row by primary key | 3.8 µs | 2.2 µs |
+| Read 20,000 rows | 4.9 ms | 21.4 ms |
+| Group 20,000 rows | 2.7 ms | 2.9 ms |
+| Join 20,000 rows with 1,000, and sum | 7.2 ms | 8.8 ms |
+| Sort 20,000 rows, take 10 | 2.4 ms | 2.5 ms |
+| First connection and table in a new process | 132 ms | 83 ms |
+
+The first use in a process is slower than the 50 ms that was the aim. Nearly all of it is .NET compiling the engine's code, so it happens once
+per process. An application published with `PublishReadyToRun` was about a quarter faster at this.
+
+The engine is one assembly of 683 KB.
+
+Through a server on the same computer, each command takes about 0.4 ms more, and opening a connection about 0.5 ms.
+
+## Development
+
+```
+dotnet test DoughnutsPublishing.DnPDB.Tests
+dotnet test DoughnutsPublishing.DnPDB.EFSpecTests
+dotnet run -c Release --project DoughnutsPublishing.DnPDB.Benchmarks
+```
+
+`EFSpecTests` runs Microsoft's conformance tests for EF Core providers. `docs/conformance.md` has the result.

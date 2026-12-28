@@ -1,0 +1,675 @@
+namespace DoughnutsPublishing.DnPDB.Engine;
+
+/// <summary>Definitions. Each statement gives a new version of the database, so DDL takes part in transactions like anything else.</summary>
+internal sealed class Ddl(Ctx c)
+{
+    private Root _root = c.Root;
+    private Catalog Catalog => _root.Catalog;
+
+    /// <returns>The new version, and for CREATE TABLE AS the number of rows.</returns>
+    public (Root Root, int Rows) Run(Statement s)
+    {
+        var rows = 0;
+        switch (s)
+        {
+            case CreateSchemaStatement x:
+                if (Catalog.Schemas.Contains(x.Name) || x.Name == Catalog.Information)
+                {
+                    if (!x.IfNotExists) throw Err.Make("42P06", $"Schema {x.Name} exists already.");
+                    break;
+                }
+                _root = _root.WithCatalog(Catalog.WithSchema(x.Name));
+                break;
+            case CreateTableStatement x: rows = CreateTable(x); break;
+            case CreateViewStatement x: CreateView(x); break;
+            case CreateIndexStatement x: CreateIndex(x); break;
+            case CreateSequenceStatement x: CreateSequence(x); break;
+            case AlterSequenceStatement x: AlterSequence(x); break;
+            case AlterTableStatement x:
+                foreach (var a in x.Actions) Alter(Table(x.Name), a);
+                break;
+            case RenameStatement x: Rename(x); break;
+            case MoveStatement x: Move(x); break;
+            case DropStatement x: Drop(x); break;
+            case TruncateStatement x: Truncate(x); break;
+            default: throw Err.Internal(s.GetType().Name);
+        }
+        return (_root, rows);
+    }
+
+    // ---- Names
+
+    private string SchemaOf(ObjectName n)
+    {
+        var schema = n.Schema ?? c.Session.Schema;
+        if (schema == Catalog.Information) throw Err.Make("42501", "INFORMATION_SCHEMA cannot be changed.");
+        return Catalog.Schemas.Contains(schema) ? schema : throw Err.Make("3F000", $"There is no schema {schema}.");
+    }
+
+    private T? Find<T>(ObjectName n) where T : class =>
+        (n.Schema != null ? Catalog.Find(n.Schema, n.Name) : Catalog.Find(c.Session.Schema, n.Name) ?? Catalog.Find(Catalog.DefaultSchema, n.Name)) as T;
+
+    private TableDef Table(ObjectName n) => Find<TableDef>(n) ?? throw Binder.NoTable(Catalog, n);
+
+    private bool IsFree(string schema, string name, bool ifNotExists)
+    {
+        if (Catalog.Find(schema, name) == null) return true;
+        return ifNotExists ? false : throw Err.Make("42P07", $"{schema}.{name} exists already.");
+    }
+
+    private static int Column(TableDef t, string name)
+    {
+        var i = t.Find(name);
+        return i >= 0 ? i : throw Err.Make("42703", $"Table {t.Name} has no column {name}.");
+    }
+
+    private static int[] Columns(TableDef t, List<string> names)
+    {
+        var columns = names.ConvertAll(n => Column(t, n));
+        return columns.Distinct().Count() == columns.Count ? [.. columns] : throw Err.Make("42701", "A column is named twice.");
+    }
+
+    // ---- Putting tables in place
+
+    private void Put(TableDef def, Func<object, TableData?> data) => _root = _root.WithTable(Catalog.With(def.Schema, def.Name, def), def, data);
+
+    /// <summary>A definition that stores rows as before.</summary>
+    private TableDef Redefine(TableDef def)
+    {
+        var old = _root.Table(def.Id);
+        Put(def, token => old.Redefine(def, token, old.Identity));
+        def.Rules(_root);
+        return def;
+    }
+
+    /// <summary>Writes every row anew, for a definition that stores them differently.</summary>
+    private TableDef Rebuild(TableDef old, TableDef def, Func<SqlValue[], SqlValue[]>? map = null, SequenceState? identity = null)
+    {
+        var data = _root.Table(old.Id);
+        Put(def, token =>
+        {
+            var t = new TableData(def, token, identity ?? (def.IdentityColumn >= 0 ? data.Identity : null)) { NextRowId = data.NextRowId };
+            if (old.RowIdColumn >= 0)
+            {
+                var last = data.Rows.Last();
+                t.NextRowId = last.Previous() ? last.Key + 1 : 0;
+            }
+            var cursor = data.Rows.First();
+            while (cursor.Next())
+            {
+                c.Tick();
+                t.Insert(map?.Invoke(cursor.Value) ?? (SqlValue[])cursor.Value.Clone());
+            }
+            return t;
+        });
+        def.Rules(_root);
+        return def;
+    }
+
+    private static TableDef Keyed(TableDef t) => t with { RowIdColumn = TableDef.ChooseRowId(t.Columns, t.Indexes) };
+
+    /// <summary>Views are kept as text, so whether they still work shows when they are bound.</summary>
+    private void CheckViews(bool cascade)
+    {
+        var broken = true;
+        while (broken)
+        {
+            broken = false;
+            foreach (var v in Catalog.Views)
+            {
+                try { new Binder(_root, v.Schema, [], false).Query(v.Query, null, null); }
+                catch (DnpDbException ex)
+                {
+                    if (!cascade) throw Err.Make("2BP01", $"View {v.Schema}.{v.Name} depends on this: {ex.Message}");
+                    _root = _root.WithCatalog(Catalog.Without(v.Schema, v.Name));
+                    broken = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // ---- CREATE TABLE
+
+    private int CreateTable(CreateTableStatement s)
+    {
+        var schema = SchemaOf(s.Name);
+        if (!IsFree(schema, s.Name.Name, s.IfNotExists)) return 0;
+        if (s.As != null) return CreateTableAs(s, schema);
+        var names = new HashSet<string>();
+        foreach (var column in s.Columns) if (!names.Add(column.Name)) throw Err.Make("42701", $"Column {column.Name} is defined twice.");
+        if (s.Columns.Count(x => x.Identity != null) > 1) throw Err.Make("42P16", "A table can have only one identity column.");
+        var t = new TableDef(Catalog.NextTableId, schema, s.Name.Name, [.. s.Columns.Select(Define)]);
+        foreach (var k in s.Columns.SelectMany(x => x.Constraints).Concat(s.Constraints)) if (k is not ForeignSpec) t = With(t, k);
+        t = Keyed(t);
+        Put(t, token => new TableData(t, token, t.IdentityColumn >= 0 ? new SequenceState(t.Columns[t.IdentityColumn].Identity!.Start) : null));
+        t.Rules(_root);
+        foreach (var k in s.Columns.SelectMany(x => x.Constraints).Concat(s.Constraints))
+            if (k is ForeignSpec) t = Redefine(With(t, k));
+        return 0;
+    }
+
+    private int CreateTableAs(CreateTableStatement s, string schema)
+    {
+        var b = new Binder(_root, c.Session.Schema, [], false);
+        var q = b.Query(s.As!, null, null);
+        if (s.AsColumns != null && s.AsColumns.Count != q.Cols.Length) throw Err.Make("42811", $"The query has {q.Cols.Length} column(s), but {s.AsColumns.Count} name(s) are given.");
+        var columns = q.Cols.Select((x, i) => new ColumnDef(s.AsColumns?[i] ?? x.Name, Storable(x))).ToArray();
+        if (columns.Select(x => x.Name).Distinct().Count() != columns.Length) throw Err.Make("42701", "Two columns have the same name.");
+        var t = new TableDef(Catalog.NextTableId, schema, s.Name.Name, columns);
+        var rows = new List<SqlValue[]>();
+        if (s.WithData)
+        {
+            var run = new Ctx { Root = _root, Session = c.Session, Params = [], Rows = new SqlValue[]?[b.Slots], Cache = new object?[b.Caches], Now = c.Now, Cancel = c.Cancel };
+            foreach (var _ in q.Op.Run(run)) rows.Add([.. run.Rows[q.Slot]!.Select((v, i) => Convert.Store(v, columns[i].Type, columns[i].Name, c.Zone)), SqlValue.Null]);
+        }
+        Put(t, token =>
+        {
+            var data = new TableData(t, token, null);
+            foreach (var r in rows) data.Insert(r);
+            return data;
+        });
+        return rows.Count;
+
+        static SqlType Storable(Col x) => x.Type.Code switch
+        {
+            SqlTypeCode.Null => throw Err.Make("42P16", $"Column {x.Name} is only NULL. Give it a type with CAST."),
+            SqlTypeCode.Numeric when x.Type.Length < 0 => SqlType.DecFloat,
+            SqlTypeCode.VarChar when x.Type.Length == 0 => new SqlType(SqlTypeCode.VarChar, 1),
+            _ => x.Type
+        };
+    }
+
+    private static ColumnDef Define(ColumnSpec s)
+    {
+        if ((s.Default != null ? 1 : 0) + (s.Generated != null ? 1 : 0) + (s.Identity != null ? 1 : 0) > 1) throw Err.Make("42601", $"Column {s.Name} can have only one of DEFAULT, GENERATED and IDENTITY.");
+        if (s.Default != null) NoSubquery(s.Default.E);
+        return new ColumnDef(s.Name, s.Type)
+        {
+            Nullable = !s.NotNull && s.Identity == null && !s.Constraints.Exists(k => k is KeySpec { Primary: true }),
+            Default = s.Default?.Sql, Generated = s.Generated?.Sql, Identity = s.Identity == null ? null : Identity(s.Type, s.Identity, s.IdentityAlways)
+        };
+    }
+
+    private static void NoSubquery(Expr e)
+    {
+        if (e is SubqueryExpr or ExistsExpr or InQueryExpr or QuantifiedExpr) throw Err.Unsupported("A subquery in a definition", e.Pos);
+        foreach (var k in e.Kids) NoSubquery(k);
+    }
+
+    private static IdentityDef Identity(SqlType type, SequenceOptions o, bool always)
+    {
+        var (start, min, max) = Range(type, o);
+        return new IdentityDef(start, o.Increment, min, max, o.Cycle, always);
+    }
+
+    private static (long Start, long Min, long Max) Range(SqlType type, SequenceOptions o)
+    {
+        var (low, high) = type.Code switch
+        {
+            SqlTypeCode.TinyInt => (sbyte.MinValue, sbyte.MaxValue),
+            SqlTypeCode.SmallInt => (short.MinValue, short.MaxValue),
+            SqlTypeCode.Integer => (int.MinValue, int.MaxValue),
+            SqlTypeCode.BigInt => (long.MinValue, long.MaxValue),
+            _ => throw Err.Make("42804", $"Generated numbers need a whole-number type, not {type}.")
+        };
+        var up = o.Increment > 0;
+        // Going up from 1, or down from -1, unless a start on the other side is given
+        var min = o.Min ?? (up && (o.Start ?? 1) >= 1 ? 1 : low);
+        var max = o.Max ?? (up || (o.Start ?? -1) > -1 ? high : -1);
+        var start = o.Start ?? (up ? min : max);
+        if (min >= max || start < min || start > max || min < low || max > high) throw Err.Make("2200H", "The start, minimum and maximum do not go together.");
+        return (start, min, max);
+    }
+
+    // ---- Constraints
+
+    private static string NewName(TableDef t, string wanted)
+    {
+        var name = wanted;
+        for (var n = 1; HasName(t, name); n++) name = $"{wanted}_{n}";
+        return name;
+    }
+
+    private static bool HasName(TableDef t, string name) => Array.Exists(t.Indexes, i => i.Name == name) || Array.Exists(t.Checks, k => k.Name == name) || Array.Exists(t.Foreign, f => f.Name == name);
+
+    private TableDef With(TableDef t, ConstraintSpec s)
+    {
+        if (s.Name != null && HasName(t, s.Name)) throw Err.Make("42710", $"Table {t.Name} has a constraint or index {s.Name} already.");
+        switch (s)
+        {
+            case KeySpec k:
+            {
+                var columns = Columns(t, k.Columns);
+                if (k.Primary && t.PrimaryKey != null) throw Err.Make("42P16", $"Table {t.Name} has a primary key already.");
+                foreach (var i in columns) CheckIndexable(t.Columns[i]);
+                if (k.Primary) t = t with { Columns = [.. t.Columns.Select((x, i) => columns.Contains(i) ? x with { Nullable = false } : x)] };
+                var name = k.Name ?? NewName(t, k.Primary ? $"PK_{t.Name}" : $"UQ_{t.Name}_{string.Join('_', k.Columns)}");
+                return t with { Indexes = [.. t.Indexes, new IndexDef(name, columns, true) { Constraint = true, Primary = k.Primary, NullsDistinct = k.NullsDistinct }] };
+            }
+            case CheckSpec k:
+                NoSubquery(k.Condition.E);
+                return t with { Checks = [.. t.Checks, new CheckDef(k.Name ?? NewName(t, $"CK_{t.Name}"), k.Condition.Sql)] };
+            case ForeignSpec f:
+            {
+                var columns = Columns(t, f.Columns);
+                var target = Find<TableDef>(f.Target) is { } found ? found.Id == t.Id ? t : found : throw Binder.NoTable(Catalog, f.Target);
+                var targets = f.TargetColumns != null ? Columns(target, f.TargetColumns) : target.PrimaryKey?.Columns ?? throw Err.Make("42830", $"Table {target.Name} has no primary key to refer to.");
+                if (targets.Length != columns.Length) throw Err.Make("42830", "The foreign key and what it refers to differ in length.");
+                if (!Array.Exists(target.Indexes, i => i.Unique && i.Columns.Length == targets.Length && i.Columns.All(targets.Contains)))
+                    throw Err.Make("42830", $"The columns ({string.Join(", ", targets.Select(i => target.Columns[i].Name))}) of table {target.Name} have no primary key or unique constraint.");
+                for (var i = 0; i < columns.Length; i++)
+                    if (t.Columns[columns[i]].Type.Kind != target.Columns[targets[i]].Type.Kind)
+                        throw Err.Make("42804", $"Column {t.Columns[columns[i]].Name} is {t.Columns[columns[i]].Type}, but {target.Name}.{target.Columns[targets[i]].Name} is {target.Columns[targets[i]].Type}.");
+                var name = f.Name ?? NewName(t, $"FK_{t.Name}_{string.Join('_', f.Columns)}");
+                return t with { Foreign = [.. t.Foreign, new ForeignDef(name, columns, target.Id, targets, f.OnDelete, f.OnUpdate)] };
+            }
+            default: throw Err.Internal(s.GetType().Name);
+        }
+    }
+
+    private static void CheckIndexable(ColumnDef x)
+    {
+        if (x.Type.Code == SqlTypeCode.Json) throw Err.Make("42804", $"Column {x.Name} is JSON, which cannot be a key or indexed.");
+    }
+
+    private void CreateIndex(CreateIndexStatement s)
+    {
+        var t = Table(s.Table);
+        if (HasName(t, s.Name)) { if (s.IfNotExists) return; throw Err.Make("42P07", $"Table {t.Name} has an index or constraint {s.Name} already."); }
+        var columns = Columns(t, s.Columns);
+        foreach (var i in columns) CheckIndexable(t.Columns[i]);
+        Rebuild(t, t with { Indexes = [.. t.Indexes, new IndexDef(s.Name, columns, s.Unique)] });
+    }
+
+    // ---- Views and sequences
+
+    private void CreateView(CreateViewStatement s)
+    {
+        var schema = SchemaOf(s.Name);
+        if (!(s.Replace && Catalog.Find(schema, s.Name.Name) is ViewDef)) IsFree(schema, s.Name.Name, false);
+        var q = new Binder(_root, schema, [], false).Query(s.Query, null, null);
+        if (s.Columns != null && s.Columns.Count != q.Cols.Length) throw Err.Make("42811", $"The query has {q.Cols.Length} column(s), but {s.Columns.Count} name(s) are given.");
+        var names = s.Columns ?? [.. q.Cols.Select(x => x.Name)];
+        if (names.Distinct().Count() != names.Count) throw Err.Make("42701", "Two columns of the view have the same name.");
+        // The names are fixed now, so that SELECT * keeps its meaning only as long as the tables do
+        _root = _root.WithCatalog(Catalog.With(schema, s.Name.Name, new ViewDef(schema, s.Name.Name, [.. names], s.Sql)));
+        if (s.Replace) CheckViews(false);
+    }
+
+    private void CreateSequence(CreateSequenceStatement s)
+    {
+        var schema = SchemaOf(s.Name);
+        if (!IsFree(schema, s.Name.Name, s.IfNotExists)) return;
+        var (start, min, max) = Range(s.Options.Type, s.Options);
+        _root = _root.WithCatalog(Catalog.With(schema, s.Name.Name, new SequenceDef(schema, s.Name.Name, s.Options.Type, start, s.Options.Increment, min, max, s.Options.Cycle, new SequenceState(start))));
+    }
+
+    private void AlterSequence(AlterSequenceStatement s)
+    {
+        var old = Find<SequenceDef>(s.Name) ?? throw Err.Make("42704", $"There is no sequence {s.Name}.");
+        var o = s.Options;
+        var given = s.Given;
+        var increment = given.Contains("INCREMENT") ? o.Increment : old.Increment;
+        var (_, low, high) = Range(old.Type, new SequenceOptions { Increment = increment });
+        var next = old with
+        {
+            Increment = increment, Cycle = given.Contains("CYCLE") ? o.Cycle : old.Cycle, Start = o.Start ?? old.Start,
+            Min = given.Contains("MIN") ? o.Min ?? low : old.Min, Max = given.Contains("MAX") ? o.Max ?? high : old.Max, State = old.State.Copy()
+        };
+        if (next.Min >= next.Max) throw Err.Make("2200H", "The minimum must be below the maximum.");
+        if (o.Restart) next.State.Restart(o.RestartWith ?? next.Start);
+        _root = _root.WithCatalog(Catalog.With(old.Schema, old.Name, next));
+    }
+
+    // ---- ALTER TABLE
+
+    private void Alter(TableDef t, AlterAction action)
+    {
+        switch (action)
+        {
+            case AddColumn a: Add(t, a); break;
+            case DropColumn a: Drop(t, a); break;
+            case AddConstraint { Constraint: ForeignSpec f }:
+                t = Redefine(With(t, f));
+                CheckForeign(t);
+                break;
+            case AddConstraint { Constraint: KeySpec k }:
+                var keyed = Keyed(With(t, k));
+                CheckNulls(t, keyed);
+                Rebuild(t, keyed);
+                break;
+            case AddConstraint a:
+                CheckRows(Redefine(With(t, a.Constraint)));
+                break;
+            case DropConstraint a: Drop(t, a); break;
+            case RenameColumn a: Rename(t, a); break;
+            case AlterColumn a: Change(t, a); break;
+        }
+    }
+
+    private void CheckForeign(TableDef t) => new Writer(At(_root)).CheckAll(t, t.Foreign[^1]);
+
+    private Ctx At(Root root) => new() { Root = root, Session = c.Session, Params = [], Rows = [], Cache = [], Now = c.Now, Cancel = c.Cancel };
+
+    private void CheckNulls(TableDef old, TableDef def)
+    {
+        var cursor = _root.Table(old.Id).Rows.First();
+        while (cursor.Next())
+            for (var i = 0; i < def.Columns.Length; i++)
+                if (!def.Columns[i].Nullable && cursor.Value[i].IsNull) throw Err.Make("23502", $"Column \"{def.Columns[i].Name}\" of table \"{def.Name}\" holds NULL.");
+    }
+
+    private void CheckRows(TableDef t)
+    {
+        var rules = t.Rules(_root);
+        var rc = rules.Begin(At(_root));
+        var cursor = _root.Table(t.Id).Rows.First();
+        while (cursor.Next()) rules.Finish(rc, t, (SqlValue[])cursor.Value.Clone());
+    }
+
+    private void Add(TableDef t, AddColumn a)
+    {
+        if (t.Find(a.Column.Name) >= 0) { if (a.IfNotExists) return; throw Err.Make("42701", $"Table {t.Name} has a column {a.Column.Name} already."); }
+        var column = Define(a.Column);
+        if (column.Identity != null && t.IdentityColumn >= 0) throw Err.Make("42P16", "A table can have only one identity column.");
+        var at = t.Columns.Length;
+        var def = t with { Columns = [.. t.Columns, column] };
+        foreach (var k in a.Column.Constraints) if (k is not ForeignSpec) def = With(def, k);
+        def = Keyed(def);
+        // Existing rows get what an INSERT without the column would give them
+        var rules = def.Rules(_root);
+        var rc = rules.Begin(At(_root));
+        var identity = column.Identity == null ? _root.Table(t.Id).Identity : new SequenceState(column.Identity.Start);
+        var probe = new TableData(def, new object(), identity);
+        def = Rebuild(t, def, row =>
+        {
+            SqlValue[] wide = [.. row[..^1], SqlValue.Null, row[^1]];
+            if (column.Generated == null) wide[at] = TableRules.Default(rc, probe, at);
+            rules.Finish(rc, def, wide);
+            return wide;
+        }, identity);
+        foreach (var k in a.Column.Constraints)
+            if (k is ForeignSpec) { def = Redefine(With(def, k)); CheckForeign(def); }
+    }
+
+    private void Drop(TableDef t, DropColumn a)
+    {
+        var at = t.Find(a.Name);
+        if (at < 0) { if (a.IfExists) return; Column(t, a.Name); }
+        if (t.Columns.Length == 1) throw Err.Make("42P16", $"{a.Name} is the only column of table {t.Name}.");
+        // What uses only this column goes with it; what uses others too needs CASCADE
+        foreach (var i in t.Indexes)
+            if (i.Constraint && i.Columns.Contains(at) && (i.Columns.Length > 1 || IsTarget(t, i)) && !a.Cascade) throw InUse($"constraint {i.Name}");
+        foreach (var f in t.Foreign) if (f.Columns.Length > 1 && f.Columns.Contains(at) && !a.Cascade) throw InUse($"foreign key {f.Name}");
+        if (a.Cascade) DropReferences(t, f => f.TargetColumns.Contains(at));
+        t = Catalog.Table(t.Id);
+        var checks = t.Checks.Where(k => !Uses(k.Sql, a.Name)).ToArray();
+        if (Array.Find(t.Checks, k => Uses(k.Sql, a.Name) && t.Columns.Any(x => x.Name != a.Name && Uses(k.Sql, x.Name))) is { } check && !a.Cascade) throw InUse($"check {check.Name}");
+        if (Array.Find(t.Columns, x => x.Generated != null && x.Name != a.Name && Uses(x.Generated, a.Name)) is { } g) throw InUse($"generated column {g.Name}");
+        int Moved(int i) => i > at ? i - 1 : i;
+        int[] Shift(int[] columns) => Array.ConvertAll(columns, Moved);
+        var def = Keyed(t with
+        {
+            Columns = [.. t.Columns.Where((_, i) => i != at)], Checks = checks,
+            Indexes = [.. t.Indexes.Where(i => !i.Columns.Contains(at)).Select(i => i with { Columns = Shift(i.Columns) })],
+            Foreign = [.. t.Foreign.Where(f => !f.Columns.Contains(at)).Select(f => f with { Columns = Shift(f.Columns), TargetColumns = f.Target == t.Id ? Shift(f.TargetColumns) : f.TargetColumns })]
+        });
+        Rebuild(t, def, row => [.. row[..at], .. row[(at + 1)..]]);
+        // Others that refer to this table know its columns by number
+        foreach (var other in Catalog.Tables.Where(o => o.Id != t.Id && o.Foreign.Any(f => f.Target == t.Id)).ToList())
+            Redefine(other with { Foreign = [.. other.Foreign.Select(f => f.Target == t.Id ? f with { TargetColumns = Shift(f.TargetColumns) } : f)] });
+        CheckViews(a.Cascade);
+
+        DnpDbException InUse(string what) => Err.Make("2BP01", $"Column {a.Name} of table {t.Name} is used by {what}.");
+    }
+
+    private static bool Uses(string sql, string column) => Lexer.Read(sql).Exists(k => k.Kind is TokenKind.Word or TokenKind.Quoted && k.Text == column);
+
+    private bool IsTarget(TableDef t, IndexDef i) =>
+        Catalog.ReferencesTo(t.Id).Exists(r => r.Key.TargetColumns.Length == i.Columns.Length && r.Key.TargetColumns.All(i.Columns.Contains)
+            // Another key on the same columns can take over
+            && t.Indexes.Count(o => o.Unique && o.Columns.Length == i.Columns.Length && o.Columns.All(i.Columns.Contains)) == 1);
+
+    private void DropReferences(TableDef t, Func<ForeignDef, bool> which)
+    {
+        foreach (var other in Catalog.Tables.Where(o => o.Foreign.Any(f => f.Target == t.Id && which(f))).ToList())
+            Redefine(other with { Foreign = [.. other.Foreign.Where(f => !(f.Target == t.Id && which(f)))] });
+    }
+
+    private void Drop(TableDef t, DropConstraint a)
+    {
+        if (Array.Find(t.Indexes, i => i.Constraint && i.Name == a.Name) is { } index)
+        {
+            if (IsTarget(t, index))
+            {
+                if (!a.Cascade) throw Err.Make("2BP01", $"A foreign key refers to constraint {a.Name}.");
+                DropReferences(t, f => f.TargetColumns.Length == index.Columns.Length && f.TargetColumns.All(index.Columns.Contains));
+                t = Catalog.Table(t.Id);
+            }
+            Rebuild(t, Keyed(t with { Indexes = [.. t.Indexes.Where(i => i.Name != a.Name)] }));
+        }
+        else if (Array.Exists(t.Checks, k => k.Name == a.Name)) Redefine(t with { Checks = [.. t.Checks.Where(k => k.Name != a.Name)] });
+        else if (Array.Exists(t.Foreign, f => f.Name == a.Name)) Redefine(t with { Foreign = [.. t.Foreign.Where(f => f.Name != a.Name)] });
+        else if (!a.IfExists) throw Err.Make("42704", $"Table {t.Name} has no constraint {a.Name}.");
+    }
+
+    private void Rename(TableDef t, RenameColumn a)
+    {
+        var at = Column(t, a.From);
+        if (t.Find(a.To) >= 0) throw Err.Make("42701", $"Table {t.Name} has a column {a.To} already.");
+        Redefine(t with
+        {
+            Columns = [.. t.Columns.Select((x, i) => (i == at ? x with { Name = a.To } : x) with { Generated = x.Generated == null ? null : Replace(x.Generated) })],
+            Checks = [.. t.Checks.Select(k => k with { Sql = Replace(k.Sql) })]
+        });
+        CheckViews(false);
+
+        string Replace(string sql)
+        {
+            foreach (var k in Lexer.Read(sql).AsEnumerable().Reverse())
+                if (k.Kind is TokenKind.Word or TokenKind.Quoted && k.Text == a.From) sql = sql[..k.Start] + Quote(a.To) + sql[k.End..];
+            return sql;
+        }
+    }
+
+    public static string Quote(string name) => "\"" + name.Replace("\"", "\"\"") + "\"";
+
+    private void Change(TableDef t, AlterColumn a)
+    {
+        var at = Column(t, a.Name);
+        var x = t.Columns[at];
+        TableDef With(ColumnDef column) => t with { Columns = [.. t.Columns.Select((o, i) => i == at ? column : o)] };
+        switch (a.Change)
+        {
+            case ColumnChange.SetDefault:
+                if (x.Generated != null || x.Identity != null) throw Err.Make("42601", $"Column {x.Name} is generated, and cannot have a default.");
+                Redefine(With(x with { Default = a.Default!.Sql }));
+                break;
+            case ColumnChange.DropDefault: Redefine(With(x with { Default = null })); break;
+            case ColumnChange.SetNotNull:
+                var strict = With(x with { Nullable = false });
+                CheckNulls(t, strict);
+                Redefine(strict);
+                break;
+            case ColumnChange.DropNotNull:
+                if (t.PrimaryKey?.Columns.Contains(at) == true || x.Identity != null) throw Err.Make("42P16", $"Column {x.Name} is part of the primary key or an identity, and cannot be NULL.");
+                Redefine(With(x with { Nullable = true }));
+                break;
+            case ColumnChange.DropExpression:
+                if (x.Generated == null) throw Err.Make("42P16", $"Column {x.Name} is not generated.");
+                Redefine(With(x with { Generated = null }));
+                break;
+            case ColumnChange.DropIdentity:
+                if (x.Identity == null) throw Err.Make("42P16", $"Column {x.Name} is not an identity.");
+                Rebuild(t, With(x with { Identity = null }));
+                break;
+            case ColumnChange.AddIdentity:
+                if (t.IdentityColumn >= 0) throw Err.Make("42P16", "A table can have only one identity column.");
+                if (x.Default != null || x.Generated != null) throw Err.Make("42601", $"Column {x.Name} has a default or expression.");
+                var identity = Identity(x.Type, a.Identity!, a.Always);
+                var state = new SequenceState(identity.Start);
+                var cursor = _root.Table(t.Id).Rows.First();
+                while (cursor.Next()) if (!cursor.Value[at].IsNull) state.Pass(cursor.Value[at].Bits, identity.Increment);
+                var numbered = With(x with { Identity = identity, Nullable = false });
+                CheckNulls(t, numbered);
+                Rebuild(t, numbered, identity: state);
+                break;
+            case ColumnChange.RestartIdentity:
+                if (x.Identity == null) throw Err.Make("42P16", $"Column {x.Name} is not an identity.");
+                Rebuild(t, t with { }, identity: new SequenceState(a.Identity!.RestartWith ?? x.Identity.Start));
+                break;
+            case ColumnChange.Type:
+                if (!Convert.CanCast(x.Type, a.Type!)) throw Err.Make("42846", $"{x.Type} cannot be converted to {a.Type}.");
+                var changed = x with { Type = a.Type!, Identity = x.Identity == null ? null : Widen(x.Identity, x.Type, a.Type!) };
+                foreach (var f in t.Foreign.Where(f => f.Columns.Contains(at)).Select(f => (f, Catalog.Table(f.Target).Columns[f.TargetColumns[Array.IndexOf(f.Columns, at)]].Type))
+                    .Concat(Catalog.ReferencesTo(t.Id).Where(r => r.Key.TargetColumns.Contains(at)).Select(r => (r.Key, r.Table.Columns[r.Key.Columns[Array.IndexOf(r.Key.TargetColumns, at)]].Type))))
+                    if (f.Item2.Kind != a.Type!.Kind) throw Err.Make("42804", $"Foreign key {f.Item1.Name} connects column {x.Name} with a column of type {f.Item2}.");
+                Rebuild(t, Keyed(With(changed)), row =>
+                {
+                    var next = (SqlValue[])row.Clone();
+                    // Text forms depend on the old type; what does not fit is an error, not cut off
+                    var v = next[at];
+                    if (!v.IsNull && a.Type!.IsString && v.Kind != Kind.String) v = SqlValue.Str(Convert.ToText(v, x.Type));
+                    next[at] = Convert.Store(v, a.Type!, x.Name, c.Zone);
+                    return next;
+                });
+                CheckRows(Catalog.Table(t.Id));
+                CheckViews(false);
+                break;
+        }
+
+        static IdentityDef Widen(IdentityDef i, SqlType from, SqlType to)
+        {
+            var (_, _, oldMax) = Range(from, new SequenceOptions());
+            var (_, _, max) = Range(to, new SequenceOptions());
+            return i with { Max = i.Max == oldMax ? max : Math.Min(i.Max, max) };
+        }
+    }
+
+    // ---- RENAME, SET SCHEMA, DROP, TRUNCATE
+
+    private void Rename(RenameStatement s)
+    {
+        if (s.Kind == "INDEX")
+        {
+            var parts = s.Name.Name.Split('\0');
+            var (table, index) = parts.Length == 2 ? (Table(new ObjectName(s.Name.Schema, parts[0])), parts[1]) : (IndexOwner(s.Name), s.Name.Name);
+            if (!Array.Exists(table.Indexes, i => i.Name == index)) throw Err.Make("42704", $"Table {table.Name} has no index {index}.");
+            if (HasName(table, s.To)) throw Err.Make("42710", $"Table {table.Name} has a constraint or index {s.To} already.");
+            Redefine(table with { Indexes = [.. table.Indexes.Select(i => i.Name == index ? i with { Name = s.To } : i)] });
+            return;
+        }
+        if (s.Kind == "SEQUENCE")
+        {
+            var q = Find<SequenceDef>(s.Name) ?? throw Err.Make("42704", $"There is no sequence {s.Name}.");
+            IsFree(q.Schema, s.To, false);
+            _root = _root.WithCatalog(Catalog.Without(q.Schema, q.Name).With(q.Schema, s.To, q with { Name = s.To }));
+            CheckDefaults();
+            return;
+        }
+        var t = Table(s.Name);
+        IsFree(t.Schema, s.To, false);
+        Replace(t, t with { Name = s.To });
+    }
+
+    private void Replace(TableDef t, TableDef def)
+    {
+        var data = _root.Table(t.Id);
+        _root = _root.WithTable(Catalog.Without(t.Schema, t.Name).With(def.Schema, def.Name, def), def, token => data.Redefine(def, token, data.Identity));
+        def.Rules(_root);
+        CheckViews(false);
+    }
+
+    private void Move(MoveStatement s)
+    {
+        var schema = SchemaOf(new ObjectName(s.Schema, ""));
+        if (s.Kind == "SEQUENCE")
+        {
+            var q = Find<SequenceDef>(s.Name) ?? throw Err.Make("42704", $"There is no sequence {s.Name}.");
+            if (q.Schema == schema) return;
+            IsFree(schema, q.Name, false);
+            _root = _root.WithCatalog(Catalog.Without(q.Schema, q.Name).With(schema, q.Name, q with { Schema = schema }));
+            CheckDefaults();
+            return;
+        }
+        var t = Table(s.Name);
+        if (t.Schema == schema) return;
+        IsFree(schema, t.Name, false);
+        Replace(t, t with { Schema = schema });
+    }
+
+    private void CheckDefaults()
+    {
+        foreach (var t in Catalog.Tables.Where(t => t.Columns.Any(x => x.Default != null)))
+        {
+            try { _ = new TableRules(t, _root); }
+            catch (DnpDbException ex) { throw Err.Make("2BP01", $"Table {t.Name} depends on this: {ex.Message}"); }
+        }
+    }
+
+    private TableDef IndexOwner(ObjectName index)
+    {
+        var owners = Catalog.Tables.Where(t => (index.Schema == null || t.Schema == index.Schema) && t.Indexes.Any(i => !i.Constraint && i.Name == index.Name)).ToList();
+        return owners.Count switch
+        {
+            1 => owners[0],
+            0 => throw Err.Make("42704", $"There is no index {index}."),
+            _ => throw Err.Make("42725", $"Several tables have an index {index}. Name the table: DROP INDEX {index} ON table.")
+        };
+    }
+
+    private void Drop(DropStatement s)
+    {
+        switch (s.Kind)
+        {
+            case "INDEX":
+                TableDef owner;
+                try { owner = s.On != null ? Table(s.On) : IndexOwner(s.Name); }
+                catch (DnpDbException ex) when (s.IfExists && ex.SqlState is "42704" or "42P01" && s.IfExists) { return; }
+                if (Array.Find(owner.Indexes, i => i.Name == s.Name.Name) is not { } index)
+                {
+                    if (s.IfExists) return;
+                    throw Err.Make("42704", $"Table {owner.Name} has no index {s.Name.Name}.");
+                }
+                if (index.Constraint) throw Err.Make("2BP01", $"{index.Name} is a constraint. Use ALTER TABLE {owner.Name} DROP CONSTRAINT.");
+                if (IsTarget(owner, index)) throw Err.Make("2BP01", $"A foreign key refers to index {index.Name}.");
+                Rebuild(owner, owner with { Indexes = [.. owner.Indexes.Where(i => i.Name != index.Name)] });
+                return;
+            case "SCHEMA":
+                if (!Catalog.Schemas.Contains(s.Name.Name)) { if (s.IfExists) return; throw Err.Make("3F000", $"There is no schema {s.Name.Name}."); }
+                if (s.Name.Name == Catalog.DefaultSchema) throw Err.Make("42501", "Schema PUBLIC cannot be dropped.");
+                var inside = Catalog.Views.Select(v => (v.Schema, v.Name, Kind: "VIEW")).Concat(Catalog.Tables.Select(t => (t.Schema, t.Name, Kind: "TABLE")))
+                    .Concat(Catalog.Sequences.Select(q => (q.Schema, q.Name, Kind: "SEQUENCE"))).Where(o => o.Schema == s.Name.Name).ToList();
+                if (inside.Count > 0 && !s.Cascade) throw Err.Make("2BP01", $"Schema {s.Name.Name} is not empty. Add CASCADE to drop what is in it.");
+                foreach (var o in inside) Drop(new DropStatement(o.Kind, new ObjectName(o.Schema, o.Name), true, true));
+                _root = _root.WithCatalog(Catalog.WithoutSchema(s.Name.Name));
+                return;
+            case "VIEW":
+                if (Find<ViewDef>(s.Name) is not { } view) { if (s.IfExists) return; throw Err.Make("42P01", $"There is no view {s.Name}."); }
+                _root = _root.WithCatalog(Catalog.Without(view.Schema, view.Name));
+                CheckViews(s.Cascade);
+                return;
+            case "SEQUENCE":
+                if (Find<SequenceDef>(s.Name) is not { } sequence) { if (s.IfExists) return; throw Err.Make("42704", $"There is no sequence {s.Name}."); }
+                _root = _root.WithCatalog(Catalog.Without(sequence.Schema, sequence.Name));
+                CheckDefaults();
+                return;
+            default:
+                if (Find<TableDef>(s.Name) is not { } t) { if (s.IfExists) return; throw Binder.NoTable(Catalog, s.Name); }
+                if (Catalog.ReferencesTo(t.Id).Find(r => r.Table.Id != t.Id) is { Key: not null } used && !s.Cascade) throw Err.Make("2BP01", $"Foreign key {used.Key.Name} of table {used.Table.Name} refers to table {t.Name}.");
+                DropReferences(t, _ => true);
+                _root = _root.WithTable(Catalog.Without(t.Schema, t.Name), t, _ => null);
+                CheckViews(s.Cascade);
+                return;
+        }
+    }
+
+    private void Truncate(TruncateStatement s)
+    {
+        var t = Table(s.Table);
+        if (Catalog.ReferencesTo(t.Id).Exists(r => r.Table.Id != t.Id)) throw Err.Make("2BP01", $"Another table refers to {t.Name}. Use DELETE.");
+        var identity = s.RestartIdentity && t.IdentityColumn >= 0 ? new SequenceState(t.Columns[t.IdentityColumn].Identity!.Start) : _root.Table(t.Id).Identity;
+        Put(t, token => new TableData(t, token, identity) { NextRowId = _root.Table(t.Id).NextRowId });
+    }
+}

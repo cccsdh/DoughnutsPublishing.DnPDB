@@ -1,0 +1,187 @@
+using System.Globalization;
+using System.Text.Json;
+using DoughnutsPublishing.DnPDB.Engine;
+
+namespace DoughnutsPublishing.DnPDB;
+
+/// <summary>Between .NET values and SQL values.</summary>
+internal static class Clr
+{
+    public static Type TypeOf(SqlType t) => t.Code switch
+    {
+        SqlTypeCode.Boolean => typeof(bool),
+        SqlTypeCode.TinyInt => typeof(sbyte),
+        SqlTypeCode.SmallInt => typeof(short),
+        SqlTypeCode.Integer => typeof(int),
+        SqlTypeCode.BigInt => typeof(long),
+        SqlTypeCode.Numeric or SqlTypeCode.DecFloat => typeof(decimal),
+        SqlTypeCode.Real => typeof(float),
+        SqlTypeCode.Double => typeof(double),
+        SqlTypeCode.Char or SqlTypeCode.VarChar or SqlTypeCode.Clob or SqlTypeCode.Json => typeof(string),
+        SqlTypeCode.Binary or SqlTypeCode.VarBinary or SqlTypeCode.Blob => typeof(byte[]),
+        SqlTypeCode.Date => typeof(DateOnly),
+        SqlTypeCode.Time => typeof(TimeOnly),
+        SqlTypeCode.Timestamp => typeof(DateTime),
+        SqlTypeCode.TimestampTz => typeof(DateTimeOffset),
+        SqlTypeCode.IntervalDT => typeof(TimeSpan),
+        SqlTypeCode.IntervalYM => typeof(int), // months
+        SqlTypeCode.Uuid => typeof(Guid),
+        _ => typeof(object)
+    };
+
+    public static object ToObject(in SqlValue v, SqlType t) => v.Kind switch
+    {
+        Kind.Null => DBNull.Value,
+        Kind.Boolean => v.IsTrue,
+        Kind.Integer => t.Code switch
+        {
+            // Without the first cast, all of them would become decimals
+            SqlTypeCode.Integer => (object)(int)v.Bits,
+            SqlTypeCode.SmallInt => (short)v.Bits,
+            SqlTypeCode.TinyInt => (sbyte)v.Bits,
+            SqlTypeCode.Numeric or SqlTypeCode.DecFloat => (decimal)v.Bits,
+            _ => v.Bits
+        },
+        Kind.Decimal => v.AsDecimal,
+        Kind.Double => t.Code == SqlTypeCode.Real ? (object)(float)v.AsDouble : v.AsDouble,
+        Kind.String or Kind.Json => v.AsString,
+        Kind.Binary => v.AsBytes.Clone(), // the stored bytes must not change
+        Kind.Date => v.AsDate,
+        Kind.Time => new TimeOnly(v.Bits),
+        Kind.Timestamp => new DateTime(v.Bits),
+        Kind.TimestampTz => v.AsDateTimeOffset,
+        Kind.IntervalDT => new TimeSpan(v.Bits),
+        Kind.IntervalYM => (int)v.Bits,
+        _ => v.AsGuid
+    };
+
+    /// <summary>Converts to the type that is asked for when nothing gets lost.</summary>
+    public static object To(Type type, in SqlValue v, SqlType t)
+    {
+        if (type == typeof(object)) return ToObject(v, t);
+        type = Nullable.GetUnderlyingType(type) ?? type;
+        if (type.IsEnum && v.Kind == Kind.Integer) return Enum.ToObject(type, v.Bits);
+        var code = Type.GetTypeCode(type);
+        switch (v.Kind)
+        {
+            case Kind.Boolean when code == TypeCode.Boolean: return v.IsTrue;
+            case Kind.Integer or Kind.Decimal or Kind.Double when code is >= TypeCode.SByte and <= TypeCode.Decimal:
+                if (code == TypeCode.Decimal) return v.AsDecimal;
+                if (code == TypeCode.Double) return v.AsDouble;
+                if (code == TypeCode.Single) return (float)v.AsDouble;
+                object whole;
+                if (v.Kind == Kind.Integer) whole = v.Bits;
+                else
+                {
+                    var d = v.AsDecimal;
+                    if (d != decimal.Truncate(d)) throw new InvalidCastException($"{d} is not a whole number.");
+                    whole = d;
+                }
+                return System.Convert.ChangeType(whole, code, CultureInfo.InvariantCulture);
+            case Kind.String or Kind.Json:
+                if (code == TypeCode.String) return v.AsString;
+                if (code == TypeCode.Char && v.AsString.Length == 1) return v.AsString[0];
+                if (type == typeof(char[])) return v.AsString.ToCharArray();
+                if (type == typeof(TextReader)) return new StringReader(v.AsString);
+                if (type == typeof(JsonDocument)) return JsonDocument.Parse(v.AsString);
+                if (type == typeof(JsonElement)) return JsonSerializer.Deserialize<JsonElement>(v.AsString);
+                if (type == typeof(Guid) && Guid.TryParse(v.AsString, out var g)) return g;
+                break;
+            case Kind.Binary:
+                if (type == typeof(byte[])) return v.AsBytes.Clone();
+                if (type == typeof(Stream)) return new MemoryStream(v.AsBytes, false);
+                break;
+            case Kind.Date:
+                if (type == typeof(DateOnly)) return v.AsDate;
+                if (type == typeof(DateTime)) return v.AsDate.ToDateTime(TimeOnly.MinValue);
+                break;
+            case Kind.Time:
+                if (type == typeof(TimeOnly)) return new TimeOnly(v.Bits);
+                if (type == typeof(TimeSpan)) return new TimeSpan(v.Bits);
+                break;
+            case Kind.Timestamp:
+                if (type == typeof(DateTime)) return new DateTime(v.Bits);
+                if (type == typeof(DateOnly) && v.Bits % TimeSpan.TicksPerDay == 0) return DateOnly.FromDateTime(new DateTime(v.Bits));
+                break;
+            case Kind.TimestampTz:
+                if (type == typeof(DateTimeOffset)) return v.AsDateTimeOffset;
+                if (type == typeof(DateTime)) return v.AsDateTimeOffset.UtcDateTime;
+                break;
+            case Kind.IntervalDT when type == typeof(TimeSpan): return new TimeSpan(v.Bits);
+            case Kind.IntervalYM when code is TypeCode.Int32 or TypeCode.Int64: return System.Convert.ChangeType(v.Bits, code, CultureInfo.InvariantCulture);
+            case Kind.Uuid:
+                if (type == typeof(Guid)) return v.AsGuid;
+                if (code == TypeCode.String) return v.AsGuid.ToString();
+                break;
+        }
+        throw new InvalidCastException($"A value of type {t} cannot be read as {type.Name}.");
+    }
+
+    public static (SqlValue Value, SqlType Type) From(object? value, System.Data.DbType? declared)
+    {
+        var (v, type) = value switch
+        {
+            null or DBNull => (SqlValue.Null, SqlType.Null),
+            string s => (SqlValue.Str(s), SqlType.VarChar),
+            int n => (SqlValue.Int(n), SqlType.Integer),
+            long n => (SqlValue.Int(n), SqlType.BigInt),
+            bool b => (SqlValue.Bool(b), SqlType.Boolean),
+            decimal d => (SqlValue.Dec(d), SqlType.Numeric),
+            double d => (SqlValue.Dbl(d), SqlType.Double),
+            float f => (SqlValue.Dbl(f), SqlType.Real),
+            DateTime d => (SqlValue.Timestamp(d.Ticks), SqlType.Timestamp),
+            DateTimeOffset d => (SqlValue.TimestampTz(d.UtcTicks, (int)d.Offset.TotalMinutes), SqlType.TimestampTz),
+            DateOnly d => (SqlValue.Date(d), SqlType.Date),
+            TimeOnly t => (SqlValue.Time(t.Ticks), SqlType.Time),
+            TimeSpan t => declared == System.Data.DbType.Time ? (SqlValue.Time(t.Ticks), SqlType.Time) : (SqlValue.Span(t.Ticks), SqlType.DayToSecond),
+            Guid g => (SqlValue.Uuid(g), SqlType.Uuid),
+            byte[] b => (SqlValue.Bytes((byte[])b.Clone()), SqlType.VarBinary),
+            short n => (SqlValue.Int(n), SqlType.SmallInt),
+            sbyte n => (SqlValue.Int(n), SqlType.TinyInt),
+            byte n => (SqlValue.Int(n), SqlType.SmallInt),
+            ushort n => (SqlValue.Int(n), SqlType.Integer),
+            uint n => (SqlValue.Int(n), SqlType.BigInt),
+            ulong n => (SqlValue.Dec(n), SqlType.Numeric),
+            char c => (SqlValue.Str(c.ToString()), SqlType.VarChar),
+            char[] c => (SqlValue.Str(new string(c)), SqlType.VarChar),
+            ReadOnlyMemory<byte> m => (SqlValue.Bytes(m.ToArray()), SqlType.VarBinary),
+            Memory<byte> m => (SqlValue.Bytes(m.ToArray()), SqlType.VarBinary),
+            JsonDocument j => (SqlValue.Json(j.RootElement.GetRawText()), SqlType.Json),
+            JsonElement j => (SqlValue.Json(j.GetRawText()), SqlType.Json),
+            System.Text.Json.Nodes.JsonNode j => (SqlValue.Json(j.ToJsonString()), SqlType.Json),
+            Stream s => (SqlValue.Bytes(All(s)), SqlType.VarBinary),
+            Enum e => From(System.Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType()), CultureInfo.InvariantCulture), null),
+            _ => throw new NotSupportedException($"A parameter cannot be a {value.GetType()}.")
+        };
+        if (declared is not { } wanted || SqlTypeOf(wanted) is not { } to || to.Code == type.Code) return (v, type);
+        return v.IsNull ? (v, to) : (Engine.Convert.Cast(v, to, type), to);
+    }
+
+    private static byte[] All(Stream s)
+    {
+        var m = new MemoryStream();
+        s.CopyTo(m);
+        return m.ToArray();
+    }
+
+    private static SqlType? SqlTypeOf(System.Data.DbType t) => t switch
+    {
+        System.Data.DbType.Boolean => SqlType.Boolean,
+        System.Data.DbType.SByte => SqlType.TinyInt,
+        System.Data.DbType.Byte or System.Data.DbType.Int16 => SqlType.SmallInt,
+        System.Data.DbType.UInt16 or System.Data.DbType.Int32 => SqlType.Integer,
+        System.Data.DbType.UInt32 or System.Data.DbType.Int64 => SqlType.BigInt,
+        System.Data.DbType.UInt64 or System.Data.DbType.Decimal or System.Data.DbType.VarNumeric => SqlType.Numeric,
+        System.Data.DbType.Currency => new SqlType(SqlTypeCode.Numeric, 19, 4),
+        System.Data.DbType.Single => SqlType.Real,
+        System.Data.DbType.Double => SqlType.Double,
+        System.Data.DbType.String or System.Data.DbType.AnsiString or System.Data.DbType.StringFixedLength or System.Data.DbType.AnsiStringFixedLength => SqlType.VarChar,
+        System.Data.DbType.Binary => SqlType.VarBinary,
+        System.Data.DbType.Date => SqlType.Date,
+        System.Data.DbType.Time => SqlType.Time,
+        System.Data.DbType.DateTime or System.Data.DbType.DateTime2 => SqlType.Timestamp,
+        System.Data.DbType.DateTimeOffset => SqlType.TimestampTz,
+        System.Data.DbType.Guid => SqlType.Uuid,
+        _ => null
+    };
+}

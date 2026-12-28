@@ -1,0 +1,663 @@
+namespace DoughnutsPublishing.DnPDB.Engine;
+
+internal sealed partial class Binder
+{
+    private static readonly HashSet<string> AggregateNames =
+    [
+        "COUNT", "SUM", "AVG", "MIN", "MAX", "EVERY", "ANY", "SOME", "ANY_VALUE", "STDDEV_POP", "STDDEV_SAMP", "VAR_POP", "VAR_SAMP", "COVAR_POP", "COVAR_SAMP", "CORR",
+        "LISTAGG", "PERCENTILE_CONT", "PERCENTILE_DISC", "JSON_ARRAYAGG", "JSON_OBJECTAGG"
+    ];
+
+    private static readonly HashSet<string> WindowNames =
+        ["ROW_NUMBER", "RANK", "DENSE_RANK", "PERCENT_RANK", "CUME_DIST", "NTILE", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE"];
+
+    private static bool HasAggregate(Expr e) => e is FunctionExpr { Over: null } f && (AggregateNames.Contains(f.Name) || f.Name == "GROUPING") || e.Kids.Any(HasAggregate);
+
+    private static bool Aggregates(Expr e, Scope scope) =>
+        e is FunctionExpr { Over: null } f && (f.Name == "GROUPING" || AggregateNames.Contains(f.Name) && Owner(f, scope) == scope) || e.Kids.Any(k => Aggregates(k, scope));
+
+    /// <summary>The query an aggregate belongs to: the innermost one that has a column in its arguments, or else the one it stands in.</summary>
+    private static Scope Owner(FunctionExpr f, Scope scope)
+    {
+        var columns = new List<ColumnExpr>();
+        Collect(f);
+        for (var s = scope; s != null && columns.Count > 0; s = s.Parent) if (columns.Exists(c => Has(s, c))) return s;
+        return scope;
+
+        void Collect(Expr e)
+        {
+            if (e is ColumnExpr c) columns.Add(c);
+            foreach (var k in e.Kids) Collect(k);
+        }
+
+        static bool Has(Scope s, ColumnExpr e) => e.Parts.Length == 1 && s.Merged.Exists(m => m.Name == e.Name)
+            || s.Sources.Exists(t => (e.Parts.Length == 1 || t.Alias == e.Parts[^2]) && (e.Parts.Length < 3 || t.Schema == e.Parts[^3]) && Array.Exists(t.Cols, c => c.Name == e.Name));
+    }
+
+    public X Bind(Expr e, Scope scope)
+    {
+        System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
+        if (e is ColumnExpr column) return Column(column, scope);
+        // GROUP BY a + b: the whole expression stands for the key
+        if (e is not (LiteralExpr or ParamExpr))
+        {
+            for (var s = scope; s != null; s = s.Parent)
+            {
+                if (s.Group is not { Below: false, HasComplexKeys: true } g) continue;
+                for (var i = 0; i < g.Keys.Count; i++)
+                {
+                    if (g.KeyExprs[i]?.GetType() != e.GetType() || HasAggregate(e)) continue;
+                    g.Below = true;
+                    try { if (BindCore(e, scope).ToString() == g.Keys[i].ToString()) return new XCol(g.KeySlot, i, g.Keys[i].Type, g.Keys[i].ToString()); }
+                    catch (DnpDbException) { }
+                    finally { g.Below = false; }
+                }
+            }
+        }
+        try { return BindCore(e, scope); }
+        catch (DnpDbException ex) when (ex.Position < 0 && e.Pos >= 0) { throw Err.Make(ex.SqlState, ex.Message, e.Pos); }
+    }
+
+    private X Column(ColumnExpr e, Scope scope)
+    {
+        for (var s = scope; s != null; s = s.Parent)
+        {
+            X? found = null;
+            if (e.Parts.Length == 1 && s.Merged.FindAll(m => m.Name == e.Name) is { Count: > 0 } merged)
+            {
+                if (merged.Count > 1) throw Ambiguous();
+                found = merged[0].Value;
+            }
+            foreach (var source in s.Sources)
+            {
+                if (e.Parts.Length > 1 && source.Alias != e.Parts[^2] || e.Parts.Length > 2 && source.Schema != e.Parts[^3]) continue;
+                if (e.Parts.Length == 1 && source.Hidden.Contains(e.Name)) continue;
+                for (var i = 0; i < source.Cols.Length; i++)
+                {
+                    if (source.Cols[i].Name != e.Name) continue;
+                    if (found != null) throw Ambiguous();
+                    found = source.Column(i);
+                }
+            }
+            if (found == null) continue;
+            if (s.Group is not { Below: false }) return found;
+            return found is XCol c ? Grouped(c, s, e.Pos) : throw Err.Unsupported("A merged column with GROUP BY", e.Pos);
+        }
+        var known = new List<string>();
+        for (var s = scope; s != null; s = s.Parent) known.AddRange(s.Sources.SelectMany(f => f.Cols.Select(c => c.Name)));
+        var name = string.Join('.', e.Parts);
+        var similar = known.Find(k => string.Equals(k, e.Name, StringComparison.OrdinalIgnoreCase) && k != e.Name);
+        var hint = similar != null ? $" There is one named \"{similar}\"; quote the name to keep its case." : "";
+        throw Err.Make("42703", $"There is no column {name}.{hint}", e.Pos);
+
+        DnpDbException Ambiguous() => Err.Make("42702", $"More than one table has a column {e.Name}. Put the table's name in front.", e.Pos);
+    }
+
+    /// <summary>A column above GROUP BY: it must be a key, or depend on the primary key among the keys.</summary>
+    private static XCol Grouped(XCol c, Scope s, int position)
+    {
+        var g = s.Group!;
+        if (g.Below) return c;
+        var at = g.Keys.FindIndex(k => k is XCol x && x.Slot == c.Slot && x.Ordinal == c.Ordinal);
+        if (at < 0)
+        {
+            var key = s.Sources.Find(f => f.Slot == c.Slot)?.Table?.PrimaryKey;
+            if (key == null || !g.Simple || !Array.TrueForAll(key.Columns, p => g.Keys.Exists(k => k is XCol x && x.Slot == c.Slot && x.Ordinal == p)))
+                throw Err.Make("42803", $"Column {c.Name} must be in GROUP BY or inside an aggregate function.", position);
+            at = g.Keys.Count;
+            g.Keys.Add(c);
+            g.KeyExprs.Add(null);
+        }
+        return new XCol(g.KeySlot, at, c.Type, c.Name);
+    }
+
+    private X BindCore(Expr e, Scope scope)
+    {
+        switch (e)
+        {
+            case LiteralExpr l: return new XConst(l.Value, l.Type);
+            case ParamExpr p: return new XParam(p.Index, p.Index < parameters.Length ? parameters[p.Index] : throw Err.Make("07001", $"Parameter {p.Index + 1} has no value.", p.Pos));
+            case DefaultExpr: throw Err.Syntax("DEFAULT can only stand alone, as a value of INSERT or UPDATE.", e.Pos);
+            case NegateExpr n:
+            {
+                var x = Bind(n.E, scope);
+                if (x.Type.IsInterval) return Arithmetic(BinOp.Mul, x, new XConst(SqlValue.Int(-1), SqlType.Integer), n.Pos);
+                return Arithmetic(BinOp.Sub, new XConst(SqlValue.Int(0), SqlType.Integer), x, n.Pos);
+            }
+            case NotExpr n: return XUnary.Not(Truth(n.E, scope));
+            case BinaryExpr { Op: BinOp.And or BinOp.Or } b: return new XLogic(b.Op == BinOp.And, Truth(b.L, scope), Truth(b.R, scope));
+            case BinaryExpr { Op: <= BinOp.Concat } b: return Arithmetic(b.Op, Bind(b.L, scope), Bind(b.R, scope), b.Pos);
+            case BinaryExpr b: return Comparison(b.Op, b.L, b.R, scope, b.Pos);
+            case IsNullExpr { E: RowExpr row } n:
+                return row.Items.Select(i => (X)XUnary.IsNull(Bind(i, scope), n.Not)).Aggregate((a, b) => new XLogic(true, a, b));
+            case IsNullExpr n: return XUnary.IsNull(Bind(n.E, scope), n.Not);
+            case IsTruthExpr t:
+            {
+                var (truth, not) = (t.Truth, t.Not);
+                return new XUnary($"IS {(not ? "NOT " : "")}{truth?.ToString() ?? "UNKNOWN"}", SqlType.Boolean, Truth(t.E, scope), v => SqlValue.Bool((truth == null ? v.IsNull : !v.IsNull && v.IsTrue == truth) != not));
+            }
+            case IsDistinctExpr d:
+            {
+                var (l, r) = Match(Bind(d.L, scope), Bind(d.R, scope), d.Pos);
+                var not = d.Not;
+                return not ? new XSame(l, r) : new XCall("DISTINCT", SqlType.Boolean, [l, r], (_, v) => SqlValue.Bool(!SqlValue.Same(v[0], v[1])), strict: false);
+            }
+            case BetweenExpr b:
+            {
+                X low = Comparison(BinOp.Ge, b.E, b.Low, scope, b.Pos), high = Comparison(BinOp.Le, b.E, b.High, scope, b.Pos);
+                X x = new XLogic(true, low, high);
+                if (b.Symmetric) x = new XLogic(false, x, new XLogic(true, Comparison(BinOp.Ge, b.E, b.High, scope, b.Pos), Comparison(BinOp.Le, b.E, b.Low, scope, b.Pos)));
+                return b.Not ? XUnary.Not(x) : x;
+            }
+            case LikeExpr l:
+            {
+                X s = Bind(l.E, scope), p = Bind(l.Pattern, scope);
+                var escape = l.Escape == null ? null : Bind(l.Escape, scope);
+                foreach (var x in new[] { s, p, escape })
+                    if (x is { Type: { IsString: false, IsNull: false } }) throw Err.Make("42804", $"LIKE compares strings, not {x.Type}.", l.Pos);
+                X like = new XLike(s, p, escape, l.Regex);
+                return l.Not ? XUnary.Not(like) : like;
+            }
+            case InListExpr i:
+            {
+                var x = InList(i, scope);
+                return i.Not ? XUnary.Not(x) : x;
+            }
+            case InQueryExpr i:
+            {
+                var left = i.E is RowExpr row ? row.Items.ConvertAll(r => Bind(r, scope)) : [Bind(i.E, scope)];
+                var q = Query(i.Query, scope, scope.Ctes);
+                if (q.Cols.Length != left.Count) throw Err.Make("42826", $"IN compares {left.Count} value(s) with {q.Cols.Length} column(s).", i.Pos);
+                var cols = new Col[left.Count];
+                for (var k = 0; k < cols.Length; k++)
+                {
+                    var column = new XCol(q.Slot, k, q.Cols[k].Type, q.Cols[k].Name);
+                    var (l, r) = Match(left[k], column, i.Pos);
+                    left[k] = l;
+                    cols[k] = q.Cols[k] with { Type = r.Type };
+                }
+                q = Shape(q, cols);
+                X x = new XSubquery(SubqueryUse.In, q.Op, q.Slot, NewCache(), [.. left], default, SqlType.Boolean);
+                return i.Not ? XUnary.Not(x) : x;
+            }
+            case QuantifiedExpr a:
+            {
+                var x = Bind(a.E, scope);
+                var q = Single(a.Query, scope, a.Pos);
+                var (l, r) = Match(x, new XCol(q.Slot, 0, q.Cols[0].Type, q.Cols[0].Name), a.Pos);
+                q = Shape(q, [q.Cols[0] with { Type = r.Type }]);
+                return new XSubquery(a.All ? SubqueryUse.All : SubqueryUse.Any, q.Op, q.Slot, NewCache(), [l], a.Op, SqlType.Boolean);
+            }
+            case ExistsExpr x:
+            {
+                var q = Query(x.Query, scope, scope.Ctes);
+                return new XSubquery(SubqueryUse.Exists, q.Op, q.Slot, NewCache(), [], default, SqlType.Boolean);
+            }
+            case SubqueryExpr s:
+            {
+                var q = Single(s.Query, scope, s.Pos);
+                return new XSubquery(SubqueryUse.Scalar, q.Op, q.Slot, NewCache(), [], default, q.Cols[0].Type);
+            }
+            case RowExpr r: throw Err.Make("42601", "A row can only be compared with another row.", r.Pos);
+            case CaseExpr c: return Case(c, scope);
+            case CastExpr c: return Cast(Bind(c.E, scope), c.Type, c.Pos);
+            case ExtractExpr x:
+            {
+                var v = Bind(x.E, scope);
+                if (strict && x.Field is "DAY_OF_YEAR" or "ISO_DAY_OF_WEEK" && strict) throw Err.Make("0A000", $"EXTRACT({x.Field} ...) is not ISO SQL, and Strict=true allows nothing else.", x.Pos);
+                if (!v.Type.IsNull && !DateMath.CanExtract(x.Field, v.Type)) throw Err.Make("42804", $"There is no {x.Field} in a value of type {v.Type}.", x.Pos);
+                var field = x.Field;
+                return new XUnary($"EXTRACT {field}", DateMath.ExtractType(field), v, d => DateMath.Extract(field, d, v.Type));
+            }
+            case AtZoneExpr z: return AtZone(z, scope);
+            case IntervalOfExpr i: return IntervalOf(i, scope);
+            case NextValueExpr n:
+            {
+                var s = Find<SequenceDef>(n.Sequence) ?? throw Err.Make("42704", $"There is no sequence {n.Sequence}.", n.Pos);
+                var (schemaName, name) = (s.Schema, s.Name);
+                return new XCall($"NEXT VALUE FOR {name}", s.Type, [], (c, _) => SqlValue.Int((c.Root.Catalog.Find(schemaName, name) as SequenceDef ?? throw Err.Make("42704", $"There is no sequence {name}.")).Take()), true, true);
+            }
+            case IsJsonExpr j:
+            {
+                var x = Bind(j.E, scope);
+                if (!x.Type.IsString && !x.Type.IsNull && x.Type.Code != SqlTypeCode.Json) throw Err.Make("42804", $"IS JSON tests strings, not {x.Type}.", j.Pos);
+                var (item, not) = (j.Item, j.Not);
+                return new XUnary($"IS {(not ? "NOT " : "")}JSON {item}", SqlType.Boolean, x, v => v.IsNull ? v : SqlValue.Bool(IsJson(v.AsString, item) != not));
+            }
+            case OverlapsExpr o:
+            {
+                var values = new List<X>();
+                foreach (var row in new[] { o.L, o.R })
+                {
+                    X a = Bind(row.Items[0], scope), b = Bind(row.Items[1], scope);
+                    values.Add(a);
+                    values.Add(b.Type.IsInterval ? Arithmetic(BinOp.Add, a, b, o.Pos) : b);
+                }
+                return new XCall("OVERLAPS", SqlType.Boolean, Unify([.. values], o.Pos, out _), (_, v) =>
+                {
+                    if (SqlValue.Compare(v[0], v[1]) > 0) (v[0], v[1]) = (v[1], v[0]);
+                    if (SqlValue.Compare(v[2], v[3]) > 0) (v[2], v[3]) = (v[3], v[2]);
+                    return SqlValue.Bool(SqlValue.Compare(v[0], v[2]) == 0 || SqlValue.Compare(v[0], v[3]) < 0 && SqlValue.Compare(v[2], v[1]) < 0);
+                });
+            }
+            case FunctionExpr f: return Function(f, scope);
+            default: throw Err.Internal(e.GetType().Name);
+        }
+    }
+
+    private static bool IsJson(string text, string item)
+    {
+        try
+        {
+            using var d = System.Text.Json.JsonDocument.Parse(text);
+            var kind = d.RootElement.ValueKind;
+            return item switch
+            {
+                "OBJECT" => kind == System.Text.Json.JsonValueKind.Object,
+                "ARRAY" => kind == System.Text.Json.JsonValueKind.Array,
+                "SCALAR" => kind is not (System.Text.Json.JsonValueKind.Object or System.Text.Json.JsonValueKind.Array),
+                _ => true
+            };
+        }
+        catch (System.Text.Json.JsonException) { return false; }
+    }
+
+    private X Truth(Expr e, Scope scope)
+    {
+        var x = Bind(e, scope);
+        return x.Type.Code is SqlTypeCode.Boolean or SqlTypeCode.Null ? x : throw Err.Make("42804", $"Expected a BOOLEAN, not {x.Type}.", e.Pos);
+    }
+
+    private Bound_ Single(Query query, Scope scope, int position)
+    {
+        var q = Query(query, scope, scope.Ctes);
+        return q.Cols.Length == 1 ? q : throw Err.Make("42826", $"The subquery must have one column, not {q.Cols.Length}.", position);
+    }
+
+    // ---- Types
+
+    /// <summary>Gives an expression another type. Values that are stored alike need no conversion.</summary>
+    public X Coerce(X x, SqlType type)
+    {
+        if (x is XConst { Value.IsNull: true }) return new XConst(SqlValue.Null, type);
+        if (x.Type.IsNull || type.IsNull || x.Type.Kind == type.Kind && x.Type.Code != SqlTypeCode.Char == (type.Code != SqlTypeCode.Char)) return x;
+        return new XCast(x, type);
+    }
+
+    public X[] Unify(X[] xs, int position, out SqlType type)
+    {
+        type = SqlType.Null;
+        foreach (var x in xs) type = SqlType.Common(type, x.Type) ?? throw Err.Make("42804", $"{type} and {x.Type} do not go together. Add a CAST.", position);
+        var t = type;
+        return Array.ConvertAll(xs, x => Coerce(x, t));
+    }
+
+    private static X Cast(X x, SqlType type, int position)
+    {
+        if (!Convert.CanCast(x.Type, type)) throw Err.Make("42846", $"{x.Type} cannot be converted to {type}.", position);
+        if (x is XConst { Value.IsNull: true }) return new XConst(SqlValue.Null, type);
+        if (x.Type.IsInterval && type.IsNumber)
+        {
+            // The number of the interval's only field
+            decimal unit = x.Type.Code == SqlTypeCode.IntervalYM ? x.Type.From == IntervalField.Year ? 12 : 1 : Convert.Unit(x.Type.From);
+            x = new XUnary($"{x.Type.From}s of", SqlType.Numeric, x, v => v.IsNull ? v : SqlValue.Dec(v.Bits / unit));
+        }
+        if (x is XConst c && (x.Type.IsNumber || x.Type.IsString) && (type.IsNumber || type.IsString)) return new XConst(Convert.Cast(c.Value, type, x.Type), type);
+        return new XCast(x, type);
+    }
+
+    /// <summary>Makes two sides comparable. The side that is a column stays as it is when possible, so that an index can serve it.</summary>
+    private (X, X) Match(X l, X r, int position)
+    {
+        if (!SqlType.Comparable(l.Type, r.Type)) throw Err.Make("42804", $"{l.Type} cannot be compared with {r.Type}.{Hint(l, r)}", position);
+        if (l.Type.IsNull || r.Type.IsNull) return (l, r);
+        if (l.Type.Code == SqlTypeCode.Json) throw Err.Make("42883", "JSON values cannot be compared. Use JSON_VALUE.", position);
+        if (l.Type.IsDateTime && l.Type.Code != r.Type.Code)
+        {
+            var type = SqlType.Common(l.Type, r.Type)!;
+            return (Coerce(l, type), Coerce(r, type));
+        }
+        if (l.Type.Code == SqlTypeCode.Char && l.Type.Length > (r.Type.Code == SqlTypeCode.Char ? r.Type.Length : -1)) r = Padded(r, l.Type.Length);
+        else if (r.Type.Code == SqlTypeCode.Char && r.Type.Length > (l.Type.Code == SqlTypeCode.Char ? l.Type.Length : -1)) l = Padded(l, r.Type.Length);
+        return (l, r);
+
+        // CHAR(n) compares as if both sides had n characters
+        static X Padded(X x, int length) => x is XConst { Value.Kind: Kind.String } c
+            ? new XConst(SqlValue.Str(c.Value.AsString.PadRight(length)), x.Type)
+            : new XCall("PAD", x.Type, [x], (_, v) => SqlValue.Str(v[0].AsString.PadRight(length)));
+
+        static string Hint(X l, X r)
+        {
+            var other = l.Type.IsString ? r.Type : r.Type.IsString ? l.Type : null;
+            return other?.Code switch
+            {
+                SqlTypeCode.Date => " Write a date as DATE '2024-12-31'.",
+                SqlTypeCode.Time => " Write a time as TIME '23:59:59'.",
+                SqlTypeCode.Timestamp => " Write a timestamp as TIMESTAMP '2024-12-31 23:59:59'.",
+                SqlTypeCode.TimestampTz => " Write a timestamp as TIMESTAMP '2024-12-31 23:59:59+00:00'.",
+                SqlTypeCode.Uuid => " Write a UUID as UUID '...'.",
+                SqlTypeCode.IntervalDT or SqlTypeCode.IntervalYM => " Write an interval as INTERVAL '1' DAY.",
+                SqlTypeCode.Boolean => " Write TRUE or FALSE.",
+                null => l.Type.Code == SqlTypeCode.Boolean || r.Type.Code == SqlTypeCode.Boolean ? " Write TRUE or FALSE." : "",
+                _ => " Add a CAST."
+            };
+        }
+    }
+
+    public X Compare(BinOp op, X l, X r, int position)
+    {
+        (l, r) = Match(l, r, position);
+        return new XCmp(op, l, r);
+    }
+
+    private X Comparison(BinOp op, Expr l, Expr r, Scope scope, int position)
+    {
+        if (l is not RowExpr && r is not RowExpr) return Compare(op, Bind(l, scope), Bind(r, scope), position);
+        if (l is not RowExpr a || r is not RowExpr b || a.Items.Count != b.Items.Count) throw Err.Make("42601", "Rows can only be compared with rows of the same length.", position);
+        var pairs = a.Items.Zip(b.Items, (x, y) => (L: Bind(x, scope), R: Bind(y, scope))).ToList();
+        if (op == BinOp.Eq) return pairs.Select(p => Compare(BinOp.Eq, p.L, p.R, position)).Aggregate((x, y) => new XLogic(true, x, y));
+        if (op == BinOp.Ne) return pairs.Select(p => Compare(BinOp.Ne, p.L, p.R, position)).Aggregate((x, y) => new XLogic(false, x, y));
+        // (a, b) < (c, d) is a < c OR a = c AND b < d
+        var strictly = op is BinOp.Lt or BinOp.Le ? BinOp.Lt : BinOp.Gt;
+        var result = Compare(op, pairs[^1].L, pairs[^1].R, position);
+        for (var i = pairs.Count - 2; i >= 0; i--)
+            result = new XLogic(false, Compare(strictly, pairs[i].L, pairs[i].R, position), new XLogic(true, Compare(BinOp.Eq, pairs[i].L, pairs[i].R, position), result));
+        return result;
+    }
+
+    private X InList(InListExpr i, Scope scope)
+    {
+        if (i.E is not RowExpr)
+        {
+            var e = Bind(i.E, scope);
+            var items = i.Items.Select(x => Bind(x, scope)).ToArray();
+            var plain = e.Type.Code != SqlTypeCode.Char;
+            for (var k = 0; k < items.Length; k++)
+            {
+                var (l, r) = Match(e, items[k], i.Pos);
+                if (!ReferenceEquals(l, e)) plain = false;
+                else if (plain) items[k] = r;
+            }
+            if (plain) return new XInList(e, items, NewCache());
+            return items.Select(x => Compare(BinOp.Eq, e, x, i.Pos)).Aggregate((a, b) => new XLogic(false, a, b));
+        }
+        return i.Items.Select(x => Comparison(BinOp.Eq, i.E, x, scope, i.Pos)).Aggregate((a, b) => new XLogic(false, a, b));
+    }
+
+    private XCase Case(CaseExpr c, Scope scope)
+    {
+        var whens = c.Branches.ConvertAll(b => c.Operand == null ? Truth(b.When, scope) : Comparison(BinOp.Eq, c.Operand, b.When, scope, b.When.Pos));
+        List<X> values = [.. c.Branches.Select(b => Bind(b.Then, scope)), .. c.Else == null ? [] : new[] { Bind(c.Else, scope) }];
+        var unified = Unify([.. values], c.Pos, out var type);
+        return new XCase([.. whens.Select((w, i) => (w, unified[i]))], c.Else == null ? null : unified[^1], type);
+    }
+
+    // ---- Arithmetic
+
+    private X Arithmetic(BinOp op, X l, X r, int position)
+    {
+        SqlType a = l.Type, b = r.Type;
+        if (op == BinOp.Concat)
+        {
+            if ((a.IsBinary || a.IsNull) && (b.IsBinary || b.IsNull) && !(a.IsNull && b.IsNull))
+                return new XCall("||", new SqlType(a.Code == SqlTypeCode.Blob || b.Code == SqlTypeCode.Blob ? SqlTypeCode.Blob : SqlTypeCode.VarBinary, Sum(a.Length, b.Length)), [l, r], (_, v) => SqlValue.Bytes([.. v[0].AsBytes, .. v[1].AsBytes]));
+            if (!(a.IsString || a.IsNull) || !(b.IsString || b.IsNull)) throw Err.Make("42804", $"|| joins strings, not {a} and {b}. Add CAST(value AS VARCHAR).", position);
+            return new XCall("||", new SqlType(a.Code == SqlTypeCode.Clob || b.Code == SqlTypeCode.Clob ? SqlTypeCode.Clob : SqlTypeCode.VarChar, Sum(a.Length, b.Length)), [l, r], (_, v) => SqlValue.Str(v[0].AsString + v[1].AsString));
+        }
+        if ((a.IsNumber || a.IsNull) && (b.IsNumber || b.IsNull)) return new XArith(op, l, r, Result(a, b));
+
+        // Intervals
+        if (a.IsInterval && b.IsInterval && op is BinOp.Add or BinOp.Sub && a.Code == b.Code) return Shift(SqlType.Common(a, b)!, l, r);
+        if (a.IsInterval && b.IsNumber && op is BinOp.Mul or BinOp.Div && a.IsInterval && b.IsNumber) return Scale(l, r, op == BinOp.Div);
+        if (a.IsNumber && b.IsInterval && op == BinOp.Mul) return Scale(r, l, false);
+        if (a.IsDateTime && b.IsInterval && op is BinOp.Add or BinOp.Sub && Fits(a, b)) return Shift(Finer(a, b), l, r);
+        if (a.IsInterval && b.IsDateTime && op == BinOp.Add && Fits(b, a)) return Shift(Finer(b, a), r, l);
+        if (a.IsDateTime && b.IsDateTime && op == BinOp.Sub && SqlType.Comparable(a, b)) return Difference(l, r, position);
+        if (a.IsNull && b.IsInterval || a.IsInterval && b.IsNull || a.IsNull && b.IsDateTime || a.IsDateTime && b.IsNull) return new XConst(SqlValue.Null, a.IsNull ? b : a);
+
+        var hint = a.IsString && b.IsString && op == BinOp.Add ? " ISO SQL joins strings with ||."
+            : a.IsDateTime && b.IsNumber ? " Add an interval, such as INTERVAL '1' DAY or n * INTERVAL '1' DAY." : "";
+        throw Err.Make("42804", $"{XArith.Symbol(op)} does not work with {a} and {b}.{hint}", position);
+
+        static int Sum(int x, int y) => x < 0 || y < 0 ? -1 : x + y;
+        static bool Fits(SqlType date, SqlType interval) => date.Code != SqlTypeCode.Time || interval.Code == SqlTypeCode.IntervalDT;
+
+        // A fraction in the interval needs its digits in the result
+        static SqlType Finer(SqlType date, SqlType interval) =>
+            date.Code != SqlTypeCode.Date && interval.To == IntervalField.Second ? date with { Scale = Math.Max(date.Scale, interval.Scale) } : date;
+
+        X Shift(SqlType type, X x, X by)
+        {
+            var minus = op == BinOp.Sub;
+            return new XCall(minus ? "-" : "+", type, [x, by], (_, v) => DateMath.Shift(v[0], v[1], minus));
+        }
+
+        X Scale(X interval, X number, bool divide)
+        {
+            var months = interval.Type.Code == SqlTypeCode.IntervalYM;
+            return new XCall(divide ? "/" : "*", interval.Type with { Length = 18 }, [interval, number], (_, v) =>
+            {
+                try
+                {
+                    if (divide && v[1].AsDouble == 0) throw Err.Make("22012", "Division by zero.");
+                    long n;
+                    if (!divide && v[1].Kind == Kind.Integer) n = checked(v[0].Bits * v[1].Bits);
+                    else if (v[1].Kind == Kind.Double) n = checked((long)Math.Round(divide ? v[0].Bits / v[1].AsDouble : v[0].Bits * v[1].AsDouble));
+                    else n = (long)(divide ? v[0].Bits / v[1].AsDecimal : v[0].Bits * v[1].AsDecimal);
+                    return months ? SqlValue.Months(n) : SqlValue.Span(n);
+                }
+                catch (OverflowException) { throw Err.Make("22015", "The interval is out of range."); }
+            });
+        }
+    }
+
+    private static SqlType Result(SqlType a, SqlType b)
+    {
+        if (a.IsNull && b.IsNull) return SqlType.Integer;
+        if (a.IsNull) a = b;
+        if (b.IsNull) b = a;
+        if (a.IsFloat || b.IsFloat) return a.Code == SqlTypeCode.Real && b.Code == SqlTypeCode.Real ? SqlType.Real : SqlType.Double;
+        if (a.IsDecimal || b.IsDecimal) return a.Code == SqlTypeCode.DecFloat || b.Code == SqlTypeCode.DecFloat ? SqlType.DecFloat : SqlType.Numeric;
+        return a.Code == SqlTypeCode.BigInt || b.Code == SqlTypeCode.BigInt ? SqlType.BigInt : SqlType.Integer;
+    }
+
+    private XCall Difference(X l, X r, int position, bool months = false)
+    {
+        (l, r) = Match(l, r, position);
+        var type = l.Type.Code switch
+        {
+            SqlTypeCode.Date => new SqlType(SqlTypeCode.IntervalDT, 18, 0, IntervalField.Day, IntervalField.Day),
+            SqlTypeCode.Time => new SqlType(SqlTypeCode.IntervalDT, 18, 7, IntervalField.Hour, IntervalField.Second),
+            _ => SqlType.DayToSecond
+        };
+        return months
+            ? new XCall("MONTHS BETWEEN", SqlType.YearToMonth, [l, r], (_, v) => DateMath.MonthsBetween(v[0], v[1]))
+            : new XCall("-", type, [l, r], (_, v) => DateMath.Between(v[0], v[1]));
+    }
+
+    // (a - b) DAY and the like. The number of digits is not limited, because nobody expects (a - b) DAY to fail after 99 days.
+    private X IntervalOf(IntervalOfExpr i, Scope scope)
+    {
+        var type = i.Type with { Length = 18 };
+        if (i.E is BinaryExpr { Op: BinOp.Sub } b && type.Code == SqlTypeCode.IntervalYM)
+        {
+            X l = Bind(b.L, scope), r = Bind(b.R, scope);
+            if (l.Type.IsDateTime && r.Type.IsDateTime) return new XCast(Difference(l, r, i.Pos, months: true), type);
+        }
+        var x = Bind(i.E, scope);
+        if (x.Type.Code != type.Code && !x.Type.IsNull) throw Err.Make("42804", $"{type} can only follow the difference of two dates or times, not {x.Type}.", i.Pos);
+        return new XCast(x, type);
+    }
+
+    private XCall AtZone(AtZoneExpr z, Scope scope)
+    {
+        var x = Bind(z.E, scope);
+        if (x.Type.Code is not (SqlTypeCode.Timestamp or SqlTypeCode.TimestampTz or SqlTypeCode.Null)) throw Err.Make("42804", $"AT TIME ZONE takes a timestamp, not {x.Type}.", z.Pos);
+        var type = new SqlType(SqlTypeCode.TimestampTz, -1, x.Type.Scale);
+        x = Coerce(x, type);
+        if (z.Zone == null) return new XCall("AT LOCAL", type, [x], (c, v) => Convert.ToZone(v[0], c.Zone));
+        var zone = Bind(z.Zone, scope);
+        if (zone.Type.Code != SqlTypeCode.IntervalDT && !zone.Type.IsString && !zone.Type.IsNull) throw Err.Make("42804", "A time zone is an interval such as INTERVAL '2' HOUR, or a name such as 'UTC'.", z.Pos);
+        return new XCall("AT TIME ZONE", type, [x, zone], (_, v) => v[1].Kind == Kind.IntervalDT ? SqlValue.TimestampTz(v[0].Bits, (int)(v[1].Bits / TimeSpan.TicksPerMinute)) : Convert.ToZone(v[0], Zone(v[1].AsString)));
+    }
+
+    public static TimeZoneInfo Zone(string name)
+    {
+        if (name.Length > 1 && name[0] is '+' or '-' && Convert.TryOffset(name, out var minutes)) return TimeZoneInfo.CreateCustomTimeZone(name, TimeSpan.FromMinutes(minutes), name, name);
+        return TimeZoneInfo.TryFindSystemTimeZoneById(name, out var zone) ? zone : throw Err.Make("22009", $"There is no time zone '{name}'.");
+    }
+
+    // ---- Functions of rows
+
+    private X Function(FunctionExpr f, Scope scope)
+    {
+        if (f.Name == "GROUPING") return GroupingOf(f, scope);
+        if (f.Over != null) return Window(f, scope);
+        if (WindowNames.Contains(f.Name)) throw Err.Make("42P20", $"{f.Name} needs OVER (...).", f.Pos);
+        if (!AggregateNames.Contains(f.Name)) return Functions.Bind(this, f, [.. f.Args.Select(a => Bind(a, scope))]);
+        if (Owner(f, scope) is var owner && owner != scope)
+        {
+            if (owner.Group == null) throw Err.Make("42803", $"{f.Name} belongs to an outer query, which has no grouping{(owner.Place == null ? "" : $" in {owner.Place}")}.", f.Pos);
+            scope = owner;
+        }
+        if (scope.Group is not { } g) throw Err.Make("42803", $"{f.Name} is an aggregate function, and cannot be used in {scope.Place ?? "this place"}.", f.Pos);
+        if (g.Below) throw Err.Make("42803", "Aggregate functions cannot be nested.", f.Pos);
+        g.Below = true;
+        AggCall call;
+        try { call = Aggregate(f, scope); }
+        finally { g.Below = false; }
+        var text = call.ToString();
+        var at = g.Calls.FindIndex(c => c.ToString() == text);
+        if (at < 0 || Array.Exists(call.Args, a => a.Volatile)) { at = g.Calls.Count; g.Calls.Add(call); }
+        return new XCol(g.Slot, at + 1, call.Type, text);
+    }
+
+    private XCall GroupingOf(FunctionExpr f, Scope scope)
+    {
+        if (scope.Group is not { Below: false } g) throw Err.Make("42803", "GROUPING needs GROUP BY.", f.Pos);
+        var bits = f.Args.Select(a => Bind(a, scope) is XCol c && c.Slot == g.KeySlot ? c.Ordinal : throw Err.Make("42803", "GROUPING takes columns of GROUP BY.", f.Pos)).ToArray();
+        return new XCall($"GROUPING {string.Join(' ', bits)}", SqlType.Integer, [new XCol(g.Slot, 0, SqlType.BigInt, "sets")], (_, v) =>
+        {
+            long n = 0;
+            foreach (var b in bits) n = n << 1 | (v[0].Bits >> b & 1);
+            return SqlValue.Int(n);
+        });
+    }
+
+    private AggCall Aggregate(FunctionExpr f, Scope scope)
+    {
+        var args = f.Args.Select(a => Bind(a, scope)).ToArray();
+        var order = (f.WithinGroup ?? []).Select(o => Key(o, Bind(o.E, scope))).ToArray();
+        var type = SqlType.Null;
+        switch (f.Name)
+        {
+            case "COUNT":
+                if (!f.Star) Need(1);
+                type = SqlType.BigInt;
+                break;
+            case "SUM" or "AVG":
+                Need(1);
+                if (!args[0].Type.IsNumber && !args[0].Type.IsInterval && !args[0].Type.IsNull) throw Wrong("a number");
+                type = args[0].Type.IsInterval ? args[0].Type with { Length = 18 } : args[0].Type.IsFloat ? SqlType.Double : args[0].Type.Code == SqlTypeCode.DecFloat ? SqlType.DecFloat
+                    : args[0].Type.IsDecimal || f.Name == "AVG" ? SqlType.Numeric : SqlType.BigInt;
+                break;
+            case "MIN" or "MAX" or "ANY_VALUE":
+                Need(1);
+                type = args[0].Type;
+                if (type.Code == SqlTypeCode.Json && f.Name != "ANY_VALUE") throw Wrong("a type that can be compared");
+                break;
+            case "EVERY" or "ANY" or "SOME":
+                Need(1);
+                if (args[0].Type.Code is not (SqlTypeCode.Boolean or SqlTypeCode.Null)) throw Wrong("a condition");
+                type = SqlType.Boolean;
+                break;
+            case "LISTAGG":
+                if (args.Length is not (1 or 2)) Need(2);
+                if (Array.Exists(args, a => !a.Type.IsString && !a.Type.IsNull)) throw Wrong("a string");
+                type = SqlType.VarChar;
+                break;
+            case "PERCENTILE_CONT" or "PERCENTILE_DISC":
+                Need(1);
+                if (order.Length != 1) throw Err.Make("42601", $"{f.Name} needs WITHIN GROUP (ORDER BY value).", f.Pos);
+                type = order[0].E.Type;
+                if (f.Name == "PERCENTILE_CONT")
+                {
+                    if (!type.IsNumber) throw Wrong("ordered by a number");
+                    type = type.IsFloat ? SqlType.Double : SqlType.Numeric;
+                }
+                args = [args[0], order[0].E];
+                break;
+            case "JSON_ARRAYAGG": Need(1); type = SqlType.Json; break;
+            case "JSON_OBJECTAGG": Need(2); args[0] = Coerce(args[0], SqlType.VarChar); type = SqlType.Json; break;
+            default:
+                Need(f.Name.StartsWith("CO") ? 2 : 1);
+                if (Array.Exists(args, a => !a.Type.IsNumber && !a.Type.IsNull)) throw Wrong("a number");
+                type = SqlType.Double;
+                break;
+        }
+        if (f.WithinGroup != null && f.Name is not ("LISTAGG" or "PERCENTILE_CONT" or "PERCENTILE_DISC" or "JSON_ARRAYAGG")) throw Err.Make("42601", $"{f.Name} does not take WITHIN GROUP.", f.Pos);
+        return new AggCall(f.Name, args, type)
+        {
+            // MIN and MAX of a set are those of the list
+            Distinct = f.Distinct && f.Name is not ("MIN" or "MAX"), Filter = f.Filter == null ? null : Truth(f.Filter, scope), Order = order,
+            AbsentNulls = f.Options?.GetValueOrDefault("NULLS") is "ABSENT"
+        };
+
+        void Need(int n) { if (args.Length != n || f.Star && f.Name != "COUNT") throw Err.Make("42883", $"{f.Name} takes {n} argument(s).", f.Pos); }
+        DnpDbException Wrong(string wanted) => Err.Make("42804", $"{f.Name} takes {wanted}, not {args[0].Type}.", f.Pos);
+    }
+
+    private XCol Window(FunctionExpr f, Scope scope)
+    {
+        if (scope.Windows == null || scope.Place != null) throw Err.Make("42P20", $"Window functions can only be used in SELECT and ORDER BY, not in {scope.Place ?? "this place"}.", f.Pos);
+        var spec = Resolve(f.Over!, scope, f.Pos);
+        // Arguments are bound above the grouping, but cannot contain window functions
+        var windows = scope.Windows;
+        scope.Windows = null;
+        try
+        {
+            var partition = (spec.Partition ?? []).Select(p => Bind(p, scope)).ToArray();
+            var order = (spec.Order ?? []).Select(o => Key(o, Bind(o.E, scope))).ToArray();
+            var frame = new Frame(spec.Unit, spec.Start?.Kind ?? BoundKind.UnboundedPreceding, Offset(spec.Start), spec.End?.Kind ?? BoundKind.CurrentRow, Offset(spec.End), spec.Exclusion);
+            if (frame.Start > frame.End || frame.Start == BoundKind.UnboundedFollowing || frame.End == BoundKind.UnboundedPreceding) throw Err.Make("42P20", "The window frame ends before it starts.", f.Pos);
+            if (spec.Unit == FrameUnit.Range && (frame.StartOffset ?? frame.EndOffset) != null && order.Length != 1) throw Err.Make("42P20", "RANGE with a distance needs exactly one ORDER BY value.", f.Pos);
+            if (spec.Unit == FrameUnit.Groups && order.Length == 0) throw Err.Make("42P20", "GROUPS needs ORDER BY.", f.Pos);
+            WinCall call;
+            if (AggregateNames.Contains(f.Name))
+            {
+                var agg = Aggregate(f, scope);
+                call = new WinCall(f.Name, agg.Args, agg.Type, partition, order, frame) { Agg = agg };
+            }
+            else
+            {
+                if (!WindowNames.Contains(f.Name)) throw Err.Make("42809", $"{f.Name} is not a window function.", f.Pos);
+                if (f.Distinct || f.Filter != null || f.Star) throw Err.Make("42809", $"{f.Name} does not take DISTINCT, FILTER or *.", f.Pos);
+                var args = f.Args.Select(a => Bind(a, scope)).ToArray();
+                var (min, max) = f.Name switch { "NTILE" or "FIRST_VALUE" or "LAST_VALUE" => (1, 1), "LAG" or "LEAD" => (1, 3), "NTH_VALUE" => (2, 2), _ => (0, 0) };
+                if (args.Length < min || args.Length > max) throw Err.Make("42883", $"{f.Name} takes {(min == max ? $"{min}" : $"{min} to {max}")} argument(s).", f.Pos);
+                var type = f.Name switch { "PERCENT_RANK" or "CUME_DIST" => SqlType.Double, _ when min == 0 || f.Name == "NTILE" => SqlType.BigInt, _ => args[0].Type };
+                if (args.Length == 3)
+                {
+                    var both = Unify([args[0], args[2]], f.Pos, out type);
+                    (args[0], args[2]) = (both[0], both[1]);
+                }
+                call = new WinCall(f.Name, args, type, partition, order, frame) { IgnoreNulls = f.IgnoreNulls };
+            }
+            var text = call.ToString();
+            var at = windows.FindIndex(w => w.ToString() == text);
+            if (at < 0) { at = windows.Count; windows.Add(call); }
+            return new XCol(scope.WindowSlot, at, call.Type, text);
+        }
+        finally { scope.Windows = windows; }
+
+        X? Offset(FrameBound? b) => b?.Offset == null ? null : Bind(b.Offset, scope);
+    }
+
+    private static WindowSpec Resolve(WindowSpec w, Scope scope, int position)
+    {
+        if (w.Base == null) return w;
+        if (scope.NamedWindows?.GetValueOrDefault(w.Base) is not { } named) throw Err.Make("42704", $"There is no window {w.Base}.", position);
+        named = Resolve(named, scope, position);
+        return w with { Base = null, Partition = named.Partition, Order = w.Order ?? named.Order, Unit = w.Start == null ? named.Unit : w.Unit, Start = w.Start ?? named.Start, End = w.Start == null ? named.End : w.End, Exclusion = w.Start == null ? named.Exclusion : w.Exclusion };
+    }
+}

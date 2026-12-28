@@ -1,0 +1,165 @@
+namespace DoughnutsPublishing.DnPDB.Engine;
+
+internal sealed record ColumnDef(string Name, SqlType Type)
+{
+    public bool Nullable { get; init; } = true;
+    public string? Default { get; init; }
+    /// <summary>The expression of a generated column.</summary>
+    public string? Generated { get; init; }
+    public IdentityDef? Identity { get; init; }
+}
+
+internal sealed record IdentityDef(long Start, long Increment, long Min, long Max, bool Cycle, bool Always);
+
+internal sealed record CheckDef(string Name, string Sql);
+internal sealed record IndexDef(string Name, int[] Columns, bool Unique)
+{
+    /// <summary>Whether it stands for a PRIMARY KEY or UNIQUE constraint.</summary>
+    public bool Constraint { get; init; }
+    public bool Primary { get; init; }
+    public bool NullsDistinct { get; init; } = true;
+}
+internal sealed record ForeignDef(string Name, int[] Columns, int Target, int[] TargetColumns, RefAction OnDelete, RefAction OnUpdate);
+
+internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] Columns)
+{
+    public IndexDef[] Indexes { get; init; } = [];
+    public CheckDef[] Checks { get; init; } = [];
+    public ForeignDef[] Foreign { get; init; } = [];
+
+    /// <summary>The whole-number primary key that serves as row id, or -1. Rows then need no separate primary key index.</summary>
+    public int RowIdColumn { get; init; } = -1;
+
+    public IndexDef? PrimaryKey => Array.Find(Indexes, i => i.Primary);
+    public int IdentityColumn => Array.FindIndex(Columns, c => c.Identity != null);
+    public int Find(string name) => Array.FindIndex(Columns, c => c.Name == name);
+    public string FullName => $"{Schema}.{Name}";
+
+    public static int ChooseRowId(ColumnDef[] columns, IndexDef[] indexes) =>
+        Array.Find(indexes, i => i.Primary) is { Columns: [var only] } && columns[only].Type.IsInteger ? only : -1;
+
+    // Bound defaults, checks and generated columns. Records copy fields, so a changed definition must start without them.
+    private TableRules? _rules;
+    public TableRules Rules(Root root) => _rules ??= new TableRules(this, root);
+    private TableDef(TableDef other)
+    {
+        (Id, Schema, Name, Columns) = (other.Id, other.Schema, other.Name, other.Columns);
+        (Indexes, Checks, Foreign, RowIdColumn) = (other.Indexes, other.Checks, other.Foreign, other.RowIdColumn);
+    }
+}
+
+internal sealed record ViewDef(string Schema, string Name, string[]? Columns, string Sql)
+{
+    private Query? _query;
+    public Query Query => _query ??= Parser.ParseQuery(Sql);
+}
+
+internal sealed record SequenceDef(string Schema, string Name, SqlType Type, long Start, long Increment, long Min, long Max, bool Cycle, SequenceState State)
+{
+    public long Take() => State.Take(Increment, Min, Max, Cycle, Name);
+}
+
+/// <summary>
+/// The position of a sequence or identity column. It is shared by all versions of the database: a rollback does not return numbers.
+/// </summary>
+internal sealed class SequenceState(long next)
+{
+    private readonly Lock _lock = new();
+    private long _next = next;
+    private bool _exhausted;
+
+    public long Next { get { lock (_lock) return _next; } }
+    public bool Exhausted { get { lock (_lock) return _exhausted; } }
+
+    public long Take(long increment, long min, long max, bool cycle, string name)
+    {
+        lock (_lock)
+        {
+            if (_exhausted || _next < min || _next > max)
+            {
+                if (!cycle) throw Err.Make("2200H", $"Sequence \"{name}\" has no more values.");
+                _next = increment > 0 ? min : max;
+                _exhausted = false;
+            }
+            var v = _next;
+            if (increment > 0 ? v > long.MaxValue - increment : v < long.MinValue - increment) _exhausted = true;
+            else _next = v + increment;
+            return v;
+        }
+    }
+
+    /// <summary>Makes sure that a value given by hand is not handed out later.</summary>
+    public void Pass(long value, long increment)
+    {
+        lock (_lock)
+        {
+            if (increment > 0 ? value < _next : value > _next) return;
+            if (increment > 0 ? value > long.MaxValue - increment : value < long.MinValue - increment) { _exhausted = true; return; }
+            // Stay on the numbers that the sequence would produce
+            var steps = (value - _next) / increment + 1;
+            _next += steps * increment;
+        }
+    }
+
+    public void Restart(long value) { lock (_lock) (_next, _exhausted) = (value, false); }
+    public void Restore(long next, bool exhausted) { lock (_lock) (_next, _exhausted) = (next, exhausted); }
+    public SequenceState Copy() { lock (_lock) return new SequenceState(_next) { _exhausted = _exhausted }; }
+}
+
+/// <summary>All definitions. Never changed: each DDL statement makes a new one, and plans hold on to the one they were made for.</summary>
+internal sealed class Catalog
+{
+    public const string DefaultSchema = "PUBLIC", Information = "INFORMATION_SCHEMA";
+
+    private readonly Dictionary<(string, string), object> _objects;
+    public IReadOnlyCollection<string> Schemas { get; }
+    public int NextTableId { get; }
+
+    private Catalog(Dictionary<(string, string), object> objects, IReadOnlyCollection<string> schemas, int nextTableId)
+    {
+        _objects = objects;
+        Schemas = schemas;
+        NextTableId = nextTableId;
+    }
+
+    public static readonly Catalog Empty = new([], [DefaultSchema], 0);
+
+    public object? Find(string schema, string name) => _objects.GetValueOrDefault((schema, name));
+    public IEnumerable<TableDef> Tables => _objects.Values.OfType<TableDef>().OrderBy(t => t.Id);
+    public IEnumerable<ViewDef> Views => _objects.Values.OfType<ViewDef>().OrderBy(v => (v.Schema, v.Name));
+    public IEnumerable<SequenceDef> Sequences => _objects.Values.OfType<SequenceDef>().OrderBy(s => (s.Schema, s.Name));
+
+    private Dictionary<int, TableDef>? _byId;
+    public TableDef Table(int id) => (_byId ??= Tables.ToDictionary(t => t.Id))[id];
+
+    private Dictionary<int, List<(TableDef Table, ForeignDef Key)>>? _references;
+    /// <summary>The foreign keys that point to a table.</summary>
+    public List<(TableDef Table, ForeignDef Key)> ReferencesTo(int id)
+    {
+        if (_references == null)
+        {
+            var map = new Dictionary<int, List<(TableDef, ForeignDef)>>();
+            foreach (var t in Tables)
+                foreach (var f in t.Foreign)
+                {
+                    if (!map.TryGetValue(f.Target, out var list)) map[f.Target] = list = [];
+                    list.Add((t, f));
+                }
+            _references = map;
+        }
+        return _references.GetValueOrDefault(id) ?? [];
+    }
+
+    public Catalog With(string schema, string name, object definition) =>
+        new(new(_objects) { [(schema, name)] = definition }, Schemas, definition is TableDef t ? Math.Max(NextTableId, t.Id + 1) : NextTableId);
+
+    public Catalog Without(string schema, string name)
+    {
+        var objects = new Dictionary<(string, string), object>(_objects);
+        objects.Remove((schema, name));
+        return new(objects, Schemas, NextTableId);
+    }
+
+    public Catalog WithSchema(string name) => new(_objects, [.. Schemas, name], NextTableId);
+    public Catalog WithoutSchema(string name) => new(_objects, [.. Schemas.Where(s => s != name)], NextTableId);
+}

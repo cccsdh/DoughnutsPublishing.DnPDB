@@ -1,0 +1,9 @@
+<Solution>
+  <Project Path="DoughnutsPublishing.DnPDB/DoughnutsPublishing.DnPDB.csproj" />
+  <Project Path="DoughnutsPublishing.DnPDB.EntityFrameworkCore/DoughnutsPublishing.DnPDB.EntityFrameworkCore.csproj" />
+  <Project Path="DoughnutsPublishing.DnPDB.Server/DoughnutsPublishing.DnPDB.Server.csproj" />
+  <Project Path="DoughnutsPublishing.DnPDB.Tests/DoughnutsPublishing.DnPDB.Tests.csproj" />
+  <Project Path="DoughnutsPublishing.DnPDB.EFSpecTests/DoughnutsPublishing.DnPDB.EFSpecTests.csproj" />
+  <Project Path="DoughnutsPublishing.DnPDB.Benchmarks/DoughnutsPublishing.DnPDB.Benchmarks.csproj" />
+  <Project Path="DoughnutsPublishing.DnPDB.TestHost/DoughnutsPublishing.DnPDB.TestHost.csproj" />
+</Solution>

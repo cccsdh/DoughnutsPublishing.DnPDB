@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <Description>Entity Framework Core 10 provider for DnPDB, an embedded ISO SQL database in pure .NET: options.UseDnPDB(connectionString). Queries, SaveChanges, ExecuteUpdate and ExecuteDelete, EnsureCreated and migrations.</Description>
+    <PackageTags>dnpdb;database;embedded;testing;entity-framework-core;efcore;ef;orm;provider</PackageTags>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="[10.0.16,11.0.0)" />
+    <ProjectReference Include="..\DoughnutsPublishing.DnPDB\DoughnutsPublishing.DnPDB.csproj" />
+    <None Include="..\README.md" Pack="true" PackagePath="\" Condition="Exists('..\README.md')" />
+  </ItemGroup>
+</Project>

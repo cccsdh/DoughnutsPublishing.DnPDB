@@ -1,0 +1,174 @@
+using System.Runtime.CompilerServices;
+
+namespace DoughnutsPublishing.DnPDB.Engine;
+
+internal enum Kind : byte
+{
+    Null, Boolean, Integer, Decimal, Double, String, Binary, Date, Time, Timestamp, TimestampTz, IntervalYM, IntervalDT, Uuid, Json
+}
+
+/// <summary>
+/// One value. Numbers, dates and times live in the struct itself; strings, bytes, UUIDs and decimals of more than 63 bits are
+/// referenced. Dates are day numbers, times ticks, and <c>_extra</c> is the scale of a decimal or a zone offset in minutes.
+/// </summary>
+internal readonly struct SqlValue
+{
+    private readonly object? _ref;
+    private readonly long _bits;
+    private readonly short _extra;
+    public readonly Kind Kind;
+
+    private SqlValue(Kind kind, long bits, object? reference = null, short extra = 0)
+    {
+        Kind = kind;
+        _bits = bits;
+        _ref = reference;
+        _extra = extra;
+    }
+
+    public static readonly SqlValue Null = default, True = new(Kind.Boolean, 1), False = new(Kind.Boolean, 0);
+
+    public static SqlValue Bool(bool v) => v ? True : False;
+    public static SqlValue Int(long v) => new(Kind.Integer, v);
+    public static SqlValue Dbl(double v) => new(Kind.Double, BitConverter.DoubleToInt64Bits(v));
+    public static SqlValue Str(string v) => new(Kind.String, 0, v);
+    public static SqlValue Bytes(byte[] v) => new(Kind.Binary, 0, v);
+    public static SqlValue Date(DateOnly v) => new(Kind.Date, v.DayNumber);
+    public static SqlValue Time(long ticks) => new(Kind.Time, ticks);
+    public static SqlValue Timestamp(long ticks) => new(Kind.Timestamp, ticks);
+    public static SqlValue TimestampTz(long utcTicks, int offsetMinutes) => new(Kind.TimestampTz, utcTicks, null, (short)offsetMinutes);
+    public static SqlValue Months(long v) => new(Kind.IntervalYM, v);
+    public static SqlValue Span(long ticks) => new(Kind.IntervalDT, ticks);
+    public static SqlValue Uuid(Guid v) => new(Kind.Uuid, 0, v);
+    public static SqlValue Json(string v) => new(Kind.Json, 0, v);
+
+    public static SqlValue Dec(decimal v)
+    {
+        Span<int> parts = stackalloc int[4];
+        decimal.GetBits(v, parts);
+        var scale = (short)((parts[3] >> 16) & 0xFF);
+        if (parts[2] != 0 || parts[1] < 0) return new(Kind.Decimal, 0, v, scale);
+        var mantissa = ((long)parts[1] << 32) | (uint)parts[0];
+        return new(Kind.Decimal, parts[3] < 0 ? -mantissa : mantissa, null, scale);
+    }
+
+    public bool IsNull => Kind == Kind.Null;
+    public bool IsTrue => Kind == Kind.Boolean && _bits != 0;
+    public bool IsFalse => Kind == Kind.Boolean && _bits == 0;
+    public long Bits => _bits;
+    public int OffsetMinutes => _extra;
+
+    public string AsString => Unsafe.As<string>(_ref)!;
+    public byte[] AsBytes => Unsafe.As<byte[]>(_ref)!;
+    public Guid AsGuid => (Guid)_ref!;
+    public DateOnly AsDate => DateOnly.FromDayNumber((int)_bits);
+    public DateTimeOffset AsDateTimeOffset => new DateTimeOffset(_bits, TimeSpan.Zero).ToOffset(TimeSpan.FromMinutes(_extra));
+    /// <summary>The date and time shown for a value with time zone.</summary>
+    public long LocalTicks => _bits + _extra * TimeSpan.TicksPerMinute;
+
+    public decimal AsDecimal => Kind switch
+    {
+        Kind.Decimal when _ref != null => (decimal)_ref,
+        Kind.Decimal => FromMantissa(_bits, _extra),
+        Kind.Integer => _bits,
+        _ => ToDecimal(BitConverter.Int64BitsToDouble(_bits))
+    };
+
+    public double AsDouble => Kind switch
+    {
+        Kind.Double => BitConverter.Int64BitsToDouble(_bits),
+        Kind.Integer => _bits,
+        _ => (double)AsDecimal
+    };
+
+    private static decimal FromMantissa(long mantissa, short scale)
+    {
+        var abs = mantissa < 0 ? unchecked((ulong)-mantissa) : (ulong)mantissa;
+        return new decimal((int)abs, (int)(abs >> 32), 0, mantissa < 0, (byte)scale);
+    }
+
+    private static decimal ToDecimal(double v)
+    {
+        try { return (decimal)v; }
+        catch (OverflowException) { throw Err.Make("22003", $"{v} does not fit in a NUMERIC."); }
+    }
+
+    /// <summary>Compares two values that are not null. NULL sorts below everything; use <see cref="Order"/> for that.</summary>
+    public static int Compare(in SqlValue a, in SqlValue b)
+    {
+        if (a.Kind == b.Kind)
+        {
+            switch (a.Kind)
+            {
+                case Kind.String or Kind.Json: return string.CompareOrdinal(a.AsString, b.AsString);
+                case Kind.Decimal:
+                    if (a._extra == b._extra && a._ref == null && b._ref == null) return a._bits.CompareTo(b._bits);
+                    return a.AsDecimal.CompareTo(b.AsDecimal);
+                case Kind.Double: return a.AsDouble.CompareTo(b.AsDouble);
+                case Kind.Binary: return a.AsBytes.AsSpan().SequenceCompareTo(b.AsBytes);
+                case Kind.Uuid: return a.AsGuid.CompareTo(b.AsGuid);
+                default: return a._bits.CompareTo(b._bits);
+            }
+        }
+        if (a.Kind == Kind.Double || b.Kind == Kind.Double) return a.AsDouble.CompareTo(b.AsDouble);
+        return a.AsDecimal.CompareTo(b.AsDecimal);
+    }
+
+    /// <summary>A total order that includes NULL, which comes first.</summary>
+    public static int Order(in SqlValue a, in SqlValue b)
+    {
+        if (a.Kind == Kind.Integer && b.Kind == Kind.Integer) return a._bits.CompareTo(b._bits);
+        if (a.IsNull) return b.IsNull ? 0 : -1;
+        return b.IsNull ? 1 : Compare(a, b);
+    }
+
+    public static bool Same(in SqlValue a, in SqlValue b)
+    {
+        if (a.Kind == Kind.String && b.Kind == Kind.String) return a.AsString == b.AsString;
+        return Order(a, b) == 0;
+    }
+
+    /// <summary>Equal numbers have equal hashes, whatever their type.</summary>
+    public int Hash()
+    {
+        switch (Kind)
+        {
+            case Kind.Null: return 0;
+            case Kind.String or Kind.Json: return AsString.GetHashCode();
+            case Kind.Integer: return _bits.GetHashCode();
+            case Kind.Double or Kind.Decimal:
+                var d = AsDouble;
+                return Math.Abs(d) < 1L << 53 && Math.Truncate(d) == d ? ((long)d).GetHashCode() : Math.Abs(d) >= 1L << 53 && Math.Abs(d) < 9e18 ? (Kind == Kind.Decimal ? decimal.ToInt64(AsDecimal) : (long)d).GetHashCode() : d.GetHashCode();
+            case Kind.Binary:
+                var h = new HashCode();
+                h.AddBytes(AsBytes);
+                return h.ToHashCode();
+            case Kind.Uuid: return AsGuid.GetHashCode();
+            default: return _bits.GetHashCode();
+        }
+    }
+
+    public override string ToString() => IsNull ? "NULL" : Convert.ToText(this, null);
+}
+
+/// <summary>Compares rows as a whole, with NULL equal to NULL. For grouping, DISTINCT and hash lookups.</summary>
+internal sealed class RowComparer(int length = -1) : IEqualityComparer<SqlValue[]>
+{
+    public static readonly RowComparer Whole = new();
+
+    public bool Equals(SqlValue[]? x, SqlValue[]? y)
+    {
+        var n = length < 0 ? x!.Length : length;
+        for (var i = 0; i < n; i++)
+            if (!SqlValue.Same(x![i], y![i])) return false;
+        return true;
+    }
+
+    public int GetHashCode(SqlValue[] row)
+    {
+        var n = length < 0 ? row.Length : length;
+        var hash = 17;
+        for (var i = 0; i < n; i++) hash = unchecked(hash * 31 + row[i].Hash());
+        return hash;
+    }
+}

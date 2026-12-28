@@ -1,0 +1,148 @@
+namespace DoughnutsPublishing.DnPDB.Engine;
+
+internal enum SqlTypeCode : byte
+{
+    Null, Boolean, TinyInt, SmallInt, Integer, BigInt, Numeric, DecFloat, Real, Double, Char, VarChar, Clob, Binary, VarBinary, Blob,
+    Date, Time, Timestamp, TimestampTz, IntervalYM, IntervalDT, Uuid, Json
+}
+
+internal enum IntervalField : byte { Year, Month, Day, Hour, Minute, Second }
+
+/// <summary>
+/// A declared or derived type. <c>Length</c> is the length of strings, the precision of numbers and the digits of an interval's
+/// leading field, or -1 without a limit. <c>Scale</c> is the number of decimals, also of seconds.
+/// </summary>
+internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0, IntervalField From = default, IntervalField To = default)
+{
+    public const int MaxPrecision = 28;
+
+    public static readonly SqlType
+        Null = new(SqlTypeCode.Null), Boolean = new(SqlTypeCode.Boolean), TinyInt = new(SqlTypeCode.TinyInt), SmallInt = new(SqlTypeCode.SmallInt),
+        Integer = new(SqlTypeCode.Integer), BigInt = new(SqlTypeCode.BigInt), Numeric = new(SqlTypeCode.Numeric), DecFloat = new(SqlTypeCode.DecFloat),
+        Real = new(SqlTypeCode.Real), Double = new(SqlTypeCode.Double), VarChar = new(SqlTypeCode.VarChar), Clob = new(SqlTypeCode.Clob),
+        VarBinary = new(SqlTypeCode.VarBinary), Blob = new(SqlTypeCode.Blob), Date = new(SqlTypeCode.Date), Time = new(SqlTypeCode.Time, -1, 7),
+        Timestamp = new(SqlTypeCode.Timestamp, -1, 7), TimestampTz = new(SqlTypeCode.TimestampTz, -1, 7),
+        YearToMonth = new(SqlTypeCode.IntervalYM, 9, 0, IntervalField.Year, IntervalField.Month),
+        DayToSecond = new(SqlTypeCode.IntervalDT, 8, 7, IntervalField.Day, IntervalField.Second),
+        Uuid = new(SqlTypeCode.Uuid), Json = new(SqlTypeCode.Json);
+
+    public bool IsInteger => Code is >= SqlTypeCode.TinyInt and <= SqlTypeCode.BigInt;
+    public bool IsDecimal => Code is SqlTypeCode.Numeric or SqlTypeCode.DecFloat;
+    public bool IsFloat => Code is SqlTypeCode.Real or SqlTypeCode.Double;
+    public bool IsNumber => Code is >= SqlTypeCode.TinyInt and <= SqlTypeCode.Double;
+    public bool IsString => Code is SqlTypeCode.Char or SqlTypeCode.VarChar or SqlTypeCode.Clob;
+    public bool IsBinary => Code is SqlTypeCode.Binary or SqlTypeCode.VarBinary or SqlTypeCode.Blob;
+    public bool IsInterval => Code is SqlTypeCode.IntervalYM or SqlTypeCode.IntervalDT;
+    public bool IsDateTime => Code is >= SqlTypeCode.Date and <= SqlTypeCode.TimestampTz;
+    public bool IsNull => Code == SqlTypeCode.Null;
+
+    public Kind Kind => Code switch
+    {
+        SqlTypeCode.Null => Kind.Null,
+        SqlTypeCode.Boolean => Kind.Boolean,
+        SqlTypeCode.TinyInt or SqlTypeCode.SmallInt or SqlTypeCode.Integer or SqlTypeCode.BigInt => Kind.Integer,
+        SqlTypeCode.Numeric or SqlTypeCode.DecFloat => Kind.Decimal,
+        SqlTypeCode.Real or SqlTypeCode.Double => Kind.Double,
+        SqlTypeCode.Char or SqlTypeCode.VarChar or SqlTypeCode.Clob => Kind.String,
+        SqlTypeCode.Binary or SqlTypeCode.VarBinary or SqlTypeCode.Blob => Kind.Binary,
+        SqlTypeCode.Date => Kind.Date,
+        SqlTypeCode.Time => Kind.Time,
+        SqlTypeCode.Timestamp => Kind.Timestamp,
+        SqlTypeCode.TimestampTz => Kind.TimestampTz,
+        SqlTypeCode.IntervalYM => Kind.IntervalYM,
+        SqlTypeCode.IntervalDT => Kind.IntervalDT,
+        SqlTypeCode.Uuid => Kind.Uuid,
+        _ => Kind.Json
+    };
+
+    /// <summary>The type name without lengths, as INFORMATION_SCHEMA and GetDataTypeName give it.</summary>
+    public string Name => Code switch
+    {
+        SqlTypeCode.Null => "NULL",
+        SqlTypeCode.Double => "DOUBLE PRECISION",
+        SqlTypeCode.Char => "CHARACTER",
+        SqlTypeCode.VarChar => "CHARACTER VARYING",
+        SqlTypeCode.Clob => "CHARACTER LARGE OBJECT",
+        SqlTypeCode.VarBinary => "BINARY VARYING",
+        SqlTypeCode.Blob => "BINARY LARGE OBJECT",
+        SqlTypeCode.TimestampTz => "TIMESTAMP WITH TIME ZONE",
+        SqlTypeCode.IntervalYM or SqlTypeCode.IntervalDT => "INTERVAL",
+        _ => Code.ToString().ToUpperInvariant()
+    };
+
+    public override string ToString() => Code switch
+    {
+        SqlTypeCode.Numeric when Length >= 0 => $"NUMERIC({Length},{Scale})",
+        SqlTypeCode.Char => $"CHAR({Length})",
+        SqlTypeCode.VarChar => Length < 0 ? "VARCHAR" : $"VARCHAR({Length})",
+        SqlTypeCode.Clob => Length < 0 ? "CLOB" : $"CLOB({Length})",
+        SqlTypeCode.Binary => $"BINARY({Length})",
+        SqlTypeCode.VarBinary => Length < 0 ? "VARBINARY" : $"VARBINARY({Length})",
+        SqlTypeCode.Blob => Length < 0 ? "BLOB" : $"BLOB({Length})",
+        SqlTypeCode.Time => $"TIME({Scale})",
+        SqlTypeCode.Timestamp => $"TIMESTAMP({Scale})",
+        SqlTypeCode.TimestampTz => $"TIMESTAMP({Scale}) WITH TIME ZONE",
+        SqlTypeCode.IntervalYM or SqlTypeCode.IntervalDT => "INTERVAL " + Qualifier,
+        _ => Name
+    };
+
+    private string Qualifier
+    {
+        get
+        {
+            string from = From.ToString().ToUpperInvariant(), to = To.ToString().ToUpperInvariant();
+            if (From == To) return From == IntervalField.Second ? $"SECOND({Length},{Scale})" : $"{from}({Length})";
+            return $"{from}({Length}) TO {to}" + (To == IntervalField.Second ? $"({Scale})" : "");
+        }
+    }
+
+    /// <summary>Whether values of two types can be compared.</summary>
+    public static bool Comparable(SqlType a, SqlType b)
+    {
+        if (a.IsNull || b.IsNull) return true;
+        if (a.IsNumber && b.IsNumber || a.IsString && b.IsString || a.IsBinary && b.IsBinary) return true;
+        if (a.Code == b.Code) return true;
+        return a.IsDateTime && b.IsDateTime && a.Code != SqlTypeCode.Time && b.Code != SqlTypeCode.Time;
+    }
+
+    /// <summary>The type that holds values of both, for CASE, COALESCE, UNION and the like; null when there is none.</summary>
+    public static SqlType? Common(SqlType a, SqlType b)
+    {
+        if (a == b || b.IsNull) return a;
+        if (a.IsNull) return b;
+        if (a.IsNumber && b.IsNumber)
+        {
+            if (a.IsInteger && b.IsInteger) return a.Code > b.Code ? a : b;
+            if (a.IsFloat || b.IsFloat) return a.Code == b.Code ? a : Double;
+            if (a.Code == SqlTypeCode.DecFloat || b.Code == SqlTypeCode.DecFloat) return DecFloat;
+            var (x, y) = (AsNumeric(a), AsNumeric(b));
+            if (x.Length < 0 || y.Length < 0) return Numeric;
+            var scale = Math.Max(x.Scale, y.Scale);
+            var digits = Math.Max(x.Length - x.Scale, y.Length - y.Scale) + scale;
+            return digits > MaxPrecision ? Numeric : new SqlType(SqlTypeCode.Numeric, digits, scale);
+        }
+        if (a.IsString && b.IsString || a.IsBinary && b.IsBinary)
+        {
+            var (varying, large) = a.IsString ? (SqlTypeCode.VarChar, SqlTypeCode.Clob) : (SqlTypeCode.VarBinary, SqlTypeCode.Blob);
+            var code = a.Code == large || b.Code == large ? large : varying;
+            return new SqlType(code, a.Length < 0 || b.Length < 0 ? -1 : Math.Max(a.Length, b.Length));
+        }
+        if (a.Code == b.Code)
+        {
+            if (!a.IsInterval) return a with { Scale = Math.Max(a.Scale, b.Scale) };
+            return a with { Length = Math.Max(a.Length, b.Length), Scale = Math.Max(a.Scale, b.Scale), From = a.From < b.From ? a.From : b.From, To = a.To > b.To ? a.To : b.To };
+        }
+        if (a.IsDateTime && b.IsDateTime && a.Code != SqlTypeCode.Time && b.Code != SqlTypeCode.Time)
+            return new SqlType(a.Code > b.Code ? a.Code : b.Code, -1, Math.Max(a.Scale, b.Scale));
+        return null;
+
+        static SqlType AsNumeric(SqlType t) => t.Code switch
+        {
+            SqlTypeCode.TinyInt => new(SqlTypeCode.Numeric, 3),
+            SqlTypeCode.SmallInt => new(SqlTypeCode.Numeric, 5),
+            SqlTypeCode.Integer => new(SqlTypeCode.Numeric, 10),
+            SqlTypeCode.BigInt => new(SqlTypeCode.Numeric, 19),
+            _ => t
+        };
+    }
+}
