@@ -5,7 +5,8 @@ A DnPDB database understands ISO SQL. With a dialect, it also understands the SQ
 | `Dialect` | Stands in for |
 |---|---|
 | `ISO` | Nothing else; this is the default |
-| `DB2` | IBM Db2 for Linux, UNIX and Windows (LUW) |
+| `DB2` | [IBM Db2](#db2) for Linux, UNIX and Windows (LUW) |
+| `SQLSERVER` | [Microsoft SQL Server](#sql-server) |
 
 ```csharp
 using var db = new DnpDbConnection("Database=test;Dialect=DB2");
@@ -20,18 +21,19 @@ db.Execute("""
 - The dialect belongs to the database. The connection that creates it decides, and it stays so, also in a file. Other connections can leave `Dialect` out; naming a different one is an error.
 - In code: `new DnpDatabase("test", DnpDialect.Db2)`. `Clone()` keeps the dialect.
 - `Strict=true` allows only ISO SQL, so it does not go together with a dialect.
-- Entity Framework Core works with `UseDnPDB("...;Dialect=DB2")`. It sends ISO SQL; what you write yourself can be Db2's.
+- Entity Framework Core works with `UseDnPDB("...;Dialect=DB2")`. It sends ISO SQL; what you write yourself can be that of the dialect.
 
 ## What it is not
 
-- **Not a Db2 server.** Your code opens a `DnpDbConnection`. IBM's driver cannot connect to it.
-- **Not a judge of what Db2 accepts.** A dialect adds to ISO SQL. A statement that works here can still be an error in Db2.
-- **Not the same errors.** `SqlState` is mostly the same kind of code, but messages and native error numbers (`SQL0803N`) are not Db2's.
-- **No SQL PL,** stored procedures, triggers, temporary tables or `XML`.
+- **Not a server of the other kind.** Your code opens a `DnpDbConnection`. IBM's driver and `SqlConnection` cannot connect to it.
+- **Not a judge of what the other database accepts.** A dialect adds to ISO SQL. A statement that works here can still be an error there.
+- **Not the same errors.** Messages are DnPDB's own.
 
-The scripts in `DoughnutsPublishing.DnPDB.Tests/Sql/db2` were compared with a real Db2 12.1.5. Where it answers differently, a line `-- Db2 differs` in the script says why. [Below](#comparing-with-a-real-db2) is how to repeat that.
+The scripts for each dialect were compared with the real database. [Below](#comparing-with-the-real-database) is how to repeat that.
 
 ## Db2
+
+The scripts in `DoughnutsPublishing.DnPDB.Tests/Sql/db2` were compared with Db2 12.1.5. Where it answers differently, a line `-- Db2 differs` in the script says why.
 
 ### Queries
 
@@ -100,19 +102,128 @@ These are accepted and have no effect, because they say nothing about results. E
 - `DROP TABLE` is an error while a view uses the table. Db2 drops it, and the view stops working.
 - `PREVVAL` next to `NEXTVAL` in the same row gives the new number, not the one before.
 - A generated column needs its type: `G INTEGER GENERATED ALWAYS AS (N * 2)`.
-- Not supported: `(+)` for outer joins, `SUBSTR2`, `SUBSTRING(..., OCTETS)`, `SOUNDEX`.
+- Not supported: SQL PL, stored procedures, triggers, temporary tables, `XML`, `(+)` for outer joins, `SUBSTR2`, `SUBSTRING(..., OCTETS)`, `SOUNDEX`.
 - `ROUND` of a `DOUBLE` can differ in the last digit.
-- `SqlState` differs for some errors: a table that does not exist is `42P01` here and `42704` in Db2. For duplicate keys (`23505`), missing references (`23503`) and checks (`23513`) it is the same, but a delete or update that `RESTRICT` stops is `23503` here and `23001` there.
+- Native error numbers (`SQL0803N`) are not there, and `SqlState` differs for some errors: a table that does not exist is `42P01` here and `42704` in Db2. For duplicate keys (`23505`), missing references (`23503`) and checks (`23513`) it is the same, but a delete or update that `RESTRICT` stops is `23503` here and `23001` there.
 - The names of days and months are always English.
 
-## Comparing with a real Db2
+## SQL Server
 
-`DoughnutsPublishing.DnPDB.DialectChecks` runs the same scripts on IBM's Db2 Community Edition in a container, and shows what differs. It is not part of the tests or the packages. By starting the container with `LICENSE=accept`, you accept IBM's licence.
+```csharp
+using var db = new DnpDbConnection("Database=test;Dialect=SQLSERVER");
+db.Open();
+db.Execute("""
+    CREATE TABLE [dbo].[Orders] ([Id] INT IDENTITY(1,1) PRIMARY KEY CLUSTERED, [Due] DATETIME NOT NULL CONSTRAINT [DF_Due] DEFAULT (GETDATE())) ON [PRIMARY]
+    GO
+    CREATE PROCEDURE dbo.Late @days INT = 30 AS
+        SELECT TOP (10) Id FROM dbo.Orders WITH (NOLOCK) WHERE Due < DATEADD(DAY, -@days, GETDATE())
+    GO
+    EXEC dbo.Late @days = 5
+    """);
+```
+
+The scripts in `DoughnutsPublishing.DnPDB.Tests/Sql/sqlserver` were compared with SQL Server 2022.
+
+### Queries and changes
+
+- `[name]`, `N'text'`, `0xFF`, `%`, `&`, `|`, `^`, `~`, `!=`, `+` for strings, and statements without semicolons. The database in `db.dbo.t` is ignored
+- `TOP (n) PERCENT WITH TIES`, `CROSS APPLY` and `OUTER APPLY`, `PIVOT` and `UNPIVOT`, `SELECT ... INTO`, `FOR JSON PATH` and `AUTO`, `FOR XML PATH` as it is used to join strings, `OPENJSON`, `STRING_SPLIT`, `GENERATE_SERIES`
+- `OUTPUT` with `INTO`, `UPDATE` and `DELETE` with `FROM` and `TOP`, `MERGE` with `$action` and `NOT MATCHED BY SOURCE`
+- `COLLATE` in expressions, for names with `_CI_`, `_CS_` and `_BIN`
+- Table hints and `OPTION (...)` have no effect
+
+### Functions and types
+
+| | |
+|---|---|
+| Choices | `ISNULL`, `IIF`, `CHOOSE`, `ISNUMERIC`, `ISDATE` |
+| Strings | `LEN`, `DATALENGTH`, `CHARINDEX`, `PATINDEX`, `STUFF`, `REPLICATE`, `CONCAT_WS`, `STRING_AGG`, `QUOTENAME`, `FORMAT`, `STRING_ESCAPE`, `FORMATMESSAGE` |
+| Dates | `GETDATE`, `SYSUTCDATETIME`, `DATEADD`, `DATEDIFF`, `DATEPART`, `DATENAME`, `EOMONTH`, `DATEFROMPARTS` |
+| Conversions | `CONVERT` with styles, `TRY_CAST`, `TRY_CONVERT`, `PARSE`, `TRY_PARSE` |
+| Others | `NEWID`, `HASHBYTES`, `CHECKSUM`, `JSON_VALUE`, `JSON_QUERY`, `SCOPE_IDENTITY`, `IDENT_CURRENT`, `NEXT VALUE FOR` |
+| Types | `BIT`, `TINYINT` from 0 to 255, `MONEY`, `DATETIME` in steps of 1/300 s, `SMALLDATETIME`, `DATETIME2`, `DATETIMEOFFSET`, `UNIQUEIDENTIFIER` with its own order, `VARCHAR(MAX)`, `ROWVERSION`, `SYSNAME` |
+
+### Batches and procedures
+
+- `DECLARE`, `SET @x`, `SELECT @x = c`, `IF`, `WHILE`, `BREAK`, `CONTINUE`, `RETURN`, `WAITFOR DELAY`, `PRINT`, `THROW`, `RAISERROR`, `TRY` and `CATCH`, and `GO`, also with a number
+- `CREATE`, `CREATE OR ALTER`, `ALTER` and `DROP PROCEDURE`, with defaults and `OUTPUT`; `EXEC`, `EXEC (@sql)`, `sp_executesql` and `INSERT ... EXEC`
+- `#temporary` tables and `@table` variables. They belong to the connection, need no lock and are not in the file
+- `@@ROWCOUNT`, `@@ERROR`, `@@TRANCOUNT`, `XACT_STATE()`, `ERROR_NUMBER()` and the like, `NOCOUNT`, `XACT_ABORT`, nested `BEGIN TRAN` and `SAVE TRAN`
+
+In ADO.NET, `CommandType.StoredProcedure` and all values of `ParameterDirection` work with this dialect. `DnpDbConnection.InfoMessage` has what `PRINT` says.
+
+```csharp
+using var c = new DnpDbCommand("dbo.AddOrder", db) { CommandType = CommandType.StoredProcedure };
+c.Parameters.AddWithValue("@customer", "Ann");
+c.Parameters.Add(new DnpDbParameter { ParameterName = "@id", DbType = DbType.Int32, Direction = ParameterDirection.Output });
+c.ExecuteNonQuery();
+var id = (int)c.Parameters["@id"].Value!;
+```
+
+As in SQL Server, most errors do not end a batch: the statements after the one that failed still run, and then the command throws. `DnpDbException.Number` is SQL Server's number for common errors, such as 2627 for a duplicate key and 547 for a foreign key or check. Others have 50000. Messages are DnPDB's own.
+
+### Behaviour
+
+| | ISO databases | SQL Server databases |
+|---|---|---|
+| Names | Upper case without quotes | As written, and found in any case |
+| Default schema | `PUBLIC` | `dbo` |
+| `'a' = 'A '` | False | True, also in `LIKE`, joins, `GROUP BY` and unique indexes |
+| Strings, where a number or date is needed | An error | Converted, also in `+` |
+| `1/3.0` | As many digits as fit | `0.333333`: the number of decimals follows SQL Server's rules |
+| `SUM` and `AVG` of `INT` | `BIGINT`, and `NUMERIC` for `AVG` | `INT`; `AVG` cuts off |
+| `NULL` in a unique index | Many | One, unless the index has `WHERE x IS NOT NULL` |
+| `CAST` to a string that is too short | An error | Cut off |
+| `TRUNCATE TABLE` | Identity numbers go on | They start again |
+
+### Schema scripts
+
+Scripts that SSMS or EF Core generate run.
+
+- `IDENTITY`, `SET IDENTITY_INSERT`, computed columns, named defaults, `WITH CHECK` and `NOCHECK`, `sp_rename`, `ALTER SCHEMA ... TRANSFER`, `DBCC CHECKIDENT`
+- In `sys`: `schemas`, `databases`, `objects`, `tables`, `views`, `procedures`, `parameters`, `sequences`, `columns`, `identity_columns`, `computed_columns`, `types`, `indexes`, `index_columns`, `foreign_keys`, `foreign_key_columns`, `key_constraints`, `check_constraints`, `default_constraints`, `partitions` and `sql_modules`, with the most used columns. `extended_properties` and `triggers` are empty
+- `OBJECT_ID`, `OBJECT_NAME`, `COL_LENGTH`, `SCHEMA_ID`, `DB_NAME`, `OBJECTPROPERTY`, `COLUMNPROPERTY`
+
+Accepted without an effect: `USE`, `ON [PRIMARY]`, `CLUSTERED`, `INCLUDE`, `ASC` and `DESC` in indexes, `WITH (PAD_INDEX = ...)`, `SET ANSI_NULLS ON` and the like, `CHECKPOINT`, `GRANT`, `DENY`, `REVOKE`, `sp_addextendedproperty`.
+
+### Differences from SQL Server that remain
+
+- **Not supported:** triggers, `CREATE FUNCTION`, cursors, `CREATE TYPE` and tables as parameters, `XML` columns, `hierarchyid`, `geography`, `sql_variant` in tables, full-text search, temporal tables, linked servers, `sp_getapplock`. Also `MERGE` with `TOP`, `FOR JSON AUTO` with several tables, `ALTER INDEX ... DISABLE`, renaming a view or procedure, and `SET` options other than the usual ones.
+- `DECIMAL` holds 28 digits, not 38.
+- `TIMESTAMP` without brackets is ISO's type with date and time, because the EF Core provider sends it. `[timestamp]` and `ROWVERSION` are SQL Server's.
+- `VARCHAR` without a length is unlimited in a table, and one character in a variable or parameter.
+- `DATE` and `TIME` come as `DateOnly` and `TimeOnly`, where SqlClient gives `DateTime` and `TimeSpan`. `GetFieldValue<DateTime>` works too.
+- A batch runs to its end before its first rows come, so all its results are in memory for a moment. While it waits for another writer, it blocks a thread, also with `ExecuteReaderAsync`.
+- A batch is not checked as a whole first. A mistake in the last statement shows after the others ran, and a column that `ALTER TABLE` added can be used in the same batch.
+- Several mistakes that SQL Server refuses are accepted: a `BIT` column alone as a condition, several cascading paths to one table, dropping a column that has a default.
+- `SELECT INTO` does not make an identity column. `IDENTITY` needs a whole-number type.
+- Rows in `VALUES` convert column by column to the type of the table, where SQL Server first finds one type for all rows.
+- `sbyte` below zero cannot be stored in `TINYINT`.
+- Object ids are made from names, so they are other numbers. Dates in `sys` are 2000-01-01. `CHECKSUM` and `RAND(n)` give other numbers.
+- `VARCHAR` sorts `-` and `_` as `NVARCHAR` does. Only collations that ignore case can stand on a column.
+- `CONVERT` has no Hijri styles.
+
+## Comparing with the real database
+
+`DoughnutsPublishing.DnPDB.DialectChecks` runs the same scripts on the real database in a container, and shows what differs. It is not part of the tests or the packages. **The check drops everything in its databases before each case**, so give it some of their own. Several databases, separated by commas, make it faster.
+
+### Db2
+
+This is IBM's Db2 Community Edition. By starting the container with `LICENSE=accept`, you accept IBM's licence.
 
 ```
 docker run -d --name db2check --hostname db2check --cap-add IPC_LOCK --cap-add IPC_OWNER -e LICENSE=accept -e DB2INSTANCE=db2inst1 -e DB2INST1_PASSWORD=<password> -e ARCHIVE_LOGS=false -e AUTOCONFIG=false icr.io/db2_community/db2
 docker exec db2check su - db2inst1 -c "db2 create database CHECK1 using codeset UTF-8 territory US collate using identity pagesize 32768"
-dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- db2check CHECK1 DoughnutsPublishing.DnPDB.Tests/Sql/db2
+dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- db2 db2check CHECK1 DoughnutsPublishing.DnPDB.Tests/Sql/db2
 ```
 
-Wait with the second command until `docker logs db2check` says `Setup has completed`. **The check drops everything in its database before each case**, so give it one of its own. Several databases, separated by commas, make it faster.
+Wait with the second command until `docker logs db2check` says `Setup has completed`.
+
+### SQL Server
+
+This is the Developer edition, which is free for development and tests. By starting the container with `ACCEPT_EULA=Y`, you accept Microsoft's licence. The check makes its databases itself.
+
+```
+docker run -d --name sqlcheck -e ACCEPT_EULA=Y -e MSSQL_PID=Developer -e MSSQL_SA_PASSWORD=<password> -p 127.0.0.1:14333:1433 mcr.microsoft.com/mssql/server:2022-latest
+dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- sqlserver "Server=127.0.0.1,14333;User ID=sa;Password=<password>" check1,check2 DoughnutsPublishing.DnPDB.Tests/Sql/sqlserver
+```

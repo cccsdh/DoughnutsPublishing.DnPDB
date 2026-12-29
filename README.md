@@ -51,7 +51,7 @@ A commit to a file survives the end of the process, however it ends. To survive 
 | `Create` | true | Whether opening may create a file |
 | `Close Delay` | 2 | Seconds that a file stays open after its last connection closes, so that opening it again is fast |
 | `Strict` | false | Reject what is not ISO SQL |
-| `Dialect` | ISO | `DB2` to stand in for [IBM Db2](#other-databases-sql) |
+| `Dialect` | ISO | `DB2` or `SQLSERVER`, to stand in for [another database](#other-databases-sql) |
 | `Port`, `Password`, `Connect Timeout` | 9193, none, 15 | For a server |
 
 ## Several processes
@@ -150,20 +150,25 @@ Without a dialect, other databases' syntax is an error that names the ISO form: 
 
 ### Other databases' SQL
 
-If your application runs on another database, a dialect lets DnPDB stand in for it in tests. So far there is one, for IBM Db2 (LUW):
+If your application runs on another database, a dialect lets DnPDB stand in for it in tests. So far there are two, `DB2` for IBM Db2 (LUW) and `SQLSERVER` for Microsoft SQL Server:
 
 ```csharp
-using var db = new DnpDbConnection("Database=test;Dialect=DB2");
+using var db = new DnpDbConnection("Database=test;Dialect=SQLSERVER");
 ```
 
-The database then takes Db2's syntax, functions and schema scripts, such as `CURRENT DATE + 1 MONTH`, `WITH UR` and `NOT NULL WITH DEFAULT`, and does as Db2 does where results depend on it: `NULL` sorts last, `'a' = 'a  '`, and `'2024-12-31'` is a date where one is needed. Your code still opens a `DnpDbConnection`. [docs/dialects.md](docs/dialects.md) has the details and the limits.
+The database then takes the other one's syntax, functions and schema scripts, and does as it does where results depend on it:
+
+- **Db2:** `CURRENT DATE + 1 MONTH`, `WITH UR` and `NOT NULL WITH DEFAULT`; `NULL` sorts last, and `'a' = 'a  '`.
+- **SQL Server:** `TOP`, `[names]`, `OUTPUT`, `MERGE`, `CONVERT` with styles, temporary tables, batches with `TRY` and `CATCH`, and stored procedures with output parameters; `'a' = 'A'`, and `GO` separates batches.
+
+Your code still opens a `DnpDbConnection`. [docs/dialects.md](docs/dialects.md) has the details and the limits.
 
 ## Limits
 
 - All data must fit in memory, also with `File=`.
 - One transaction writes at a time, for the whole database, whichever process it is in. Readers never wait. If your code holds a write transaction and writes through a second connection, the second one waits and then fails with a lock timeout, even for other rows.
 - `NUMERIC` and `DECFLOAT` have at most 28 digits. Larger values are an error.
-- No users, triggers or stored procedures.
+- No users or triggers. Stored procedures only with the dialect of SQL Server.
 
 ## Speed
 

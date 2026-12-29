@@ -154,6 +154,15 @@ internal sealed partial class Parser
                 return drops.Count == 1 ? drops[0] : new SeveralStatement(drops);
             }
             case "USE": _i++; Name("a database name"); return new NoStatement();
+            case "GRANT" or "REVOKE" or "DENY":
+                // There are no users
+                while (!Is("TO") && !Is("FROM")) { if (Current.Kind == TokenKind.End || IsSymbol(";") || IsSymbol("GO")) throw Unexpected("TO"); _i++; }
+                _i++;
+                Separated(() => Current.Kind is TokenKind.Word or TokenKind.Quoted ? _i++ : throw Unexpected("a name"));
+                if (Try("WITH")) { Expect("GRANT"); Expect("OPTION"); }
+                Try("CASCADE");
+                if (Try("AS")) Name();
+                return new NoStatement();
             case "CHECKPOINT": _i++; return new NoStatement();
             case "DBCC": _i++; return TSqlDbcc(position);
             case "SET" when Peek().Kind != TokenKind.Parameter: _i++; return TSqlSet(position);

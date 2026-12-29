@@ -151,7 +151,7 @@ internal sealed partial class Parser
     private Expr Into(int slot, string op, Expr e)
     {
         e = Combined(op, new ParamExpr(slot), e);
-        return TypeOf(slot) is { } type ? new ConvertExpr(e, type, null, false) { Pos = e.Pos } : e;
+        return TypeOf(slot) is { IsNull: false } type ? new ConvertExpr(e, type, null, false) { Pos = e.Pos } : e;
     }
 
     private static QueryStatement Value(Expr e) => new(new Query(new SelectBody { Items = [new SelectItem(e, "", false, null, e.Pos)] }));
@@ -287,6 +287,8 @@ internal sealed partial class Parser
     // VARCHAR without a length is one character here, unlike in a column of EF Core
     private SqlType TSqlVariableType()
     {
+        // Whatever value comes first
+        if (Try("SQL_VARIANT")) return SqlType.Null;
         var first = _i;
         var type = ParseType();
         return _i == first + 1 && type is { Code: SqlTypeCode.VarChar or SqlTypeCode.VarBinary, Length: < 0 } && _tokens[first].Text.ToUpperInvariant() is "VARCHAR" or "NVARCHAR" or "VARBINARY" ? type with { Length = 1 } : type;
