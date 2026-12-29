@@ -2,6 +2,8 @@
 
 A small SQL database for local development and tests, written entirely in .NET. It runs inside your process, with no native library and no Java. Several processes can use one database file at the same time, and a server is included for other computers. The SQL is ISO SQL:2023, and an Entity Framework Core provider is included.
 
+**[Website: what you can use it for, with examples](https://cccsdh.github.io/DoughnutsPublishing.DnPDB/)**
+
 | Package | Use it to |
 |---|---|
 | `DoughnutsPublishing.DnPDB` | Run SQL through ADO.NET. Contains the engine. No dependencies. |

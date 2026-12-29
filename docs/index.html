@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DnPDB – an embedded SQL database for .NET tests and local development</title>
+  <meta name="description" content="A small SQL database for .NET development and tests, written entirely in .NET. Runs inside your process, with an ADO.NET and an Entity Framework Core 10 provider. Free and open source.">
+  <meta name="author" content="S. Doug Hunt">
+  <link rel="canonical" href="https://cccsdh.github.io/DoughnutsPublishing.DnPDB/">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="DnPDB">
+  <meta property="og:url" content="https://cccsdh.github.io/DoughnutsPublishing.DnPDB/">
+  <meta property="og:title" content="DnPDB – an embedded SQL database for .NET tests and local development">
+  <meta property="og:description" content="A small SQL database for .NET development and tests, written entirely in .NET. Runs inside your process, with an ADO.NET and an Entity Framework Core 10 provider. Free and open source.">
+  <meta property="og:image" content="https://cccsdh.github.io/DoughnutsPublishing.DnPDB/images/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="DnPDB: a real SQL database for your .NET tests">
+  <meta name="twitter:card" content="summary_large_image">
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "DnPDB",
+  "alternateName": "DoughnutsPublishing.DnPDB",
+  "description": "A small SQL database for .NET development and tests, written entirely in .NET. Runs inside your process, with an ADO.NET and an Entity Framework Core 10 provider. Free and open source.",
+  "url": "https://cccsdh.github.io/DoughnutsPublishing.DnPDB/",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "Windows, Linux, macOS",
+  "softwareRequirements": ".NET 10",
+  "downloadUrl": "https://www.nuget.org/packages/DoughnutsPublishing.DnPDB",
+  "image": "https://cccsdh.github.io/DoughnutsPublishing.DnPDB/images/og-image.png",
+  "license": "https://opensource.org/licenses/MIT",
+  "isAccessibleForFree": true,
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "USD"
+  },
+  "author": {
+    "@type": "Person",
+    "name": "S. Doug Hunt"
+  },
+  "publisher": {
+    "@type": "Organization",
+    "name": "Doughnuts Publishing"
+  },
+  "sameAs": [
+    "https://github.com/cccsdh/DoughnutsPublishing.DnPDB"
+  ]
+}
+  </script>
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+
+<header class="nav"><div class="wrap">
+  <a class="brand" href="#top">DnP<span>DB</span></a>
+  <nav>
+    <a class="opt" href="#uses">Uses</a>
+    <a class="opt" href="#start">Get started</a>
+    <a class="opt" href="#sql">SQL</a>
+    <a class="opt" href="#speed">Speed</a>
+    <a class="opt" href="#limits">Limits</a>
+    <a class="opt" href="#faq">FAQ</a>
+    <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB">GitHub</a>
+  </nav>
+</div></header>
+
+<main id="top">
+  <div class="hero"><div class="wrap">
+    <h1>A real SQL database for your .NET tests</h1>
+    <p class="lede">DnPDB runs inside your process, in memory or in a file. It is written entirely in .NET, so there is no server to install, no container and no native library. It works with ADO.NET and Entity Framework Core 10.</p>
+    <div class="cta">
+      <a class="btn primary" href="#start">Get started</a>
+      <a class="btn" href="https://www.nuget.org/packages/DoughnutsPublishing.DnPDB">NuGet</a>
+      <a class="btn" href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB">Source</a>
+    </div>
+    <div class="badges">
+      <a href="https://www.nuget.org/packages/DoughnutsPublishing.DnPDB"><img src="https://img.shields.io/nuget/v/DoughnutsPublishing.DnPDB?label=NuGet" alt="Latest version on NuGet"></a>
+      <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/actions/workflows/tests.yml"><img src="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/actions/workflows/tests.yml/badge.svg" alt="Test status on Linux and macOS"></a>
+      <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/actions/workflows/build-windows.yml"><img src="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/actions/workflows/build-windows.yml/badge.svg" alt="Build status on Windows"></a>
+    </div>
+    <div class="panel"><div class="code"><button class="copy" type="button">Copy</button><pre tabindex="0"><code><span class="k">using</span> DoughnutsPublishing.DnPDB;
+
+<span class="k">using</span> <span class="k">var</span> db = <span class="k">new</span> DnpDbConnection(<span class="s">"Database=demo"</span>);
+db.Open();
+db.Execute(<span class="s">"""
+    CREATE TABLE person (
+        id   INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        name VARCHAR(50) NOT NULL);
+    INSERT INTO person (name) VALUES ('Ada'), ('Grace')
+    """</span>);
+
+<span class="k">using</span> <span class="k">var</span> command = db.CreateCommand();
+command.CommandText = <span class="s">"SELECT id, name FROM person WHERE name LIKE @start || '%'"</span>;
+command.Parameters.AddWithValue(<span class="s">"@start"</span>, <span class="s">"A"</span>);
+
+<span class="k">using</span> <span class="k">var</span> reader = command.ExecuteReader();
+<span class="k">while</span> (reader.Read())
+    Console.WriteLine(<span class="s">$"{reader.GetInt32(0)}: {reader.GetString(1)}"</span>);</code></pre><div class="out"><b>Output</b>1: Ada</div></div></div>
+  </div></div>
+
+  <section id="uses" class="alt"><div class="wrap">
+    <div class="section-head"><h2>What you can use it for</h2><p>Anything on a developer’s computer or a build server that needs a relational database, but not a database server.</p></div>
+    <div class="grid">
+      <div class="card"><div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg></div><h3><a href="#tests">Tests against real SQL</a></h3><p>Fill a database once and give every test its own copy, with constraints and transactions that work.</p></div>
+      <div class="card"><div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></div><h3><a href="#efcore">Entity Framework Core apps</a></h3><p>Develop with migrations, LINQ and scaffolding before you have a database server.</p></div>
+      <div class="card"><div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div><h3><a href="#file">Local data in a file</a></h3><p>Run an application, its tests and a tool on the same file, all reading and writing.</p></div>
+      <div class="card"><div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg></div><h3><a href="#server">Sharing between programs</a></h3><p>Start a small server for containers, other computers, or an application under test.</p></div>
+      <div class="card"><div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg></div><h3><a href="#ci">Faster build pipelines</a></h3><p>Restoring a NuGet package replaces the database service that your pipeline has to start.</p></div>
+      <div class="card"><div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></div><h3><a href="#sql">Learning and trying out SQL</a></h3><p>Window functions, recursive queries, MERGE and JSON, in standard SQL:2023.</p></div>
+    </div>
+  </div></section>
+
+  <section id="tests" class="use"><div class="wrap"><div class="split">
+    <div class="text"><h2>Give every test its own database</h2><p>Create the tables and rows once. <code>Clone()</code> then makes a copy in the same short time however much data there is, because both share the data until one of them changes it.</p><p>Tests can run in parallel and change what they like. There is nothing to clean up, and no order to keep.</p><ul class="check"><li>Foreign keys, unique constraints and checks are enforced</li><li>Transactions roll back</li><li>Errors carry the ISO <code>SqlState</code></li><li>Works with any test framework</li></ul></div>
+    <div><div class="code"><button class="copy" type="button">Copy</button><pre tabindex="0"><code><span class="k">public</span> <span class="k">static</span> <span class="k">class</span> TestData
+{
+    <span class="c">// Filled once, for all tests</span>
+    <span class="k">private</span> <span class="k">static</span> <span class="k">readonly</span> Lazy&lt;DnpDatabase&gt; Seeded = <span class="k">new</span>(() =&gt;
+    {
+        <span class="k">var</span> database = <span class="k">new</span> DnpDatabase();
+        <span class="k">using</span> <span class="k">var</span> library = Open(database);
+        library.Database.EnsureCreated();
+        library.Books.Add(<span class="k">new</span> Book { Title = <span class="s">"Emma"</span>, Price = 10 });
+        library.SaveChanges();
+        <span class="k">return</span> database;
+    });
+
+    <span class="k">public</span> <span class="k">static</span> DnpDatabase Copy() =&gt; Seeded.Value.Clone();
+
+    <span class="k">public</span> <span class="k">static</span> LibraryContext Open(DnpDatabase database) =&gt;
+        <span class="k">new</span>(<span class="k">new</span> DbContextOptionsBuilder&lt;LibraryContext&gt;()
+            .UseDnPDB(database.ConnectionString).Options);
+}
+
+[TestClass]
+<span class="k">public</span> <span class="k">class</span> PriceTests
+{
+    [TestMethod]
+    <span class="k">public</span> <span class="k">void</span> Discount_LowersThePrice()
+    {
+        <span class="c">// This test's own data</span>
+        <span class="k">using</span> <span class="k">var</span> database = TestData.Copy();
+        <span class="k">using</span> <span class="k">var</span> library = TestData.Open(database);
+
+        library.Books.ExecuteUpdate(s =&gt;
+            s.SetProperty(b =&gt; b.Price, b =&gt; b.Price * 0.9m));
+
+        Assert.AreEqual(9m, library.Books.Single().Price);
+    }
+}</code></pre></div></div>
+  </div></div></section>
+
+  <section id="efcore" class="use alt"><div class="wrap"><div class="split">
+    <div class="text"><h2>Develop with Entity Framework Core</h2><p>Register DnPDB as you would any other provider. Queries, <code>SaveChanges</code>, bulk updates, transactions, migrations and scaffolding work.</p><p>DnPDB passes 8,554 of the tests that Microsoft wrote for EF Core providers, and fails none; 42 are skipped. <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/docs/conformance.md#entity-framework-core-conformance">What is skipped or differs, and why</a>.</p><div class="note"><strong>Moving to another database later?</strong> LINQ queries carry over. Migrations are written for one provider, so create new ones for the other database.</div></div>
+    <div><div class="code"><button class="copy" type="button">Copy</button><pre tabindex="0"><code>services.AddDbContext&lt;LibraryContext&gt;(options =&gt;
+    options.UseDnPDB(<span class="s">"File=library.db"</span>));</code></pre></div><div class="code sh"><button class="copy" type="button">Copy</button><pre tabindex="0"><code><span class="k">dotnet</span> ef migrations add First
+<span class="k">dotnet</span> ef database update
+
+<span class="c"># Or the other way round: classes from an existing database</span>
+<span class="k">dotnet</span> ef dbcontext scaffold <span class="s">"File=C:\data\shop.db"</span> DoughnutsPublishing.DnPDB.EntityFrameworkCore</code></pre></div></div>
+  </div></div></section>
+
+  <section id="file" class="use"><div class="wrap"><div class="split">
+    <div class="text"><h2>Keep local data in a file</h2><p>With <code>File=path</code> the data stays between runs. A commit survives the end of the process, however it ends.</p><p>Several processes can open the same file and all can write. What one commits, the others see with their next statement. If one is killed, the others carry on.</p><ul class="check"><li>No setting, and nothing to start</li><li>Sequences never give a value twice</li><li>Migrations from several processes take turns</li><li>For processes on one computer</li></ul></div>
+    <div><div class="code"><button class="copy" type="button">Copy</button><pre tabindex="0"><code><span class="c">// In your application</span>
+<span class="k">using</span> <span class="k">var</span> db = <span class="k">new</span> DnpDbConnection(<span class="s">"File=shop.db"</span>);
+
+<span class="c">// In a test, a tool or a second service, at the same time</span>
+<span class="k">using</span> <span class="k">var</span> db = <span class="k">new</span> DnpDbConnection(<span class="s">"File=shop.db"</span>);</code></pre></div></div>
+  </div></div></section>
+
+  <section id="server" class="use alt"><div class="wrap"><div class="split">
+    <div class="text"><h2>Share a database between programs</h2><p>Containers and other computers cannot share a file. For those there is a server, as a .NET tool or inside your own process.</p><p>A test can start one on a free port, fill the database, and hand the connection string to the application that it tests.</p><div class="note"><strong>Local by default.</strong> Only this computer can connect, until you listen on another address and set a password. The data is not encrypted, so use a network that you trust, or an SSH tunnel.</div></div>
+    <div><div class="code sh"><button class="copy" type="button">Copy</button><pre tabindex="0"><code><span class="k">dotnet</span> tool install --global DoughnutsPublishing.DnPDB.Server
+<span class="k">dnpdb</span> --directory ./data
+
+<span class="c"># Programs then connect with: Server=localhost;Database=shop</span></code></pre></div><div class="code"><button class="copy" type="button">Copy</button><pre tabindex="0"><code><span class="c">// Port 0 takes a free port</span>
+<span class="k">using</span> <span class="k">var</span> server = DnpServer.Start(<span class="k">new</span>() { Port = 0 });
+
+<span class="c">// Give this to the application under test</span>
+<span class="k">var</span> connectionString = server.ConnectionString(<span class="s">"demo"</span>);</code></pre></div></div>
+  </div></div></section>
+
+  <section id="ci" class="use"><div class="wrap"><div class="split">
+    <div class="text"><h2>Run database tests in any pipeline</h2><p>The database is a NuGet package, so a pipeline that can run <code>dotnet test</code> can run your database tests. There is no service to configure, no image to download and no port to wait for.</p><p>The same tests run on Windows, Linux and macOS.</p></div>
+    <div><div class="code"><button class="copy" type="button">Copy</button><pre tabindex="0"><code><span class="c"># GitHub Actions: nothing here is about a database</span>
+steps:
+  - uses: actions/checkout@v7
+  - uses: actions/setup-dotnet@v6
+    with:
+      dotnet-version: 10.0.x
+  - run: dotnet test</code></pre></div></div>
+  </div></div></section>
+
+  <section id="start" class="alt"><div class="wrap">
+    <div class="section-head"><h2>Get started</h2><p>You need .NET 10. Add the package that fits.</p></div>
+    <div class="steps">
+      <div class="step"><h3>With Entity Framework Core</h3><p>Then call <code>options.UseDnPDB(...)</code>. The engine comes with it.</p><div class="code sh"><button class="copy" type="button">Copy</button><pre tabindex="0"><code><span class="k">dotnet</span> add package DoughnutsPublishing.DnPDB.EntityFrameworkCore</code></pre></div></div>
+      <div class="step"><h3>With ADO.NET</h3><p>Then open a <code>DnpDbConnection</code>. The package has no dependencies.</p><div class="code sh"><button class="copy" type="button">Copy</button><pre tabindex="0"><code><span class="k">dotnet</span> add package DoughnutsPublishing.DnPDB</code></pre></div></div>
+    </div>
+    <h3 style="margin:40px 0 0;font-size:18px">The connection string says where the data is</h3>
+    <div class="table-wrap" style="margin-top:24px" tabindex="0"><table class="wide"><thead><tr><th>Connection string</th><th>Where the data is</th><th>Use it for</th></tr></thead><tbody><tr><td><code>Database=:memory:</code></td><td>In memory, for one connection</td><td>A single test or a quick try</td></tr><tr><td><code>Database=name</code></td><td>In memory, shared by all connections in the process that use the name. Add <code>Keep Alive=true</code> to keep it when the last one closes</td><td>An application or a set of tests</td></tr><tr><td><code>File=path</code></td><td>In a file, and in memory while open. Several processes can share it</td><td>Local development</td></tr><tr><td><code>Server=host;Database=name</code></td><td>On a DnPDB server</td><td>Containers and other computers</td></tr></tbody></table></div>
+    <p style="margin:16px 0 0;color:var(--muted)">The <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB#where-the-data-is">README</a> lists all settings.</p>
+  </div></section>
+
+  <section id="sql"><div class="wrap">
+    <div class="section-head"><h2>Standard SQL, and a lot of it</h2><p>DnPDB follows ISO SQL:2023. It has joins and <code>LATERAL</code>, recursive queries, window functions, <code>GROUPING SETS</code>, <code>MERGE</code>, SQL/JSON, sequences, identity and generated columns, views and <code>INFORMATION_SCHEMA</code>.</p></div>
+    <div class="steps">
+      <div class="step"><div class="code"><button class="copy" type="button">Copy</button><pre tabindex="0"><code><span class="c">-- Insert, and get the generated keys back</span>
+<span class="k">SELECT</span> id, customer <span class="k">FROM</span> <span class="k">FINAL</span> <span class="k">TABLE</span> (
+    <span class="k">INSERT</span> <span class="k">INTO</span> orders (customer, placed, total) <span class="k">VALUES</span>
+        (<span class="s">'Ada'</span>, <span class="k">DATE</span> <span class="s">'2026-01-05'</span>, 40), (<span class="s">'Ada'</span>, <span class="k">DATE</span> <span class="s">'2026-02-11'</span>, 25), (<span class="s">'Grace'</span>, <span class="k">DATE</span> <span class="s">'2026-02-20'</span>, 60));</code></pre><div class="out"><b>Result</b>ID | CUSTOMER
+1  | Ada
+2  | Ada
+3  | Grace</div></div></div>
+      <div class="step"><div class="code"><button class="copy" type="button">Copy</button><pre tabindex="0"><code><span class="c">-- A running total for each customer</span>
+<span class="k">SELECT</span> customer, placed, <span class="k">SUM</span>(total) <span class="k">OVER</span> (<span class="k">PARTITION</span> <span class="k">BY</span> customer <span class="k">ORDER</span> <span class="k">BY</span> placed) <span class="k">AS</span> so_far
+<span class="k">FROM</span> orders <span class="k">ORDER</span> <span class="k">BY</span> customer, placed;</code></pre><div class="out"><b>Result</b>CUSTOMER | PLACED     | SO_FAR
+Ada      | 2026-01-05 | 40
+Ada      | 2026-02-11 | 65
+Grace    | 2026-02-20 | 60</div></div></div>
+      <div class="step"><div class="code"><button class="copy" type="button">Copy</button><pre tabindex="0"><code><span class="c">-- Subtotals by month, and a grand total</span>
+<span class="k">SELECT</span> <span class="k">EXTRACT</span>(<span class="k">MONTH</span> <span class="k">FROM</span> placed) <span class="k">AS</span> month, <span class="k">SUM</span>(total) <span class="k">AS</span> total
+<span class="k">FROM</span> orders <span class="k">GROUP</span> <span class="k">BY</span> <span class="k">ROLLUP</span> (<span class="k">EXTRACT</span>(<span class="k">MONTH</span> <span class="k">FROM</span> placed)) <span class="k">ORDER</span> <span class="k">BY</span> month <span class="k">NULLS</span> <span class="k">LAST</span>;</code></pre><div class="out"><b>Result</b>MONTH | TOTAL
+1     | 40
+2     | 85
+null  | 125</div></div></div>
+    </div>
+    <p style="margin:24px 0 0;color:var(--muted)">No database implements the whole standard. The <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/docs/conformance.md">conformance table</a> lists what works, what is missing and what is an extension.</p>
+  </div></section>
+
+  <section id="speed" class="alt"><div class="wrap">
+    <div class="section-head"><h2>Speed next to SQLite</h2><p>DnPDB reads faster. SQLite is faster at updates, large batches of inserts and starting up. Shorter bars are better.</p></div>
+    <div class="bars"><div><h3>Find a row by primary key</h3><div class="bar own"><div>DnPDB</div><span><i style="width:36.8%"></i>1 µs</span></div><div class="bar"><div>SQLite</div><span><i style="width:70.0%"></i>1.9 µs</span></div></div><div><h3>Find 20 rows by an index</h3><div class="bar own"><div>DnPDB</div><span><i style="width:19.4%"></i>5.9 µs</span></div><div class="bar"><div>SQLite</div><span><i style="width:70.0%"></i>21.3 µs</span></div></div><div><h3>Read 20,000 rows</h3><div class="bar own"><div>DnPDB</div><span><i style="width:10.4%"></i>2.5 ms</span></div><div class="bar"><div>SQLite</div><span><i style="width:70.0%"></i>16.9 ms</span></div></div><div><h3>Join 20,000 rows with 1,000</h3><div class="bar own"><div>DnPDB</div><span><i style="width:54.2%"></i>7.2 ms</span></div><div class="bar"><div>SQLite</div><span><i style="width:70.0%"></i>9.3 ms</span></div></div><div><h3>Insert a row, one transaction each</h3><div class="bar own"><div>DnPDB</div><span><i style="width:57.8%"></i>3.8 µs</span></div><div class="bar"><div>SQLite</div><span><i style="width:70.0%"></i>4.6 µs</span></div></div><div><h3>Insert 1,000 rows in one transaction</h3><div class="bar own"><div>DnPDB</div><span><i style="width:70.0%"></i>3.5 ms</span></div><div class="bar"><div>SQLite</div><span><i style="width:46.0%"></i>2.3 ms</span></div></div><div><h3>Update a row by primary key</h3><div class="bar own"><div>DnPDB</div><span><i style="width:70.0%"></i>3.1 µs</span></div><div class="bar"><div>SQLite</div><span><i style="width:40.6%"></i>1.8 µs</span></div></div><div><h3>First table in a new process</h3><div class="bar own"><div>DnPDB</div><span><i style="width:70.0%"></i>103 ms</span></div><div class="bar"><div>SQLite</div><span><i style="width:46.9%"></i>69 ms</span></div></div></div>
+    <p style="margin:28px 0 0;color:var(--muted);font-size:15px;max-width:820px">Both in memory, through ADO.NET, against <code>Microsoft.Data.Sqlite</code> 10.0.16. Release build on an AMD Threadripper 2970WX, December 2026. Run the <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/tree/main/DoughnutsPublishing.DnPDB.Benchmarks">benchmarks</a> on your own computer to compare.</p>
+  </div></section>
+
+  <section id="limits"><div class="wrap">
+    <div class="section-head"><h2>When to choose something else</h2><p>DnPDB is small on purpose. Another database is the better choice in these cases.</p></div>
+    <div class="table-wrap" style="margin-top:24px" tabindex="0"><table class="wide"><thead><tr><th>If you need</th><th>Then know that</th></tr></thead><tbody><tr><td>A production database</td><td>DnPDB is for development and tests. It has no users, permissions or encryption</td></tr><tr><td>More data than fits in memory</td><td>All data is in memory while a database is open, also with <code>File=</code></td></tr><tr><td>Many writers at once</td><td>One transaction writes at a time, for the whole database. Readers never wait</td></tr><tr><td>Your production database’s own SQL</td><td>T-SQL, PL/pgSQL and other dialects do not run. Test those parts against the real database</td></tr><tr><td>Stored procedures or triggers</td><td>They are not supported</td></tr><tr><td>Numbers of more than 28 digits</td><td>They are an error, and never rounded silently</td></tr><tr><td><code>ToJson()</code>, <code>rowversion</code> or <code>TransactionScope</code> in EF Core</td><td>They fail with a message that says so</td></tr></tbody></table></div>
+  </div></section>
+
+  <section id="faq" class="alt"><div class="wrap">
+    <div class="section-head"><h2>Questions</h2></div>
+    <div class="faq"><details><summary><h3>Is DnPDB meant for production?</h3></summary><p>No. It is made for development and tests. All data has to fit in memory, one transaction writes at a time, and there are no users or permissions.</p></details><details><summary><h3>How does it differ from EF Core’s in-memory provider?</h3></summary><p>DnPDB is a relational database. It runs real SQL, checks foreign keys and unique constraints, and rolls transactions back. EF Core’s in-memory provider does none of these.</p></details><details><summary><h3>Can I use my SQL Server or PostgreSQL scripts?</h3></summary><p>Only where they are standard SQL. DnPDB follows ISO SQL:2023, and rejects other dialects’ syntax with an error that names the ISO form, such as <code>FETCH FIRST n ROWS ONLY</code> for <code>LIMIT</code> or <code>TOP</code>. LINQ queries in Entity Framework Core need no change.</p></details><details><summary><h3>Does the data survive a restart?</h3></summary><p>With <code>File=path</code>, yes. A commit survives the end of the process, even if it is killed. Add <code>Sync=true</code> to survive a power failure too. With <code>Database=name</code>, the data is only in memory.</p></details><details><summary><h3>Which systems does it run on?</h3></summary><p>Anywhere that .NET 10 does. The tests run on Windows, Linux and macOS. There is no native library, and nothing else to install.</p></details><details><summary><h3>What does it cost?</h3></summary><p>Nothing. It is open source under the MIT License.</p></details></div>
+  </div></section>
+</main>
+
+<footer><div class="wrap">
+  <span>&copy; 2026 Doughnuts Publishing &middot; <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/LICENSE">MIT License</a></span>
+  <nav>
+    <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB">Source</a>
+    <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/releases">Releases</a>
+    <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/issues">Report an issue</a>
+    <a href="https://cccsdh.github.io/DoughnutsPublishing.ScriptRunner/">ScriptRunner</a>
+    <button class="theme-toggle" type="button" id="theme-toggle">Toggle theme</button>
+  </nav>
+</div></footer>
+<script src="site.js"></script>
+</body>
+</html>
