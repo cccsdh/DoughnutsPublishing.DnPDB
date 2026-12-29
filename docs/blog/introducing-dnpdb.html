@@ -6,7 +6,7 @@
 
 <!--more-->
 
-<h2>Start in a minute</h2>
+<h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">Start in a minute</h2>
 
 <p>You need .NET 10. Add the package:</p>
 
@@ -47,7 +47,7 @@ Jam: 60</pre>
 
 <p>The rules in the table are real. Try to sell zero doughnuts, and the insert fails with the standard error code <code>23513</code> and the name of the constraint.</p>
 
-<h2>Choose where the data is</h2>
+<h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">Choose where the data is</h2>
 
 <p>The connection string decides. The rest of your code stays the same.</p>
 
@@ -55,7 +55,7 @@ Jam: 60</pre>
 
 <p>A database in memory goes away when its last connection closes, unless you add <code>Keep Alive=true</code>. With <code>File=</code>, a commit survives the end of the process, even if it is killed. Add <code>Sync=true</code> to survive a power failure too.</p>
 
-<h2>Give every test its own database</h2>
+<h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">Give every test its own database</h2>
 
 <p>This is what DnPDB does best. Create the tables and rows once, then call <code>Clone()</code> in each test. A copy takes the same short time however much data there is, because the copies share the data until one of them changes it.</p>
 
@@ -102,7 +102,7 @@ public void HalfPrice_HalvesThePrice()
 
 <p>Tests can run in parallel, in any order, with nothing to clean up. On a build server there is no database service to configure either: if it can run <code>dotnet test</code>, it can run these tests.</p>
 
-<h2>Develop with Entity Framework Core</h2>
+<h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">Develop with Entity Framework Core</h2>
 
 <p>In an application, register DnPDB like any other provider:</p>
 
@@ -111,7 +111,7 @@ public void HalfPrice_HalvesThePrice()
 
 <p>LINQ queries, <code>SaveChanges</code>, bulk updates, transactions, migrations and scaffolding all work. DnPDB passes 8,554 of the tests that Microsoft wrote for EF Core providers and fails none; 42 are skipped. The <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/docs/conformance.md#entity-framework-core-conformance">conformance page</a> explains which, and why.</p>
 
-<h2>Share it between programs</h2>
+<h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">Share it between programs</h2>
 
 <div style="margin:1.5em 0;text-align:center;"><a href="https://cccsdh.github.io/DoughnutsPublishing.DnPDB/images/blog/dnpdb-sharing.png"><img src="https://cccsdh.github.io/DoughnutsPublishing.DnPDB/images/blog/dnpdb-sharing.png" alt="On one computer, an app, its tests and a tool share the file shop.db. Containers and other computers connect to the dnpdb server" width="1200" height="620" style="max-width:100%;height:auto;border:0;padding:0;box-shadow:none;" /></a></div>
 
@@ -124,7 +124,7 @@ dnpdb --directory ./data</code></pre>
 
 <p>Clients on the same computer then connect with <code>Server=localhost;Database=bakery</code>. To let other computers in, add <code>--listen 0.0.0.0</code> and set a password in the environment variable <code>DNPDB_PASSWORD</code>. The data is not encrypted on the way, so use a network that you trust, or an SSH tunnel.</p>
 
-<h2>Use standard SQL, including the good parts</h2>
+<h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">Use standard SQL, including the good parts</h2>
 
 <p>DnPDB follows ISO SQL:2023: window functions, recursive queries, <code>MERGE</code>, JSON, <code>GROUPING SETS</code> and more. A running total, for example:</p>
 
@@ -143,7 +143,7 @@ Jam      | 2026-12-02 | 60       | 60</pre>
 <pre style="margin:1em 0;padding:16px;overflow-x:auto;white-space:pre;border-radius:8px;font:14px/1.5 Consolas,Menlo,monospace;background:#eaf6f4;color:#12302f;">Unexpected 'LIMIT'. ISO SQL limits rows with OFFSET n ROWS
 FETCH FIRST m ROWS ONLY. (line 1, column 27)</pre>
 
-<h2>How fast is it?</h2>
+<h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">How fast is it?</h2>
 
 <p>Fast enough that the database is rarely what your tests wait for. Next to SQLite, it is quicker at most reads, level at grouping, and slower at updates, large batches of inserts and starting up.</p>
 
@@ -163,7 +163,7 @@ FETCH FIRST m ROWS ONLY. (line 1, column 27)</pre>
 
 <p>These are medians of five runs on one computer. The <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/tree/main/DoughnutsPublishing.DnPDB.Benchmarks">benchmarks</a> are in the repository, so you can measure on yours.</p>
 
-<h2>When to use something else</h2>
+<h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">When to use something else</h2>
 
 <p>DnPDB is made for development and tests, not for production. Choose another database if you need:</p>
 
@@ -172,7 +172,7 @@ FETCH FIRST m ROWS ONLY. (line 1, column 27)</pre>
 <li><strong>Many writers at once.</strong> One transaction writes at a time. Readers never wait.</li>
 <li><strong>Stored procedures, triggers, T-SQL or PL/pgSQL.</strong> Test those parts against the real database.</li></ul>
 
-<h2>Try it</h2>
+<h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">Try it</h2>
 
 <ul><li><a href="https://cccsdh.github.io/DoughnutsPublishing.DnPDB/">Website</a>, with more examples</li>
 <li><a href="https://www.nuget.org/packages/DoughnutsPublishing.DnPDB">Package on NuGet</a></li>
