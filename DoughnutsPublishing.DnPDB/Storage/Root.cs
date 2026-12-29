@@ -137,6 +137,18 @@ internal sealed class TableData
         }
     }
 
+    /// <summary>Takes over a commit of another process: for each row id the new row, or null. All old rows go first, because rows may have exchanged unique values.</summary>
+    public void Apply(Dictionary<long, SqlValue[]?> changes)
+    {
+        foreach (var id in changes.Keys)
+            if (Rows.TryGet(id, out var old)) Delete(old);
+        foreach (var (id, row) in changes)
+        {
+            if (row != null) Insert(row);
+            if (Def.RowIdColumn < 0 && id >= NextRowId) NextRowId = id + 1;
+        }
+    }
+
     public void Clear()
     {
         Rows.Clear();

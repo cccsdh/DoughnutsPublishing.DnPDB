@@ -7,7 +7,7 @@ namespace DoughnutsPublishing.DnPDB;
 
 /// <summary>
 /// The settings of a connection. <c>Database=name</c> is shared by name within the process, <c>Database=:memory:</c> belongs to one
-/// connection, and <c>File=path</c> survives the process. <c>Server=host;Database=name</c> is a database of a <see cref="DnpServer"/>.
+/// connection, and <c>File=path</c> survives the process and can be open in several at once. <c>Server=host;Database=name</c> is a database of a <see cref="DnpServer"/>.
 /// </summary>
 public sealed class DnpDbConnectionStringBuilder : DbConnectionStringBuilder
 {

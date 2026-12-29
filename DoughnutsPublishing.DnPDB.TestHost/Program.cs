@@ -1,4 +1,12 @@
 using DoughnutsPublishing.DnPDB;
+using DoughnutsPublishing.DnPDB.TestHost;
+
+if (args.Length > 1)
+{
+    if (args[1] == "shell") Work.Shell(args[0]);
+    else Work.Mixed(args[0], int.Parse(args[1]), int.Parse(args[2]));
+    return;
+}
 
 // Writes to a database file until it is killed, and says after each commit how far it got
 using var db = new DnpDbConnection($"File={args[0]}");

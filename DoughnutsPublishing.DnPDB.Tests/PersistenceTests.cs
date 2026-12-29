@@ -137,7 +137,6 @@ public class PersistenceTests
             {
                 var target = last + 20 + random.Next(300);
                 while (process.StandardOutput.ReadLine() is { } line && (last = int.Parse(line)) < target) { }
-                if (round == 0) StringAssert.Contains(Assert.ThrowsExactly<DnpDbException>(() => Open($"File={path}")).Message, "Another process");
             }
             finally { process.Kill(); process.WaitForExit(); }
             while (process.StandardOutput.ReadLine() is { } line) if (int.TryParse(line, out var n) && n > last) last = n;

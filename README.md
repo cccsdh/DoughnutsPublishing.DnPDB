@@ -1,6 +1,6 @@
 # DoughnutsPublishing.DnPDB
 
-A small SQL database for local development and tests, written entirely in .NET. It runs inside your process, with no native library and no Java. A server for several processes is included, for when you need one. The SQL is ISO SQL:2023, and an Entity Framework Core provider is included.
+A small SQL database for local development and tests, written entirely in .NET. It runs inside your process, with no native library and no Java. Several processes can use one database file at the same time, and a server is included for other computers. The SQL is ISO SQL:2023, and an Entity Framework Core provider is included.
 
 | Package | Use it to |
 |---|---|
@@ -37,7 +37,7 @@ while (reader.Read())
 |---|---|
 | `Database=name` | In memory. Every connection in the process that uses the name shares it. It goes when the last one closes, unless `Keep Alive=true`. |
 | `Database=:memory:` | In memory, for this connection only |
-| `File=path` | In memory while open, and saved in a file. One process at a time can open it. |
+| `File=path` | In memory while open, and saved in a file. [Several processes](#several-processes) can use it at the same time. |
 | `Server=host;Database=name` | On a [server](#server) |
 
 A commit to a file survives the end of the process, however it ends. To survive a power failure too, add `Sync=true`, which makes each commit wait for the disk.
@@ -51,9 +51,23 @@ A commit to a file survives the end of the process, however it ends. To survive 
 | `Strict` | false | Reject what is not ISO SQL |
 | `Port`, `Password`, `Connect Timeout` | 9193, none, 15 | For a server |
 
+## Several processes
+
+Two or more processes can open the same `File=path`, and all can read and write. There is nothing to start or to set.
+
+- What one commits, the others see with their next statement. Sequences and identity columns never give a value twice.
+- Reading never waits. Writers take turns, as within one process, and wait at most `Lock Timeout`.
+- A process that ends in the middle of its work, or is killed, holds nobody up. Its open transaction is gone; what it committed stays.
+- Each process has all data in its own memory. After a change of definitions, such as `CREATE TABLE`, the others read the whole file again.
+- While it is open there are more files next to it: `.log`, `.shared` and `.lock`. The last process to close it removes them. If they are still there after all have ended, keep `.log` with the database: it has the latest commits, and the next opening takes them in.
+- Deleting a database that another process has open empties it.
+- Only for processes on one computer, on a local disk. Containers count as other computers; opening from a second one is an error. Use a server for those.
+
+If several processes create the tables when they start, use EF Core migrations, which take turns. `EnsureCreated` does not.
+
 ## Server
 
-For several processes that use the same database: an application and its tests, two services, or an application and a tool.
+For databases in memory that processes share, and for other computers and containers.
 
 ```
 dotnet tool install --global DoughnutsPublishing.DnPDB.Server
@@ -134,7 +148,7 @@ Other dialects' syntax is an error that names the ISO form: `FETCH FIRST n ROWS 
 ## Limits
 
 - All data must fit in memory, also with `File=`.
-- One transaction writes at a time, for the whole database. Readers never wait. If your code holds a write transaction and writes through a second connection, the second one waits and then fails with a lock timeout, even for other rows.
+- One transaction writes at a time, for the whole database, whichever process it is in. Readers never wait. If your code holds a write transaction and writes through a second connection, the second one waits and then fails with a lock timeout, even for other rows.
 - `NUMERIC` and `DECFLOAT` have at most 28 digits. Larger values are an error.
 - No users, triggers or stored procedures.
 

@@ -124,6 +124,7 @@ internal sealed class Catalog
 
     public static readonly Catalog Empty = new([], [DefaultSchema], 0);
 
+    public bool IsEmpty => _objects.Count == 0 && Schemas.Count == 1;
     public object? Find(string schema, string name) => _objects.GetValueOrDefault((schema, name));
     public IEnumerable<TableDef> Tables => _objects.Values.OfType<TableDef>().OrderBy(t => t.Id);
     public IEnumerable<ViewDef> Views => _objects.Values.OfType<ViewDef>().OrderBy(v => (v.Schema, v.Name));

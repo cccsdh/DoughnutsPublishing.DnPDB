@@ -50,13 +50,13 @@ public sealed class DnpDatabase : IDisposable
         return s.Server != null ? RemoteSession.Ask(s, Request.Create) : Registry.Create(s);
     }
 
-    /// <summary>Deletes the database, with its file. While connections are open to it, it is emptied, and goes when they close.</summary>
+    /// <summary>Deletes the database, with its file. While connections are open to it, in this process or another, it is emptied.</summary>
     /// <returns>Whether there was one.</returns>
     public static bool Delete(string connectionString) => Delete(new DnpDbConnectionStringBuilder(connectionString).Validated());
     internal static bool Delete(DnpDbConnectionStringBuilder s) => s.Server != null ? RemoteSession.Ask(s, Request.Delete) : Registry.Delete(s);
 
-    /// <summary>Closes a database file that no connection uses now rather than after its Close Delay, so that it can be moved or opened elsewhere.</summary>
-    /// <returns>False if connections are still open.</returns>
+    /// <summary>Closes a database file that no connection uses now rather than after its Close Delay, so that it can be moved. Another process may still have it open.</summary>
+    /// <returns>False if connections of this process are still open.</returns>
     public static bool Close(string connectionString)
     {
         var s = new DnpDbConnectionStringBuilder(connectionString).Validated();
@@ -121,6 +121,9 @@ internal static class Registry
             if (--e.Users > 0 || !Entries.TryGetValue(e.Key, out var current) || current != e) return;
             if (e.Deleted)
             {
+                // Another process may have filled it again
+                var empty = e.Path == null || e.Database.Committed.Catalog.IsEmpty;
+                if (!empty) { Shut(e); return; }
                 Entries.Remove(e.Key);
                 e.Database.Abandon();
                 if (e.Path != null) Store.Delete(e.Path);
@@ -180,6 +183,7 @@ internal static class Registry
     {
         if (IsPrivate(s)) return false;
         Entry? used;
+        var guest = false;
         lock (Entries)
         {
             if (!Exists(s)) return false;
@@ -187,14 +191,21 @@ internal static class Registry
             if (used is not { Users: > 0 })
             {
                 if (used != null) { Entries.Remove(used.Key); used.Database.Abandon(); }
-                if (s.File is { } file) Store.Delete(Path.GetFullPath(file));
-                return true;
+                if (s.File is not { } file || Store.Delete(Path.GetFullPath(file))) return true;
+                // Another process has it open, so it is emptied and stays
+                used = Open(s, true);
+                used.Users++;
+                guest = true;
             }
-            used.Deleted = true;
-            used.KeepAlive = false;
+            else
+            {
+                used.Deleted = true;
+                used.KeepAlive = false;
+            }
         }
         // May wait for a writer, so without holding up everyone else
-        used.Database.Reset();
+        try { used.Database.Reset(); }
+        finally { if (guest) Release(used); }
         return true;
     }
 

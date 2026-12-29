@@ -12,35 +12,125 @@ internal sealed class Database(string name, Store? store, Root root)
 
     public string Name => name;
     public bool InFile => store != null;
-    public Root Committed => _committed;
+
+    // Held while the files and the version in use may not agree
+    private readonly Lock _following = new();
+
+    /// <summary>The last version, also when another process made it.</summary>
+    public Root Committed
+    {
+        get
+        {
+            if (store == null || store.IsCurrent) return _committed;
+            lock (_following)
+            {
+                if (store.IsCurrent) return _committed;
+                _committed = store.CatchUp(_committed);
+                store.Settle();
+                return _committed;
+            }
+        }
+    }
 
     // ---- One writer at a time
 
+    /// <summary>Whether the lock is held and nothing was committed, so that values taken from sequences are not in the file yet.</summary>
+    private bool _open;
+
     public void Lock(int milliseconds, CancellationToken cancel)
     {
-        try { if (!_writer.Wait(milliseconds, cancel)) throw TimedOut(milliseconds); }
+        var start = Environment.TickCount64;
+        try
+        {
+            if (!_writer.Wait(milliseconds, cancel)) throw TimedOut(milliseconds);
+            if (store != null) Entered(() => store.Enter(Rest(milliseconds, start), cancel), milliseconds);
+        }
         catch (OperationCanceledException) { throw Ctx.Cancelled(); }
     }
 
     public async Task LockAsync(int milliseconds, CancellationToken cancel)
     {
+        var start = Environment.TickCount64;
         if (!await _writer.WaitAsync(milliseconds, cancel).ConfigureAwait(false)) throw TimedOut(milliseconds);
+        if (store == null) return;
+        bool entered;
+        try { entered = await store.EnterAsync(Rest(milliseconds, start), cancel).ConfigureAwait(false); }
+        catch { _writer.Release(); throw; }
+        Entered(() => entered, milliseconds);
+    }
+
+    private static int Rest(int milliseconds, long start) => milliseconds < 0 ? -1 : (int)Math.Max(0, milliseconds - (Environment.TickCount64 - start));
+
+    /// <summary>Goes on from the last commit of any process, once this one may write.</summary>
+    private void Entered(Func<bool> enter, int milliseconds)
+    {
+        var entered = false;
+        try
+        {
+            if (!(entered = enter())) throw TimedOut(milliseconds);
+            lock (_following)
+            {
+                _committed = store!.Begin(_committed);
+                store.Settle();
+            }
+            _open = true;
+        }
+        catch
+        {
+            if (entered) store!.Leave();
+            _writer.Release();
+            throw;
+        }
     }
 
     private static DnpDbException TimedOut(int milliseconds) => Err.Make("HYT00",
-        $"Waited {milliseconds / 1000.0:0.#} s for another transaction that has changed data. DnPDB has one writer at a time: a second connection cannot write before the first one commits or rolls back.");
+        $"Waited {milliseconds / 1000.0:0.#} s for another transaction that has changed data. DnPDB has one writer at a time: a second connection, in this process or another, cannot write before the first one commits or rolls back.");
 
-    public void Unlock() => _writer.Release();
+    public void Unlock()
+    {
+        try
+        {
+            if (store == null) return;
+            try
+            {
+                // Sequences do not go back with a transaction, and another process must not hand out the same values
+                if (_open) Commit(_committed, []);
+            }
+            catch (DnpDbException) { }
+            finally { store.Leave(); }
+        }
+        finally { _writer.Release(); }
+    }
 
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _names = new();
-    public Task LockNameAsync(string name, CancellationToken cancel) => _names.GetOrAdd(name, _ => new SemaphoreSlim(1, 1)).WaitAsync(cancel);
-    public void UnlockName(string name) => _names[name].Release();
+    private readonly ConcurrentDictionary<string, IDisposable> _shared = new();
+
+    public async Task LockNameAsync(string name, CancellationToken cancel)
+    {
+        var here = _names.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+        await here.WaitAsync(cancel).ConfigureAwait(false);
+        if (store == null) return;
+        try { _shared[name] = await store.LockNameAsync(name, cancel).ConfigureAwait(false); }
+        catch { here.Release(); throw; }
+    }
+
+    public void UnlockName(string name)
+    {
+        if (_shared.TryRemove(name, out var held)) held.Dispose();
+        _names[name].Release();
+    }
 
     /// <summary>Makes a version the current one. The caller holds the lock.</summary>
     public void Commit(Root root, List<(int, SqlValue[], bool)>? log)
     {
-        store?.Commit(root, log!, root.Catalog != _committed.Catalog || root.Truncated);
-        _committed = root.Fork(null);
+        if (store == null) { _committed = root.Fork(null); return; }
+        lock (_following)
+        {
+            store.Commit(root, log!, root.Catalog != _committed.Catalog || root.Truncated);
+            if (root != _committed) _committed = root.Fork(null);
+            store.Settle();
+            _open = false;
+        }
     }
 
     public void Close()

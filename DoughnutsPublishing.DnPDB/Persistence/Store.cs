@@ -6,6 +6,11 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 /// <summary>
 /// A database file, which is a snapshot of everything, and next to it a log with the changes since. Both have the same number;
 /// a log with another number belongs to an older snapshot and is ignored.
+/// <para>
+/// Several processes can have it open. Each has all data in its own memory, and follows the log for what the others commit. Besides the
+/// log there are then two more files: <c>.shared</c> says how far the commits go, and <c>.lock</c> is held while files are opened,
+/// closed, replaced, or read by a process that catches up. A lock on the log is the right to write. Who needs both takes that one first.
+/// </para>
 /// </summary>
 internal sealed class Store : IDisposable
 {
@@ -13,66 +18,322 @@ internal sealed class Store : IDisposable
     private const long LogMark = 0x3130_474F_4C6E_44;
     private const int HeaderSize = 16;
     private const long SmallLog = 4 * 1024 * 1024;
+    private const int NameAt = 256;
+    private const int Patience = 30_000;
 
     private readonly string _path;
     private readonly bool _sync;
-    private readonly FileStream _log;
+    private readonly SharedFile _gate, _log, _shared;
+    private readonly Board _board;
+    private readonly long _me = Random.Shared.NextInt64(1, long.MaxValue);
     private long _number, _end, _snapshotSize;
+    /// <summary>The state on the board that the version in use has, and the one that was read or written last.</summary>
+    private long _seen = -1, _read = -1;
     private readonly Dictionary<(string, string), (long, bool)> _sequences = [];
-    private bool _failed;
 
     private string LogPath => _path + ".log";
 
-    private Store(string path, bool sync, FileStream log) => (_path, _sync, _log) = (path, sync, log);
+    private Store(string path, bool sync, SharedFile gate)
+    {
+        (_path, _sync, _gate) = (path, sync, gate);
+        SharedFile? log = null, shared = null;
+        try
+        {
+            _log = log = SharedFile.Open(LogPath);
+            _shared = shared = SharedFile.Open(path + ".shared");
+            if (RandomAccess.GetLength(shared.Handle) < Board.Size) RandomAccess.SetLength(shared.Handle, Board.Size);
+            _board = new Board(shared);
+        }
+        catch { log?.Dispose(); shared?.Dispose(); throw; }
+    }
 
     public static (Store, Root) Open(string path, bool create, bool sync)
     {
-        if (!create && !File.Exists(path)) throw Err.Make("08001", $"There is no database file {path}, and Create=false.");
-        FileStream log;
+        SharedFile? gate = null;
+        Store? store = null;
+        var alone = false;
         try
         {
+            if (!create && !File.Exists(path)) throw Err.Make("08001", $"There is no database file {path}, and Create=false.");
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            // Holding the log open keeps other processes out
-            log = new FileStream(path + ".log", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw new DnpDbException("08001", $"Cannot open {path}. Another process may be using it. {ex.Message}", -1, ex); }
-        var store = new Store(path, sync, log);
-        try
-        {
+            gate = TakeGate(path);
+            store = new Store(path, sync, gate);
+            alone = store._shared.TryLock();
             Root root;
-            if (File.Exists(path))
+            if (alone)
             {
-                root = store.ReadSnapshot();
-                var end = store.Replay(root);
-                store.BuildIndexes(root);
-                if (end < 0) store.StartLog();
-                else { store._end = end; log.SetLength(end); }
-                store.Remember(root);
+                store.SignIn();
+                if (File.Exists(path)) root = store.Recover();
+                else
+                {
+                    root = Root.Empty;
+                    store.Checkpoint(root, false, true);
+                }
+                store._shared.Unlock();
             }
             else
             {
-                root = Root.Empty;
-                store.Checkpoint(root);
+                store.CheckComputer();
+                root = store.Load(store._board.State);
             }
+            if (!store._shared.TryLock(true)) throw new IOException("Its lock is not free.");
+            store.Settle();
+            gate.Unlock();
             return (store, root);
         }
         catch (Exception ex)
         {
-            log.Dispose();
-            if (ex is EndOfStreamException or IOException or ArgumentException or OverflowException or FormatException) throw new DnpDbException("XX001", $"{path} is damaged or not a DnPDB file. {ex.Message}", -1, ex);
+            store?.CloseFiles();
+            if (alone) try { File.Delete(path + ".shared"); File.Delete(path + ".lock"); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            gate?.Dispose();
+            if (store == null && ex is IOException or UnauthorizedAccessException) throw new DnpDbException("08001", $"Cannot open {path}. {ex.Message}", -1, ex);
+            if (ex is IOException or ArgumentException or OverflowException or FormatException) throw new DnpDbException("XX001", $"{path} is damaged or not a DnPDB file. {ex.Message}", -1, ex);
             throw;
         }
     }
 
-    private void BuildIndexes(Root root) { foreach (var t in root.Catalog.Tables) root.TableForWrite(t.Id).BuildIndexes(); }
+    // The memory in common does not reach another computer, so two that share a folder would not see each other's commits
+    private void SignIn()
+    {
+        var name = Encoding.UTF8.GetBytes(Environment.MachineName);
+        var page = new byte[Board.Size];
+        page[NameAt] = (byte)name.Length;
+        name.CopyTo(page, NameAt + 1);
+        RandomAccess.Write(_shared.Handle, page, 0);
+    }
+
+    private void CheckComputer()
+    {
+        var page = new byte[Board.Size];
+        RandomAccess.Read(_shared.Handle, page, 0);
+        var name = Encoding.UTF8.GetString(page, NameAt + 1, page[NameAt]);
+        if (name != Environment.MachineName)
+            throw Err.Make("08001", $"{_path} is in use on another computer or in another container ({name}). Only processes on one computer can share a file; use a DnPDB server for others.");
+    }
+
+    // ---- Waiting for other processes
+
+    /// <summary>Pauses between two attempts: at first hardly, because most locks are held for microseconds.</summary>
+    private static void Pause(int attempt)
+    {
+        if (attempt < 100) Thread.SpinWait(20);
+        else if (attempt < 1000) Thread.Yield();
+        else Thread.Sleep(1);
+    }
+
+    /// <summary>Tries for a while, because on Windows a virus scanner or an indexer that looks at a file keeps others from replacing it.</summary>
+    private static T Insist<T>(Func<T> action)
+    {
+        var start = Environment.TickCount64;
+        while (true)
+        {
+            try { return action(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && OperatingSystem.IsWindows() && Environment.TickCount64 - start < 2000) { Thread.Sleep(5); }
+        }
+    }
+
+    private static void Insist(Action action) => Insist(() => { action(); return true; });
+
+    private static SharedFile TakeGate(string path)
+    {
+        var start = Environment.TickCount64;
+        for (var i = 0; ; i++)
+        {
+            try { if (SharedFile.TryTake(path + ".lock") is { } gate) return gate; }
+            // While a file is being deleted, Windows refuses to open it
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && Environment.TickCount64 - start < 1000) { }
+            if (Environment.TickCount64 - start > Patience) throw Err.Make("08001", $"Cannot open {path}, because another process does not finish opening or closing it.");
+            Pause(i + 900);
+        }
+    }
+
+    private void EnterGate()
+    {
+        var start = Environment.TickCount64;
+        for (var i = 0; !_gate.TryLock(); i++)
+        {
+            if (Environment.TickCount64 - start > Patience) throw Err.Make("HYT00", $"Another process does not finish its work on {_path}.");
+            Pause(i);
+        }
+    }
+
+    // A process that writes without a break would nearly always win from one that looks now and then, so it lets such a one go first
+    private bool TryEnter(long start, out long waited)
+    {
+        var now = Environment.TickCount64;
+        waited = now - start;
+        if (_board.Writer != _me || now - _board.Wanted > 40 || waited > 40)
+        {
+            if (_log.TryLock())
+            {
+                _board.Writer = _me;
+                if (waited > 50) _board.Wanted = 0;
+                return true;
+            }
+        }
+        if (waited > 50) _board.Wanted = now;
+        return false;
+    }
+
+    /// <summary>Waits until no other process writes.</summary>
+    public bool Enter(int milliseconds, CancellationToken cancel)
+    {
+        var start = Environment.TickCount64;
+        for (var i = 0; !TryEnter(start, out var waited); i++)
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (milliseconds >= 0 && waited >= milliseconds) return false;
+            Pause(i);
+        }
+        return true;
+    }
+
+    public async Task<bool> EnterAsync(int milliseconds, CancellationToken cancel)
+    {
+        var start = Environment.TickCount64;
+        for (var i = 0; !TryEnter(start, out var waited); i++)
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (milliseconds >= 0 && waited >= milliseconds) return false;
+            if (i < 1000) Pause(i);
+            else await Task.Delay(1, cancel).ConfigureAwait(false);
+        }
+        return true;
+    }
+
+    public void Leave() => _log.Unlock();
+
+    /// <summary>A lock with a name, among processes.</summary>
+    public async Task<IDisposable> LockNameAsync(string name, CancellationToken cancel)
+    {
+        var path = $"{_path}.{Crc.Of(Encoding.UTF8.GetBytes(name)):x8}.lock";
+        for (var failures = 0; ; )
+        {
+            try { if (SharedFile.TryTake(path) is { } file) return new Named(path, file); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && failures++ < 50) { }
+            await Task.Delay(20, cancel).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class Named(string path, SharedFile file) : IDisposable
+    {
+        public void Dispose()
+        {
+            try { File.Delete(path); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            file.Dispose();
+        }
+    }
+
+    // ---- Following other processes
+
+    private static long Pack(long number, long end) => number << 40 | end;
+
+    /// <summary>Whether nobody has committed since the last time that this process looked.</summary>
+    public bool IsCurrent => _board.Gone || _board.State == Volatile.Read(ref _seen);
+
+    /// <summary>Says that the version last read or written is in use now. The board may be further already.</summary>
+    public void Settle() => Volatile.Write(ref _seen, _read);
+
+    private void Publish()
+    {
+        _read = Pack(_number, _end);
+        _board.State = _read;
+        _board.Busy = false;
+    }
+
+    /// <summary>The version with what other processes have committed. Does not wait for a transaction that is still writing.</summary>
+    public Root CatchUp(Root root)
+    {
+        EnterGate();
+        try { return Follow(root); }
+        catch (Exception ex) when (ex is IOException or FormatException or ArgumentException or OverflowException) { throw Damaged(ex); }
+        finally { _gate.Unlock(); }
+    }
+
+    /// <summary>The same for a writer, who also repairs what one that ended halfway has left.</summary>
+    public Root Begin(Root root)
+    {
+        if (!_board.Busy) return IsCurrent ? root : CatchUp(root);
+        EnterGate();
+        try { return Recover(); }
+        catch (Exception ex) when (ex is IOException or FormatException or ArgumentException or OverflowException) { throw Damaged(ex); }
+        finally { _gate.Unlock(); }
+    }
+
+    private DnpDbException Damaged(Exception ex) => new("XX001", $"Cannot read what another process wrote to {_path}. {ex.Message}", -1, ex);
+
+    private Root Follow(Root root)
+    {
+        var state = _read = _board.State;
+        if (state == Pack(_number + 1, state & (1L << 40) - 1) && _board.Before == _end)
+        {
+            // Another process moved the log into the snapshot, and all of it is known here
+            _number++;
+            _end = HeaderSize;
+            _snapshotSize = new FileInfo(_path).Length;
+        }
+        var end = state & (1L << 40) - 1;
+        if (state != Pack(_number, end) || end < _end) return Load(state);
+        if (end == _end) return root;
+        var known = root;
+        var changes = new Dictionary<int, Dictionary<long, SqlValue[]?>>();
+        foreach (var bytes in Records(_end, end))
+        {
+            changes.Clear();
+            ReadRecord(bytes, root, (table, id, row) =>
+            {
+                if (!changes.TryGetValue(table, out var rows)) changes[table] = rows = [];
+                rows[id] = row;
+            });
+            // Sequences alone do not make a new version, which a repeatable read would take for a conflict
+            if (changes.Count > 0 && root == known) root = root.Fork(null);
+            foreach (var (table, rows) in changes) root.TableForWrite(table).Apply(rows);
+            _end += 8 + bytes.Length;
+        }
+        // A writer that ended while it replaced the files has made the log shorter, and then the snapshot has everything
+        return _end == end ? root : Load(state);
+    }
+
+    /// <summary>Reads everything, up to what is published.</summary>
+    private Root Load(long state)
+    {
+        _read = state;
+        var root = ReadSnapshot();
+        var end = state & (1L << 40) - 1;
+        // Another number means that a writer ended between replacing the snapshot and saying so. Then the log has nothing yet
+        var known = Pack(_number, end) == state;
+        if (known && Replay(root, end) != end) throw new FormatException("The log is not complete.");
+        _end = known ? end : HeaderSize;
+        BuildIndexes(root);
+        Remember(root);
+        return root;
+    }
+
+    /// <summary>Reads everything there is, and puts the files in order. The caller is the only one who writes, and has the gate.</summary>
+    private Root Recover()
+    {
+        var root = ReadSnapshot();
+        var end = Replay(root, RandomAccess.GetLength(_log.Handle));
+        BuildIndexes(root);
+        if (end < 0) StartLog();
+        else { _end = end; RandomAccess.SetLength(_log.Handle, end); }
+        Remember(root);
+        _board.Before = -1;
+        Publish();
+        return root;
+    }
+
+    private static void BuildIndexes(Root root) { foreach (var t in root.Catalog.Tables) root.TableForWrite(t.Id).BuildIndexes(); }
 
     // ---- Commits
 
-    /// <summary>Makes a commit permanent. When this returns, the changes survive the end of the process.</summary>
+    /// <summary>Makes a commit permanent. When this returns, the changes survive the end of the process, and others can see them.</summary>
     public void Commit(Root root, List<(int Table, SqlValue[] Row, bool Deleted)> changes, bool definitions)
     {
-        if (_failed) throw Err.Make("58030", $"An earlier write to {_path} failed. Close the database and open it again.");
-        if (definitions || _end > Math.Max(SmallLog, _snapshotSize)) { Checkpoint(root); return; }
+        if (definitions) { Checkpoint(root, false, false); return; }
+        var moved = Sequences(root).Where(s => !_sequences.TryGetValue(s.Key, out var known) || known != (s.State.Next, s.State.Exhausted)).ToList();
+        if (changes.Count == 0 && moved.Count == 0) return;
         using var body = new MemoryStream();
         using (var w = new BinaryWriter(body, Encoding.UTF8, true))
         {
@@ -85,8 +346,6 @@ internal sealed class Store : IDisposable
                 if (deleted) w.Write(row[^1].Bits);
                 else WriteRow(w, row);
             }
-            var moved = Sequences(root).Where(s => !_sequences.TryGetValue(s.Key, out var known) || known != (s.State.Next, s.State.Exhausted)).ToList();
-            if (changes.Count == 0 && moved.Count == 0) return;
             w.Write7BitEncodedInt(moved.Count);
             foreach (var (key, state) in moved)
             {
@@ -94,26 +353,31 @@ internal sealed class Store : IDisposable
                 w.Write(key.Item2);
                 w.Write(state.Next);
                 w.Write(state.Exhausted);
-                _sequences[key] = (state.Next, state.Exhausted);
             }
         }
         var bytes = body.GetBuffer().AsSpan(0, (int)body.Length);
         BinaryPrimitives.WriteInt32LittleEndian(bytes, bytes.Length - 8);
         BinaryPrimitives.WriteUInt32LittleEndian(bytes[4..], Crc.Of(bytes[8..]));
+        _board.Busy = true;
         try
         {
-            _log.Position = _end;
-            _log.Write(bytes);
-            _log.Flush(_sync);
-            _end += bytes.Length;
+            RandomAccess.Write(_log.Handle, bytes, _end);
+            if (_sync) RandomAccess.FlushToDisk(_log.Handle);
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // What was written of the record must not count
-            try { _log.SetLength(_end); }
-            catch (IOException) { _failed = true; }
+            // What was written of the record must not count. If this fails too, the next writer finds Busy and repairs it
+            try { RandomAccess.SetLength(_log.Handle, _end); _board.Busy = false; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             throw new DnpDbException("58030", $"Cannot write to {LogPath}: {ex.Message}", -1, ex);
         }
+        _end += bytes.Length;
+        Publish();
+        foreach (var (key, state) in moved) _sequences[key] = (state.Next, state.Exhausted);
+        if (_end <= Math.Max(SmallLog, _snapshotSize)) return;
+        // The commit is in the log, so this can also be done another time
+        try { Checkpoint(root, true, false); }
+        catch (DnpDbException) { }
     }
 
     private static IEnumerable<((string, string) Key, SequenceState State)> Sequences(Root root)
@@ -130,12 +394,17 @@ internal sealed class Store : IDisposable
     }
 
     /// <summary>Writes everything into a new snapshot and starts an empty log.</summary>
-    public void Checkpoint(Root root)
+    /// <param name="root">The version to write.</param>
+    /// <param name="same">Whether the snapshot gets nothing that the log does not have.</param>
+    /// <param name="inside">Whether the caller has the gate.</param>
+    private void Checkpoint(Root root, bool same, bool inside)
     {
         var temporary = _path + ".tmp";
+        var entered = false;
         try
         {
-            using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16))
+            long size;
+            using (var file = Insist(() => new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16)))
             {
                 using (var crc = new Crc(file))
                 using (var w = new BinaryWriter(crc, Encoding.UTF8, true))
@@ -149,61 +418,124 @@ internal sealed class Store : IDisposable
                     file.Write(sum);
                 }
                 file.Flush(true);
-                _snapshotSize = file.Length;
+                size = file.Length;
             }
-            File.Move(temporary, _path, true);
+            // Nobody may be reading the files that are replaced
+            if (!inside) { EnterGate(); entered = true; }
+            _board.Busy = true;
+            try { Insist(() => File.Move(temporary, _path, true)); }
+            catch { _board.Busy = false; throw; }
+            // From here on the commit counts. If the rest fails, Busy stays, and the next writer finishes the work
+            _snapshotSize = size;
+            _read = _board.State;
+            _board.Before = same ? _end : -1;
+            _number++;
+            _end = HeaderSize;
+            Remember(root);
+            try
+            {
+                StartLog();
+                Publish();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw new DnpDbException("58030", $"Cannot write {_path}: {ex.Message}", -1, ex); }
-        _number++;
-        try { StartLog(); }
-        catch (IOException) { _failed = true; }
-        Remember(root);
+        finally { if (entered) _gate.Unlock(); }
     }
 
     private void StartLog()
     {
-        Span<byte> header = stackalloc byte[HeaderSize];
+        var header = new byte[HeaderSize];
         BinaryPrimitives.WriteInt64LittleEndian(header, LogMark);
-        BinaryPrimitives.WriteInt64LittleEndian(header[8..], _number);
-        _log.SetLength(0);
-        _log.Position = 0;
-        _log.Write(header);
-        _log.Flush(_sync);
+        BinaryPrimitives.WriteInt64LittleEndian(header.AsSpan(8), _number);
+        RandomAccess.SetLength(_log.Handle, 0);
+        RandomAccess.Write(_log.Handle, header, 0);
+        if (_sync) RandomAccess.FlushToDisk(_log.Handle);
         _end = HeaderSize;
     }
 
-    // ---- Opening
+    // ---- Reading
 
     /// <returns>Where the last complete record ends, or -1 if the log does not belong to the snapshot.</returns>
-    private long Replay(Root root)
+    private long Replay(Root root, long limit)
     {
-        _log.Position = 0;
-        using var r = new BinaryReader(new BufferedStream(_log, 1 << 16), Encoding.UTF8, true);
-        if (_log.Length < HeaderSize || r.ReadInt64() != LogMark || r.ReadInt64() != _number) return -1;
+        var header = new byte[HeaderSize];
+        if (RandomAccess.Read(_log.Handle, header, 0) < HeaderSize || BinaryPrimitives.ReadInt64LittleEndian(header) != LogMark || BinaryPrimitives.ReadInt64LittleEndian(header.AsSpan(8)) != _number) return -1;
         long end = HeaderSize;
-        var sequences = Sequences(root).ToDictionary(s => s.Key, s => s.State);
-        while (end + 8 <= _log.Length)
+        foreach (var bytes in Records(end, limit))
         {
-            var size = r.ReadInt32();
-            var sum = r.ReadUInt32();
-            if (size <= 0 || size > _log.Length - end - 8) break;
-            var bytes = r.ReadBytes(size);
-            if (bytes.Length != size || Crc.Of(bytes) != sum) break;
-            using var record = new BinaryReader(new MemoryStream(bytes), Encoding.UTF8);
-            for (var n = record.Read7BitEncodedInt(); n > 0; n--)
+            ReadRecord(bytes, root, (id, key, row) =>
             {
-                var table = root.TableForWrite(record.Read7BitEncodedInt());
-                if (record.ReadBoolean()) table.Unload(record.ReadInt64());
-                else table.Load(ReadRow(record));
-            }
-            for (var n = record.Read7BitEncodedInt(); n > 0; n--)
-            {
-                var state = sequences[(record.ReadString(), record.ReadString())];
-                state.Restore(record.ReadInt64(), record.ReadBoolean());
-            }
-            end += 8 + size;
+                var table = root.TableForWrite(id);
+                if (row == null) table.Unload(key);
+                else table.Load(row);
+            });
+            end += 8 + bytes.Length;
         }
         return end;
+    }
+
+    /// <summary>The complete records in a part of the log, without their length and checksum.</summary>
+    private IEnumerable<byte[]> Records(long from, long to)
+    {
+        var buffer = new byte[(int)Math.Clamp(to - from, 8, 1 << 20)];
+        var (start, count) = (0, 0);
+
+        // Makes sure that so many bytes are in the buffer
+        bool Have(int n)
+        {
+            if (count >= n) return true;
+            if (n - count > to - from) return false;
+            var target = n > buffer.Length ? new byte[n] : buffer;
+            Buffer.BlockCopy(buffer, start, target, 0, count);
+            (buffer, start) = (target, 0);
+            while (count < n)
+            {
+                var got = RandomAccess.Read(_log.Handle, buffer.AsSpan(count, (int)Math.Min(buffer.Length - count, to - from)), from);
+                if (got == 0) return false;
+                count += got;
+                from += got;
+            }
+            return true;
+        }
+
+        while (Have(8))
+        {
+            var size = BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(start));
+            var sum = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(start + 4));
+            if (size <= 0 || size > int.MaxValue - 64 || !Have(8 + size)) yield break;
+            var bytes = buffer.AsSpan(start + 8, size).ToArray();
+            if (Crc.Of(bytes) != sum) yield break;
+            start += 8 + size;
+            count -= 8 + size;
+            yield return bytes;
+        }
+    }
+
+    /// <summary>Gives each change in a record, with null for a deleted row, and sets the sequences.</summary>
+    private void ReadRecord(byte[] bytes, Root root, Action<int, long, SqlValue[]?> change)
+    {
+        using var record = new BinaryReader(new MemoryStream(bytes), Encoding.UTF8);
+        for (var n = record.Read7BitEncodedInt(); n > 0; n--)
+        {
+            var table = record.Read7BitEncodedInt();
+            if (record.ReadBoolean()) change(table, record.ReadInt64(), null);
+            else
+            {
+                var row = ReadRow(record);
+                change(table, row[^1].Bits, row);
+            }
+        }
+        var moved = record.Read7BitEncodedInt();
+        if (moved == 0) return;
+        var sequences = Sequences(root).ToDictionary(s => s.Key, s => s.State);
+        for (; moved > 0; moved--)
+        {
+            var key = (record.ReadString(), record.ReadString());
+            var (next, exhausted) = (record.ReadInt64(), record.ReadBoolean());
+            sequences[key].Restore(next, exhausted);
+            _sequences[key] = (next, exhausted);
+        }
     }
 
     private Root ReadSnapshot()
@@ -418,26 +750,56 @@ internal sealed class Store : IDisposable
         return row;
     }
 
-    /// <summary>Closes the files, after moving the log into the snapshot, so that one file has everything.</summary>
+    // ---- Closing
+
+    /// <summary>Closes the files. The last process first moves the log into the snapshot, so that one file has everything.</summary>
     public void Finish(Root root)
     {
         try
         {
-            if (_end > HeaderSize) Checkpoint(root);
-            Dispose();
-            if (!_failed) File.Delete(LogPath);
+            EnterGate();
+            // Opening and closing need the gate, so nobody can come in between
+            _shared.Unlock();
+            if (!_shared.TryLock()) return;
+            var whole = false;
+            try
+            {
+                root = _board.Busy ? Recover() : Follow(root);
+                if (_end > HeaderSize) Checkpoint(root, true, true);
+                whole = !_board.Busy;
+            }
+            // The log still has what the snapshot lacks
+            catch (Exception ex) when (ex is DnpDbException or IOException or UnauthorizedAccessException or FormatException) { }
+            CloseFiles();
+            if (whole) File.Delete(LogPath);
+            File.Delete(_path + ".shared");
+            File.Delete(_path + ".lock");
         }
-        // The log still has what the snapshot lacks
-        catch (Exception ex) when (ex is DnpDbException or IOException or UnauthorizedAccessException) { Dispose(); }
+        catch (Exception ex) when (ex is DnpDbException or IOException or UnauthorizedAccessException) { }
+        finally { Dispose(); }
     }
 
-    public void Dispose() => _log.Dispose();
-
-    public static void Delete(string path)
+    private void CloseFiles()
     {
-        File.Delete(path);
-        File.Delete(path + ".log");
-        File.Delete(path + ".tmp");
+        _board.Dispose();
+        _shared.Dispose();
+        _log.Dispose();
+    }
+
+    public void Dispose()
+    {
+        CloseFiles();
+        _gate.Dispose();
+    }
+
+    /// <summary>Deletes the files, unless another process has them open.</summary>
+    public static bool Delete(string path)
+    {
+        using var gate = TakeGate(path);
+        using (var shared = SharedFile.Open(path + ".shared"))
+            if (!shared.TryLock()) return false;
+        foreach (var end in new[] { "", ".log", ".tmp", ".shared", ".lock" }) Insist(() => File.Delete(path + end));
+        return true;
     }
 
     /// <summary>CRC-32 of what passes through.</summary>
