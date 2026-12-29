@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel.DataAnnotations;
 using DoughnutsPublishing.DnPDB.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
@@ -102,7 +103,7 @@ public class EntityFrameworkTests
     private const string Schema = "App";
 
     // Every test starts with a copy of this
-    private static readonly Lazy<DnpDatabase> IsoTemplate = new(() => NewTemplate(DnpDialect.Iso)), Db2Template = new(() => NewTemplate(DnpDialect.Db2));
+    private static readonly ConcurrentDictionary<DnpDialect, Lazy<DnpDatabase>> Templates = [];
 
     private static DnpDatabase NewTemplate(DnpDialect dialect)
     {
@@ -127,7 +128,7 @@ public class EntityFrameworkTests
     [TestInitialize]
     public void Create()
     {
-        _database = (Dialect == DnpDialect.Db2 ? Db2Template : IsoTemplate).Value.Clone();
+        _database = Templates.GetOrAdd(Dialect, d => new(() => NewTemplate(d))).Value.Clone();
         _connection = Through(_database.ConnectionString);
     }
 

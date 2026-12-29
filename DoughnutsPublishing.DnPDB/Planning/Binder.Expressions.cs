@@ -13,11 +13,11 @@ internal sealed partial class Binder
 
     private static bool HasAggregate(Expr e) => e is FunctionExpr { Over: null } f && (AggregateNames.Contains(f.Name) || f.Name == "GROUPING") || e.Kids.Any(HasAggregate);
 
-    private static bool Aggregates(Expr e, Scope scope) =>
+    private bool Aggregates(Expr e, Scope scope) =>
         e is FunctionExpr { Over: null } f && (f.Name == "GROUPING" || AggregateNames.Contains(f.Name) && Owner(f, scope) == scope) || e.Kids.Any(k => Aggregates(k, scope));
 
     /// <summary>The query an aggregate belongs to: the innermost one that has a column in its arguments, or else the one it stands in.</summary>
-    private static Scope Owner(FunctionExpr f, Scope scope)
+    private Scope Owner(FunctionExpr f, Scope scope)
     {
         var columns = new List<ColumnExpr>();
         Collect(f);
@@ -30,8 +30,8 @@ internal sealed partial class Binder
             foreach (var k in e.Kids) Collect(k);
         }
 
-        static bool Has(Scope s, ColumnExpr e) => e.Parts.Length == 1 && s.Merged.Exists(m => m.Name == e.Name)
-            || s.Sources.Exists(t => (e.Parts.Length == 1 || t.Alias == e.Parts[^2]) && (e.Parts.Length < 3 || t.Schema == e.Parts[^3]) && Array.Exists(t.Cols, c => c.Name == e.Name));
+        bool Has(Scope s, ColumnExpr e) => e.Parts.Length == 1 && s.Merged.Exists(m => Same(m.Name, e.Name))
+            || s.Sources.Exists(t => (e.Parts.Length == 1 || Same(t.Alias, e.Parts[^2])) && (e.Parts.Length < 3 || Same(t.Schema, e.Parts[^3])) && Array.Exists(t.Cols, c => Same(c.Name, e.Name)));
     }
 
     public X Bind(Expr e, Scope scope)
@@ -66,26 +66,26 @@ internal sealed partial class Binder
     /// Every string of such a dialect has to say that it compares with blanks. Columns do, because all that is written, loaded or computed does;
     /// parameters are marked when a statement starts.
     /// </summary>
-    private static X Marked(X x, bool always = false) => !x.Type.IsString || !always && x is XCol or XParam or XPadded or XCoalesce ? x
-        : x is XConst c ? new XConst(c.Value.Padded(), c.Type) : new XPadded(x);
+    private X Marked(X x, bool always = false) => !x.Type.IsString || !always && x is XCol or XParam or XMarked or XCoalesce ? x
+        : x is XConst c ? new XConst(c.Value.Marked(_dialect.Strings), c.Type) : new XMarked(x, _dialect.Strings);
 
     private X Column(ColumnExpr e, Scope scope)
     {
         for (var s = scope; s != null; s = s.Parent)
         {
             X? found = null;
-            if (e.Parts.Length == 1 && s.Merged.FindAll(m => m.Name == e.Name) is { Count: > 0 } merged)
+            if (e.Parts.Length == 1 && s.Merged.FindAll(m => Same(m.Name, e.Name)) is { Count: > 0 } merged)
             {
                 if (merged.Count > 1) throw Ambiguous();
                 found = merged[0].Value;
             }
             foreach (var source in s.Sources)
             {
-                if (e.Parts.Length > 1 && source.Alias != e.Parts[^2] || e.Parts.Length > 2 && source.Schema != e.Parts[^3]) continue;
+                if (e.Parts.Length > 1 && !Same(source.Alias, e.Parts[^2]) || e.Parts.Length > 2 && !Same(source.Schema, e.Parts[^3])) continue;
                 if (e.Parts.Length == 1 && source.Hidden.Contains(e.Name)) continue;
                 for (var i = 0; i < source.Cols.Length; i++)
                 {
-                    if (source.Cols[i].Name != e.Name) continue;
+                    if (!Same(source.Cols[i].Name, e.Name)) continue;
                     if (found != null) throw Ambiguous();
                     found = source.Column(i);
                 }
@@ -162,11 +162,11 @@ internal sealed partial class Binder
             }
             case LikeExpr l:
             {
-                X s = Assigned(Bind(l.E, scope), SqlType.VarChar), p = Bind(l.Pattern, scope);
+                X s = Assigned(Bind(l.E, scope), SqlType.VarChar), p = Assigned(Bind(l.Pattern, scope), SqlType.VarChar);
                 var escape = l.Escape == null ? null : Bind(l.Escape, scope);
                 foreach (var x in new[] { s, p, escape })
                     if (x is { Type: { IsString: false, IsNull: false } }) throw Err.Make("42804", $"LIKE compares strings, not {x.Type}.", l.Pos);
-                X like = new XLike(s, p, escape, l.Regex);
+                X like = new XLike(s, p, escape, l.Regex, _dialect);
                 return l.Not ? XUnary.Not(like) : like;
             }
             case InListExpr i:
@@ -211,6 +211,12 @@ internal sealed partial class Binder
             }
             case RowExpr r: throw Err.Make("42601", "A row can only be compared with another row.", r.Pos);
             case CaseExpr c: return Perhaps(() => Case(c, scope));
+            case CollateExpr c:
+            {
+                var x = Assigned(Bind(c.E, scope), SqlType.VarChar);
+                if (!x.Type.IsString && !x.Type.IsNull) throw Err.Make("42804", $"COLLATE takes a string, not {x.Type}.", c.Pos);
+                return c.Exact ? Exactly(x) : new XMarked(x, _dialect.Strings);
+            }
             case CastExpr c: return Cast(Bind(c.E, scope), c.Type, c.Pos);
             case ExtractExpr x:
             {
@@ -409,7 +415,12 @@ internal sealed partial class Binder
             var type = SqlType.Common(l.Type, r.Type)!;
             return (Coerce(l, type), Coerce(r, type));
         }
-        if (_dialect.PadsStrings) return (l, r);
+        if (_dialect.PadsStrings)
+        {
+            // COLLATE on one side counts for both
+            if (l is XMarked { Exact: true } != r is XMarked { Exact: true } && l.Type.IsString) return (Exactly(l), Exactly(r));
+            return (l, r);
+        }
         if (l.Type.Code == SqlTypeCode.Char && l.Type.Length > (r.Type.Code == SqlTypeCode.Char ? r.Type.Length : -1)) r = Padded(r, l.Type.Length);
         else if (r.Type.Code == SqlTypeCode.Char && r.Type.Length > (l.Type.Code == SqlTypeCode.Char ? l.Type.Length : -1)) l = Padded(l, r.Type.Length);
         return (l, r);
@@ -436,6 +447,9 @@ internal sealed partial class Binder
             };
         }
     }
+
+    /// <summary>Compares with regard to case, whatever the dialect does.</summary>
+    public static X Exactly(X x) => x is XMarked { Exact: true } ? x : new XMarked(x, SqlValue.Padded | SqlValue.Exact);
 
     /// <summary>Equal, or both NULL.</summary>
     public X Same(X l, X r, int position)

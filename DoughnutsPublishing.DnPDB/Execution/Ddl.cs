@@ -13,7 +13,7 @@ internal sealed class Ddl(Ctx c)
         switch (s)
         {
             case CreateSchemaStatement x:
-                if (Catalog.Schemas.Contains(x.Name) || x.Name == Catalog.Information)
+                if (Catalog.Schema(x.Name) != null || Catalog.IsInformation(x.Name))
                 {
                     if (!x.IfNotExists) throw Err.Make("42P06", $"Schema {x.Name} exists already.");
                     break;
@@ -42,13 +42,13 @@ internal sealed class Ddl(Ctx c)
     private string SchemaOf(ObjectName n)
     {
         var schema = n.Schema ?? c.Session.Schema;
-        if (schema == Catalog.Information) throw Err.Make("42501", "INFORMATION_SCHEMA cannot be changed.");
-        if (Catalog.Dialect.ImplicitSchemas && !Catalog.Schemas.Contains(schema)) _root = _root.WithCatalog(Catalog.WithSchema(schema));
-        return Catalog.Schemas.Contains(schema) ? schema : throw Err.Make("3F000", $"There is no schema {schema}.");
+        if (Catalog.IsInformation(schema)) throw Err.Make("42501", "INFORMATION_SCHEMA cannot be changed.");
+        if (Catalog.Dialect.ImplicitSchemas && Catalog.Schema(schema) == null) _root = _root.WithCatalog(Catalog.WithSchema(schema));
+        return Catalog.Schema(schema) ?? throw Err.Make("3F000", $"There is no schema {schema}.");
     }
 
     private T? Find<T>(ObjectName n) where T : class =>
-        (n.Schema != null ? Catalog.Find(n.Schema, n.Name) : Catalog.Find(c.Session.Schema, n.Name) ?? Catalog.Find(Catalog.DefaultSchema, n.Name)) as T;
+        (n.Schema != null ? Catalog.Find(n.Schema, n.Name) : Catalog.Find(c.Session.Schema, n.Name) ?? Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name)) as T;
 
     private TableDef Table(ObjectName n) => Find<TableDef>(n) ?? throw Binder.NoTable(Catalog, n);
 
@@ -137,10 +137,10 @@ internal sealed class Ddl(Ctx c)
         var schema = SchemaOf(s.Name);
         if (!IsFree(schema, s.Name.Name, s.IfNotExists)) return 0;
         if (s.As != null) return CreateTableAs(s, schema);
-        var names = new HashSet<string>();
+        var names = new HashSet<string>(Names);
         foreach (var column in s.Columns) if (!names.Add(column.Name)) throw Err.Make("42701", $"Column {column.Name} is defined twice.");
         if (s.Columns.Count(x => x.Identity != null) > 1) throw Err.Make("42P16", "A table can have only one identity column.");
-        var t = new TableDef(Catalog.NextTableId, schema, s.Name.Name, [.. s.Columns.Select(Define)]);
+        var t = new TableDef(Catalog.NextTableId, schema, s.Name.Name, [.. s.Columns.Select(Define)]) { Names = Names };
         foreach (var k in s.Columns.SelectMany(x => x.Constraints).Concat(s.Constraints)) if (k is not ForeignSpec) t = With(t, k);
         t = Keyed(t);
         Put(t, token => new TableData(t, token, t.IdentityColumn >= 0 ? new SequenceState(t.Columns[t.IdentityColumn].Identity!.Start) : null));
@@ -156,8 +156,8 @@ internal sealed class Ddl(Ctx c)
         var q = b.Query(s.As!, null, null);
         if (s.AsColumns != null && s.AsColumns.Count != q.Cols.Length) throw Err.Make("42811", $"The query has {q.Cols.Length} column(s), but {s.AsColumns.Count} name(s) are given.");
         var columns = q.Cols.Select((x, i) => new ColumnDef(s.AsColumns?[i] ?? x.Name, Storable(x))).ToArray();
-        if (columns.Select(x => x.Name).Distinct().Count() != columns.Length) throw Err.Make("42701", "Two columns have the same name.");
-        var t = new TableDef(Catalog.NextTableId, schema, s.Name.Name, columns);
+        if (columns.Select(x => x.Name).Distinct(Names).Count() != columns.Length) throw Err.Make("42701", "Two columns have the same name.");
+        var t = new TableDef(Catalog.NextTableId, schema, s.Name.Name, columns) { Names = Names };
         var rows = new List<SqlValue[]>();
         if (s.WithData)
         {
@@ -232,7 +232,9 @@ internal sealed class Ddl(Ctx c)
         return name;
     }
 
-    private static bool HasName(TableDef t, string name) => Array.Exists(t.Indexes, i => i.Name == name) || Array.Exists(t.Checks, k => k.Name == name) || Array.Exists(t.Foreign, f => f.Name == name);
+    private static bool HasName(TableDef t, string name) => Array.Exists(t.Indexes, i => t.Names.Equals(i.Name, name)) || Array.Exists(t.Checks, k => t.Names.Equals(k.Name, name)) || Array.Exists(t.Foreign, f => t.Names.Equals(f.Name, name));
+    private StringComparer Names => Catalog.Dialect.Names;
+    private bool Same(string? a, string? b) => Names.Equals(a, b);
 
     private TableDef With(TableDef t, ConstraintSpec s)
     {
@@ -292,7 +294,7 @@ internal sealed class Ddl(Ctx c)
         var q = new Binder(_root, schema, [], false).Query(s.Query, null, null);
         if (s.Columns != null && s.Columns.Count != q.Cols.Length) throw Err.Make("42811", $"The query has {q.Cols.Length} column(s), but {s.Columns.Count} name(s) are given.");
         var names = s.Columns ?? [.. q.Cols.Select(x => x.Name)];
-        if (names.Distinct().Count() != names.Count) throw Err.Make("42701", "Two columns of the view have the same name.");
+        if (names.Distinct(Names).Count() != names.Count) throw Err.Make("42701", "Two columns of the view have the same name.");
         // The names are fixed now, so that SELECT * keeps its meaning only as long as the tables do
         _root = _root.WithCatalog(Catalog.With(schema, s.Name.Name, new ViewDef(schema, s.Name.Name, [.. names], s.Sql)));
         if (s.Replace) CheckViews(false);
@@ -406,8 +408,8 @@ internal sealed class Ddl(Ctx c)
         if (a.Cascade) DropReferences(t, f => f.TargetColumns.Contains(at));
         t = Catalog.Table(t.Id);
         var checks = t.Checks.Where(k => !Uses(k.Sql, a.Name)).ToArray();
-        if (Array.Find(t.Checks, k => Uses(k.Sql, a.Name) && t.Columns.Any(x => x.Name != a.Name && Uses(k.Sql, x.Name))) is { } check && !a.Cascade) throw InUse($"check {check.Name}");
-        if (Array.Find(t.Columns, x => x.Generated != null && x.Name != a.Name && Uses(x.Generated, a.Name)) is { } g) throw InUse($"generated column {g.Name}");
+        if (Array.Find(t.Checks, k => Uses(k.Sql, a.Name) && t.Columns.Any(x => !Same(x.Name, a.Name) && Uses(k.Sql, x.Name))) is { } check && !a.Cascade) throw InUse($"check {check.Name}");
+        if (Array.Find(t.Columns, x => x.Generated != null && !Same(x.Name, a.Name) && Uses(x.Generated, a.Name)) is { } g) throw InUse($"generated column {g.Name}");
         int Moved(int i) => i > at ? i - 1 : i;
         int[] Shift(int[] columns) => Array.ConvertAll(columns, Moved);
         var def = Keyed(t with
@@ -425,7 +427,7 @@ internal sealed class Ddl(Ctx c)
         DnpDbException InUse(string what) => Err.Make("2BP01", $"Column {a.Name} of table {t.Name} is used by {what}.");
     }
 
-    private bool Uses(string sql, string column) => Lexer.Read(sql, Catalog.Dialect).Exists(k => k.Kind is TokenKind.Word or TokenKind.Quoted && k.Text == column);
+    private bool Uses(string sql, string column) => Lexer.Read(sql, Catalog.Dialect).Exists(k => k.Kind is TokenKind.Word or TokenKind.Quoted && Same(k.Text, column));
 
     private bool IsTarget(TableDef t, IndexDef i) =>
         Catalog.ReferencesTo(t.Id).Exists(r => r.Key.TargetColumns.Length == i.Columns.Length && r.Key.TargetColumns.All(i.Columns.Contains)
@@ -441,7 +443,7 @@ internal sealed class Ddl(Ctx c)
     private void Drop(TableDef t, DropConstraint a)
     {
         if (a.Name == null) a = a with { Name = t.PrimaryKey?.Name ?? throw Err.Make("42704", $"Table {t.Name} has no primary key.") };
-        if (Array.Find(t.Indexes, i => i.Constraint && i.Name == a.Name) is { } index)
+        if (Array.Find(t.Indexes, i => i.Constraint && Same(i.Name, a.Name)) is { } index)
         {
             if (IsTarget(t, index))
             {
@@ -449,10 +451,10 @@ internal sealed class Ddl(Ctx c)
                 DropReferences(t, f => f.TargetColumns.Length == index.Columns.Length && f.TargetColumns.All(index.Columns.Contains));
                 t = Catalog.Table(t.Id);
             }
-            Rebuild(t, Keyed(t with { Indexes = [.. t.Indexes.Where(i => i.Name != a.Name)] }));
+            Rebuild(t, Keyed(t with { Indexes = [.. t.Indexes.Where(i => !Same(i.Name, a.Name))] }));
         }
-        else if (Array.Exists(t.Checks, k => k.Name == a.Name)) Redefine(t with { Checks = [.. t.Checks.Where(k => k.Name != a.Name)] });
-        else if (Array.Exists(t.Foreign, f => f.Name == a.Name)) Redefine(t with { Foreign = [.. t.Foreign.Where(f => f.Name != a.Name)] });
+        else if (Array.Exists(t.Checks, k => Same(k.Name, a.Name))) Redefine(t with { Checks = [.. t.Checks.Where(k => !Same(k.Name, a.Name))] });
+        else if (Array.Exists(t.Foreign, f => Same(f.Name, a.Name))) Redefine(t with { Foreign = [.. t.Foreign.Where(f => !Same(f.Name, a.Name))] });
         else if (!a.IfExists) throw Err.Make("42704", $"Table {t.Name} has no constraint {a.Name}.");
     }
 
@@ -470,7 +472,7 @@ internal sealed class Ddl(Ctx c)
         string Replace(string sql)
         {
             foreach (var k in Lexer.Read(sql, Catalog.Dialect).AsEnumerable().Reverse())
-                if (k.Kind is TokenKind.Word or TokenKind.Quoted && k.Text == a.From) sql = sql[..k.Start] + Quote(a.To) + sql[k.End..];
+                if (k.Kind is TokenKind.Word or TokenKind.Quoted && Same(k.Text, a.From)) sql = sql[..k.Start] + Quote(a.To) + sql[k.End..];
             return sql;
         }
     }
@@ -558,9 +560,9 @@ internal sealed class Ddl(Ctx c)
         {
             var parts = s.Name.Name.Split('\0');
             var (table, index) = parts.Length == 2 ? (Table(new ObjectName(s.Name.Schema, parts[0])), parts[1]) : (IndexOwner(s.Name), s.Name.Name);
-            if (!Array.Exists(table.Indexes, i => i.Name == index)) throw Err.Make("42704", $"Table {table.Name} has no index {index}.");
+            if (!Array.Exists(table.Indexes, i => Same(i.Name, index))) throw Err.Make("42704", $"Table {table.Name} has no index {index}.");
             if (HasName(table, s.To)) throw Err.Make("42710", $"Table {table.Name} has a constraint or index {s.To} already.");
-            Redefine(table with { Indexes = [.. table.Indexes.Select(i => i.Name == index ? i with { Name = s.To } : i)] });
+            Redefine(table with { Indexes = [.. table.Indexes.Select(i => Same(i.Name, index) ? i with { Name = s.To } : i)] });
             return;
         }
         if (s.Kind == "SEQUENCE")
@@ -590,14 +592,14 @@ internal sealed class Ddl(Ctx c)
         if (s.Kind == "SEQUENCE")
         {
             var q = Find<SequenceDef>(s.Name) ?? throw Err.Make("42704", $"There is no sequence {s.Name}.");
-            if (q.Schema == schema) return;
+            if (Same(q.Schema, schema)) return;
             IsFree(schema, q.Name, false);
             _root = _root.WithCatalog(Catalog.Without(q.Schema, q.Name).With(schema, q.Name, q with { Schema = schema }));
             CheckDefaults();
             return;
         }
         var t = Table(s.Name);
-        if (t.Schema == schema) return;
+        if (Same(t.Schema, schema)) return;
         IsFree(schema, t.Name, false);
         Replace(t, t with { Schema = schema });
     }
@@ -613,7 +615,7 @@ internal sealed class Ddl(Ctx c)
 
     private TableDef IndexOwner(ObjectName index)
     {
-        var owners = Catalog.Tables.Where(t => (index.Schema == null || t.Schema == index.Schema) && t.Indexes.Any(i => !i.Constraint && i.Name == index.Name)).ToList();
+        var owners = Catalog.Tables.Where(t => (index.Schema == null || Same(t.Schema, index.Schema)) && t.Indexes.Any(i => !i.Constraint && Same(i.Name, index.Name))).ToList();
         return owners.Count switch
         {
             1 => owners[0],
@@ -630,7 +632,7 @@ internal sealed class Ddl(Ctx c)
                 TableDef owner;
                 try { owner = s.On != null ? Table(s.On) : IndexOwner(s.Name); }
                 catch (DnpDbException ex) when (s.IfExists && ex.SqlState is "42704" or "42P01" && s.IfExists) { return; }
-                if (Array.Find(owner.Indexes, i => i.Name == s.Name.Name) is not { } index)
+                if (Array.Find(owner.Indexes, i => Same(i.Name, s.Name.Name)) is not { } index)
                 {
                     if (s.IfExists) return;
                     throw Err.Make("42704", $"Table {owner.Name} has no index {s.Name.Name}.");
@@ -640,10 +642,10 @@ internal sealed class Ddl(Ctx c)
                 Rebuild(owner, owner with { Indexes = [.. owner.Indexes.Where(i => i.Name != index.Name)] });
                 return;
             case "SCHEMA":
-                if (!Catalog.Schemas.Contains(s.Name.Name)) { if (s.IfExists) return; throw Err.Make("3F000", $"There is no schema {s.Name.Name}."); }
-                if (s.Name.Name == Catalog.DefaultSchema) throw Err.Make("42501", "Schema PUBLIC cannot be dropped.");
+                if (Catalog.Schema(s.Name.Name) == null) { if (s.IfExists) return; throw Err.Make("3F000", $"There is no schema {s.Name.Name}."); }
+                if (Same(s.Name.Name, Catalog.Dialect.DefaultSchema)) throw Err.Make("42501", $"Schema {Catalog.Dialect.DefaultSchema} cannot be dropped.");
                 var inside = Catalog.Views.Select(v => (v.Schema, v.Name, Kind: "VIEW")).Concat(Catalog.Tables.Select(t => (t.Schema, t.Name, Kind: "TABLE")))
-                    .Concat(Catalog.Sequences.Select(q => (q.Schema, q.Name, Kind: "SEQUENCE"))).Where(o => o.Schema == s.Name.Name).ToList();
+                    .Concat(Catalog.Sequences.Select(q => (q.Schema, q.Name, Kind: "SEQUENCE"))).Where(o => Same(o.Schema, s.Name.Name)).ToList();
                 if (inside.Count > 0 && !s.Cascade) throw Err.Make("2BP01", $"Schema {s.Name.Name} is not empty. Add CASCADE to drop what is in it.");
                 foreach (var o in inside) Drop(new DropStatement(o.Kind, new ObjectName(o.Schema, o.Name), true, true));
                 _root = _root.WithCatalog(Catalog.WithoutSchema(s.Name.Name));

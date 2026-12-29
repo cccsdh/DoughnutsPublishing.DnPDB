@@ -19,9 +19,27 @@ public class Db2ScriptTests
 [TestClass]
 public class Db2ScriptThroughServerTests : Db2ScriptTests { protected override string Memory => SharedServer.Through("Database=:memory:;Dialect=DB2"); }
 
+[TestClass]
+public class SqlServerScriptTests
+{
+    public static IEnumerable<object[]> Cases() => SqlScriptTests.CasesIn("sqlserver");
+
+    protected virtual string Memory => "Database=:memory:;Dialect=SQLSERVER";
+
+    [TestMethod]
+    [DynamicData(nameof(Cases))]
+    public void Script(string file, string name) => SqlScriptTests.RunCase(Memory, file, name);
+}
+
+[TestClass]
+public class SqlServerScriptThroughServerTests : SqlServerScriptTests { protected override string Memory => SharedServer.Through("Database=:memory:;Dialect=SQLSERVER"); }
+
 /// <summary>What EF Core writes is ISO SQL, which a database with a dialect understands too.</summary>
 [TestClass]
 public class EntityFrameworkOnDb2Tests : EntityFrameworkTests { protected override DnpDialect Dialect => DnpDialect.Db2; }
+
+[TestClass]
+public class EntityFrameworkOnSqlServerTests : EntityFrameworkTests { protected override DnpDialect Dialect => DnpDialect.SqlServer; }
 
 [TestClass]
 public class DialectTests

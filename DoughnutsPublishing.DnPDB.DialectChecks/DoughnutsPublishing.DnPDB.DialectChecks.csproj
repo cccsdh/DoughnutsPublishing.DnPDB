@@ -4,7 +4,7 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\DoughnutsPublishing.DnPDB\DoughnutsPublishing.DnPDB.csproj" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="6.1.1" />
     <Content Include="Db2Runner.java" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

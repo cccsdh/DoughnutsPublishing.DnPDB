@@ -14,8 +14,6 @@ namespace DoughnutsPublishing.DnPDB.EntityFrameworkCore.Design;
 /// <summary>Reads the tables, views and sequences of a database, for dotnet ef dbcontext scaffold.</summary>
 public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.Scaffolding> logger) : DatabaseModelFactory
 {
-    private const string DefaultSchema = "PUBLIC";
-
     public override DatabaseModel Create(string connectionString, DatabaseModelFactoryOptions options)
     {
         // A mistake in the path must not leave an empty file behind
@@ -36,7 +34,8 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
 
     private DatabaseModel Read(DbConnection connection, DatabaseModelFactoryOptions options)
     {
-        // Without a schema, EF means PUBLIC
+        // Without a schema, EF means that of the connection
+        var normal = Query(connection, "VALUES (CURRENT_SCHEMA)").Single().Text(0);
         var model = new DatabaseModel { DatabaseName = connection.Database };
         var tables = new Dictionary<(string Schema, string Name), DatabaseTable>();
         var wanted = new Filter(options);
@@ -45,7 +44,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         {
             var (schema, name) = (r.Text(0), r.Text(1));
             if (name == HistoryRepository.DefaultTableName || !wanted.Has(schema, name)) continue;
-            var table = r.Text(2) == "VIEW" ? new DatabaseView { Name = name, Schema = Short(schema), Database = model } : new DatabaseTable { Name = name, Schema = Short(schema), Database = model };
+            var table = r.Text(2) == "VIEW" ? new DatabaseView { Name = name, Schema = Short(schema, normal), Database = model } : new DatabaseTable { Name = name, Schema = Short(schema, normal), Database = model };
             tables[(schema, name)] = table;
             model.Tables.Add(table);
         }
@@ -142,7 +141,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
             var (lowest, highest) = type switch { "SMALLINT" => (short.MinValue, short.MaxValue), "INTEGER" => (int.MinValue, int.MaxValue), _ => (long.MinValue, long.MaxValue) };
             model.Sequences.Add(new DatabaseSequence
             {
-                Database = model, Schema = Short(r.Text(0)), Name = r.Text(1), StoreType = type, IncrementBy = (int)step, IsCyclic = r.Text(7) == "YES",
+                Database = model, Schema = Short(r.Text(0), normal), Name = r.Text(1), StoreType = type, IncrementBy = (int)step, IsCyclic = r.Text(7) == "YES",
                 StartValue = start == (step > 0 ? 1 : -1) ? null : start,
                 MinValue = min == lowest || step > 0 && min == 1 ? null : min, MaxValue = max == highest || step < 0 && max == -1 ? null : max
             });
@@ -150,7 +149,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         return model;
     }
 
-    private static string? Short(string schema) => schema == DefaultSchema ? null : schema;
+    private static string? Short(string schema, string normal) => schema == normal ? null : schema;
     private static IEnumerable<IList<DatabaseColumn>> Keys(DatabaseTable t) =>
         (t.PrimaryKey is { } primary ? new[] { primary.Columns } : []).Concat(t.UniqueConstraints.Select(u => u.Columns)).Concat(t.Indexes.Where(i => i.IsUnique).Select(i => i.Columns));
 

@@ -205,7 +205,8 @@ internal sealed partial class Binder
                 {
                     if (terms.Find(k => k.Column == next && k.Op is BinOp.Gt or BinOp.Ge && k.Column == next && k.Value != null) is { } from) { low = new Bound(from.Value!, from.Op == BinOp.Ge); used.Add(from.Condition); }
                     if (terms.Find(k => k.Column == next && k.Op is BinOp.Lt or BinOp.Le && k.Column == next && k.Value != null) is { } to) { high = new Bound(to.Value!, to.Op == BinOp.Le); used.Add(to.Condition); }
-                    if (low == null && high == null && i >= 0 && terms.Find(k => k.Column == next && k.Prefix != null) is { Prefix: { } p })
+                    // Without regard to case, what starts alike does not stand together
+                    if (low == null && high == null && i >= 0 && !_dialect.IgnoresCase && terms.Find(k => k.Column == next && k.Prefix != null) is { Prefix: { } p })
                     {
                         // The filter stays, because the pattern may ask for more than its start
                         low = new Bound(new XConst(_dialect.String(_dialect.PadsStrings ? p + '\0' : p), SqlType.VarChar), true);

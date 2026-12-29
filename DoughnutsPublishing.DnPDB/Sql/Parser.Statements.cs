@@ -4,6 +4,8 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 
 internal sealed partial class Parser
 {
+    private string? TargetSchema() => Try("CURRENT_SCHEMA") ? null : Name();
+
     private Statement ParseStatement()
     {
         var t = Current;
@@ -366,7 +368,7 @@ internal sealed partial class Parser
 
     private bool NullsDistinct()
     {
-        if (!Try("NULLS")) return true;
+        if (!Try("NULLS")) return !_dialect.UniqueNulls;
         var distinct = !Try("NOT");
         Expect("DISTINCT");
         return distinct;
@@ -467,7 +469,7 @@ internal sealed partial class Parser
         {
             var sequence = QualifiedName("a sequence name");
             if (Try("RENAME")) { Extension("RENAME", Previous.Start); Expect("TO"); return new RenameStatement("SEQUENCE", sequence, Name()); }
-            if (Try("SET", "SCHEMA")) return new MoveStatement("SEQUENCE", sequence, Name());
+            if (Try("SET", "SCHEMA")) return new MoveStatement("SEQUENCE", sequence, TargetSchema());
             var given = new HashSet<string>();
             return new AlterSequenceStatement(sequence, ParseSequenceOptions(false, given), given);
         }
@@ -483,7 +485,7 @@ internal sealed partial class Parser
         Expect("TABLE");
         var table = QualifiedName("a table name");
         if (Is("RENAME") && IsAt(1, "TO")) { Extension("RENAME", Current.Start); _i += 2; return new RenameStatement("TABLE", table, Name()); }
-        if (Try("SET", "SCHEMA")) { Extension("SET SCHEMA", Previous.Start); return new MoveStatement("TABLE", table, Name()); }
+        if (Try("SET", "SCHEMA")) { Extension("SET SCHEMA", Previous.Start); return new MoveStatement("TABLE", table, TargetSchema()); }
         return new AlterTableStatement(table, _dialect.Db2Syntax ? Db2AlterActions() : Separated(ParseAlterAction));
     }
 

@@ -73,6 +73,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     private int _slots, _caches;
     private readonly List<string> _views = [];
 
+    private bool Same(string? a, string? b) => _dialect.Names.Equals(a, b);
+
     public bool Strict => strict;
     public Dialect Dialect => _dialect;
     public int Slots => _slots;
@@ -86,7 +88,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     // ---- Names
 
     public T? Find<T>(ObjectName name) where T : class =>
-        (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? root.Catalog.Find(Catalog.DefaultSchema, name.Name)) as T;
+        (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? root.Catalog.Find(_dialect.DefaultSchema, name.Name)) as T;
 
     public TableDef Table(ObjectName name, int position = -1)
     {
@@ -240,7 +242,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         return new Cte_(w.Name, b.Op, Rename(b.Cols, w.Columns, w.Name), NewCache(), -1, ctes);
     }
 
-    private static bool Mentions(QueryBody body, string name)
+    private bool Mentions(QueryBody body, string name)
     {
         return body switch
         {
@@ -252,7 +254,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         bool InQuery(Query q) => Mentions(q.Body, name) || (q.With?.Exists(w => InQuery(w.Query)) ?? false);
         bool InTable(TableRef t) => t switch
         {
-            NamedTable n => n.Name.Schema == null && n.Name.Name == name,
+            NamedTable n => n.Name.Schema == null && Same(n.Name.Name, name),
             DerivedTable d => InQuery(d.Query),
             JoinTable j => InTable(j.L) || InTable(j.R),
             _ => false
@@ -324,7 +326,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             {
                 X x;
                 if (Ordinal(o.E, items.Count) is { } n) x = items[n];
-                else if (o.E is ColumnExpr { Parts: [var name] } && Array.FindAll(cols, c => c.Name == name) is { Length: 1 }) x = items[Array.FindIndex(cols, c => c.Name == name)];
+                else if (o.E is ColumnExpr { Parts: [var name] } && Array.FindAll(cols, c => Same(c.Name, name)) is { Length: 1 }) x = items[Array.FindIndex(cols, c => Same(c.Name, name))];
                 else x = Bind(o.E, scope);
                 if (!s.Distinct) return Key(o, x);
                 var text = x.ToString();
@@ -348,11 +350,11 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         return new Bound_(op, slot, cols);
     }
 
-    private static void CheckNames(List<Source> sources)
+    private void CheckNames(List<Source> sources)
     {
-        var seen = new HashSet<(string?, string)>();
+        var seen = new HashSet<string>(_dialect.Names);
         foreach (var s in sources)
-            if (s.Alias != null && !seen.Add((s.Schema, s.Alias))) throw Err.Make("42712", $"{s.Alias} is in FROM twice. Give one of them another name.");
+            if (s.Alias != null && !seen.Add($"{s.Schema}\0{s.Alias}")) throw Err.Make("42712", $"{s.Alias} is in FROM twice. Give one of them another name.");
     }
 
     private (List<X>, Col[]) Items(SelectBody s, Scope scope)
@@ -372,7 +374,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (scope.Sources.Count == 0) throw Err.Make("42601", "* needs a FROM.", item.Pos);
             if (item.Qualifier == null)
                 foreach (var (name, value) in scope.Merged) Add(name, value, null, item.Pos);
-            var sources = item.Qualifier == null ? scope.Sources : scope.Sources.FindAll(f => f.Alias == item.Qualifier[^1] && (item.Qualifier.Length == 1 || f.Schema == item.Qualifier[0]));
+            var sources = item.Qualifier == null ? scope.Sources : scope.Sources.FindAll(f => Same(f.Alias, item.Qualifier[^1]) && (item.Qualifier.Length == 1 || Same(f.Schema, item.Qualifier[^2])));
             if (sources.Count == 0) throw Err.Make("42P01", $"There is no {string.Join('.', item.Qualifier!)} in FROM.", item.Pos);
             foreach (var f in sources)
                 for (var i = 0; i < f.Cols.Length; i++)
@@ -455,10 +457,10 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                         var column = new ColumnExpr([name]) { Pos = j.Pos };
                         X a = Bind(column, ls), b = Bind(column, rs);
                         on.Add(Compare(BinOp.Eq, a, b, j.Pos));
-                        merged.RemoveAll(m => m.Item1 == name);
+                        merged.RemoveAll(m => Same(m.Item1, name));
                         X value = j.Kind switch { JoinKind.Right => b, JoinKind.Full => new XCoalesce([a, b], SqlType.Common(a.Type, b.Type)!), _ => a };
                         merged.Add((name, value));
-                        foreach (var s in sources) if (Array.Exists(s.Cols, c => c.Name == name)) s.Hidden.Add(name);
+                        foreach (var s in sources) if (Array.Exists(s.Cols, c => Same(c.Name, name))) s.Hidden.Add(name);
                     }
                 }
                 else if (j.On != null)
@@ -485,7 +487,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         {
             for (var w = ctes; w != null; w = w.Next)
             {
-                if (w.Name != n.Name.Name) continue;
+                if (!Same(w.Name, n.Name.Name)) continue;
                 Op op = w.Plan == null ? new WorkScan(slot, w.Cache, w.Marker) : new CteScan(w.Name, w.Plan, slot, w.Cache);
                 return new From(new LeafRel(slot, null, op), [new Source(alias, null, slot, Rename(w.Cols, n.Columns, alias))], []);
             }
@@ -506,7 +508,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             var cols = Rename(Rename(b.Cols, v.Columns, v.Name), n.Columns, alias);
             return new From(new LeafRel(b.Slot, null, b.Op), [new Source(alias, n.Alias == null ? v.Schema : null, b.Slot, cols)], []);
         }
-        if ((n.Name.Schema ?? schema) == Catalog.Information && Information.Find(n.Name.Name) is { } view)
+        if (root.Catalog.IsInformation(n.Name.Schema ?? schema) && Information.Find(n.Name.Name, _dialect) is { } view)
             return new From(new LeafRel(slot, null, new Computed(slot, view.Name, RowsOf(view))), [new Source(alias, n.Alias == null ? Catalog.Information : null, slot, Rename(view.Cols, n.Columns, alias))], []);
         if (_dialect.Views?.Invoke(n.Name.Schema ?? schema, n.Name.Name) is { } own)
             return new From(new LeafRel(slot, null, new Computed(slot, own.Name, RowsOf(own))), [new Source(alias, n.Alias == null ? n.Name.Schema : null, slot, Rename(own.Cols, n.Columns, alias))], []);

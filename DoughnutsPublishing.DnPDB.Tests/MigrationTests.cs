@@ -74,6 +74,7 @@ public class MigrationTests
     [DataRow("Database=")]
     [DataRow("File=")]
     [DataRow("Dialect=DB2;Database=")]
+    [DataRow("Dialect=SQLSERVER;Database=")]
     public async Task Migrate_UpDownAndUp(string kind)
     {
         var text = kind + (kind == "File=" ? Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".db") : Guid.NewGuid().ToString());
@@ -84,7 +85,7 @@ public class MigrationTests
         await db.Database.ExecuteSqlRawAsync("INSERT INTO \"People\"(\"Name\") VALUES ('Bob'), (NULL)");
         db.Database.Migrate();
         Assert.AreEqual("", string.Join(',', db.Database.GetPendingMigrations()));
-        Assert.AreEqual("Ann|30,Bob|18,|18", string.Join(',', db.Database.SqlQueryRaw<string>("SELECT \"FullName\" || '|' || CAST(\"Age\" AS VARCHAR(5)) AS \"Value\" FROM \"People\"").OrderBy(v => v).ToList()));
+        Assert.AreEqual("Ann|30,Bob|18,|18", string.Join(',', db.Database.SqlQueryRaw<string>("SELECT \"FullName\" || '|' || CAST(\"Age\" AS VARCHAR(5)) AS \"Value\" FROM \"People\"").AsEnumerable().Order(StringComparer.Ordinal)));
         await migrator.MigrateAsync("First");
         Assert.AreEqual(2, db.Database.SqlQueryRaw<long>("SELECT COUNT(\"Id\") AS \"Value\" FROM \"People\"").Single());
         await migrator.MigrateAsync("0");

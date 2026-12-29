@@ -38,6 +38,8 @@ internal sealed record CaseExpr(Expr? Operand, List<(Expr When, Expr Then)> Bran
 {
     public override IEnumerable<Expr> Kids => [.. Operand == null ? [] : new[] { Operand }, .. Branches.SelectMany(b => new[] { b.When, b.Then }), .. Else == null ? [] : new[] { Else }];
 }
+/// <summary>COLLATE. Exact compares with regard to case, whatever the dialect does.</summary>
+internal sealed record CollateExpr(Expr E, bool Exact) : Expr { public override IEnumerable<Expr> Kids => [E]; }
 internal sealed record CastExpr(Expr E, SqlType Type) : Expr { public override IEnumerable<Expr> Kids => [E]; }
 internal sealed record ExtractExpr(string Field, Expr E) : Expr { public override IEnumerable<Expr> Kids => [E]; }
 internal sealed record AtZoneExpr(Expr E, Expr? Zone) : Expr { public override IEnumerable<Expr> Kids => Zone == null ? [E] : [E, Zone]; }
@@ -190,7 +192,8 @@ internal sealed record AlterSequenceStatement(ObjectName Name, SequenceOptions O
 internal sealed record CreateSchemaStatement(string Name, bool IfNotExists) : Statement;
 internal sealed record DropStatement(string Kind, ObjectName Name, bool IfExists, bool Cascade) : Statement { public ObjectName? On { get; init; } }
 internal sealed record RenameStatement(string Kind, ObjectName Name, string To) : Statement;
-internal sealed record MoveStatement(string Kind, ObjectName Name, string Schema) : Statement;
+/// <summary>Without a schema, to that of the session.</summary>
+internal sealed record MoveStatement(string Kind, ObjectName Name, string? Schema) : Statement;
 
 internal abstract record AlterAction;
 internal sealed record AddColumn(ColumnSpec Column, bool IfNotExists) : AlterAction;

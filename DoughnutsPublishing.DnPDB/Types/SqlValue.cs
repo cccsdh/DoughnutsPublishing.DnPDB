@@ -32,8 +32,10 @@ internal readonly struct SqlValue
     public static SqlValue Int(long v) => new(Kind.Integer, v);
     public static SqlValue Dbl(double v) => new(Kind.Double, BitConverter.DoubleToInt64Bits(v));
     public static SqlValue Str(string v) => new(Kind.String, 0, v);
-    /// <summary>The same value, which as a string compares as if the shorter of two had blanks at its end. All strings that meet must be alike in this.</summary>
-    public SqlValue Padded() => Kind == Kind.String && _extra == 0 ? new(Kind.String, 0, _ref, 1) : this;
+    /// <summary>How a string compares: as if the shorter of two had blanks at its end, without regard to case, or with regard to it whatever the other says.</summary>
+    public const short Padded = 1, NoCase = 2, Exact = 4;
+    /// <summary>The same value, which as a string compares in another way. All strings that meet must be alike in this, except for <see cref="Exact"/>.</summary>
+    public SqlValue Marked(short how) => Kind == Kind.String && _extra != how ? new(Kind.String, 0, _ref, how) : this;
     public static SqlValue Bytes(byte[] v) => new(Kind.Binary, 0, v);
     public static SqlValue Date(DateOnly v) => new(Kind.Date, v.DayNumber);
     public static SqlValue Time(long ticks) => new(Kind.Time, ticks);
@@ -102,7 +104,7 @@ internal readonly struct SqlValue
         {
             switch (a.Kind)
             {
-                case Kind.String or Kind.Json: return (a._extra | b._extra) == 0 ? string.CompareOrdinal(a.AsString, b.AsString) : ComparePadded(a.AsString, b.AsString);
+                case Kind.String or Kind.Json: return (a._extra | b._extra) == 0 ? string.CompareOrdinal(a.AsString, b.AsString) : CompareMarked(a.AsString, b.AsString, a._extra | b._extra);
                 case Kind.Decimal:
                     if (a._extra == b._extra && a._ref == null && b._ref == null) return a._bits.CompareTo(b._bits);
                     return a.AsDecimal.CompareTo(b.AsDecimal);
@@ -115,6 +117,13 @@ internal readonly struct SqlValue
         if (a.Kind == Kind.Double || b.Kind == Kind.Double) return a.AsDouble.CompareTo(b.AsDouble);
         return a.AsDecimal.CompareTo(b.AsDecimal);
     }
+
+    private static readonly System.Globalization.CompareInfo Culture = System.Globalization.CultureInfo.InvariantCulture.CompareInfo;
+    private const System.Globalization.CompareOptions WithoutCase = System.Globalization.CompareOptions.IgnoreCase | System.Globalization.CompareOptions.IgnoreKanaType | System.Globalization.CompareOptions.IgnoreWidth;
+
+    // Apart, so that comparing without marks stays short
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static int CompareMarked(string a, string b, int how) => (how & (NoCase | Exact)) == NoCase ? Culture.Compare(a.AsSpan().TrimEnd(' '), b.AsSpan().TrimEnd(' '), WithoutCase) : ComparePadded(a, b);
 
     private static int ComparePadded(string a, string b)
     {
@@ -146,6 +155,7 @@ internal readonly struct SqlValue
         switch (Kind)
         {
             case Kind.Null: return 0;
+            case Kind.String when (_extra & (NoCase | Exact)) == NoCase: return Culture.GetHashCode(AsString.AsSpan().TrimEnd(' '), WithoutCase);
             case Kind.String when _extra != 0: return string.GetHashCode(AsString.AsSpan().TrimEnd(' '));
             case Kind.String or Kind.Json: return AsString.GetHashCode();
             case Kind.Integer: return _bits.GetHashCode();

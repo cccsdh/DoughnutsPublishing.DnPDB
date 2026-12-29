@@ -125,8 +125,11 @@ internal sealed partial class Parser
     private string Name(string what = "a name")
     {
         if (!IsName) throw Unexpected(what);
-        return _tokens[_i++].Text;
+        return NameOf(_tokens[_i++]);
     }
+
+    /// <summary>The text of a token that is a name. Words are in upper case only for the grammar, if the dialect keeps the case.</summary>
+    private string NameOf(Token t) => _dialect.KeepsCase && t.Kind == TokenKind.Word ? _sql[t.Start..t.End] : t.Text;
 
     private ObjectName QualifiedName(string what = "a name")
     {
@@ -449,7 +452,7 @@ internal sealed partial class Parser
         Dictionary<string, WindowSpec>? windows = null;
         if (Try("WINDOW"))
         {
-            windows = [];
+            windows = new(_dialect.Names);
             do
             {
                 var name = Name();
@@ -469,13 +472,13 @@ internal sealed partial class Parser
         {
             if (Peek(n).Kind is not (TokenKind.Word or TokenKind.Quoted) || !IsSymbolAt(n + 1, ".")) break;
             if (!IsSymbolAt(n + 2, "*")) continue;
-            var parts = Enumerable.Range(0, n / 2 + 1).Select(k => Peek(k * 2).Text).ToArray();
+            var parts = Enumerable.Range(0, n / 2 + 1).Select(k => NameOf(Peek(k * 2))).ToArray();
             _i += n + 3;
             return new SelectItem(null, null, true, parts, position);
         }
         var e = ParseExpr();
         string? alias = null;
-        if (Try("AS")) alias = Current.Kind == TokenKind.Word ? _tokens[_i++].Text : Name("a column name");
+        if (Try("AS")) alias = Current.Kind == TokenKind.Word ? NameOf(_tokens[_i++]) : Name("a column name");
         else if (IsName) alias = Name();
         return new SelectItem(e, alias, false, null, position);
     }

@@ -32,7 +32,8 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
 
     public IndexDef? PrimaryKey => Array.Find(Indexes, i => i.Primary);
     public int IdentityColumn => Array.FindIndex(Columns, c => c.Identity != null);
-    public int Find(string name) => Array.FindIndex(Columns, c => c.Name == name);
+    public StringComparer Names { get; init; } = StringComparer.Ordinal;
+    public int Find(string name) => Array.FindIndex(Columns, c => Names.Equals(c.Name, name));
     public string FullName => $"{Schema}.{Name}";
 
     public static int ChooseRowId(ColumnDef[] columns, IndexDef[] indexes) =>
@@ -44,7 +45,7 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
     private TableDef(TableDef other)
     {
         (Id, Schema, Name, Columns) = (other.Id, other.Schema, other.Name, other.Columns);
-        (Indexes, Checks, Foreign, RowIdColumn) = (other.Indexes, other.Checks, other.Foreign, other.RowIdColumn);
+        (Indexes, Checks, Foreign, RowIdColumn, Names) = (other.Indexes, other.Checks, other.Foreign, other.RowIdColumn, other.Names);
     }
 }
 
@@ -109,7 +110,7 @@ internal sealed class SequenceState(long next)
 /// <summary>All definitions. Never changed: each DDL statement makes a new one, and plans hold on to the one they were made for.</summary>
 internal sealed class Catalog
 {
-    public const string DefaultSchema = "PUBLIC", Information = "INFORMATION_SCHEMA";
+    public const string Information = "INFORMATION_SCHEMA";
 
     private readonly Dictionary<(string, string), object> _objects;
     public IReadOnlyCollection<string> Schemas { get; }
@@ -124,7 +125,17 @@ internal sealed class Catalog
         NextTableId = nextTableId;
     }
 
-    public static Catalog Empty(Dialect dialect) => new(dialect, [], [DefaultSchema], 0);
+    public static Catalog Empty(Dialect dialect) => new(dialect, new(new NamePairs(dialect.Names)), [dialect.DefaultSchema], 0);
+
+    private sealed class NamePairs(StringComparer names) : IEqualityComparer<(string Schema, string Name)>
+    {
+        public bool Equals((string Schema, string Name) x, (string Schema, string Name) y) => names.Equals(x.Name, y.Name) && names.Equals(x.Schema, y.Schema);
+        public int GetHashCode((string Schema, string Name) x) => HashCode.Combine(names.GetHashCode(x.Schema), names.GetHashCode(x.Name));
+    }
+
+    /// <summary>The name of a schema as it was created; null if there is none.</summary>
+    public string? Schema(string name) => Schemas.FirstOrDefault(s => Dialect.Same(s, name));
+    public bool IsInformation(string schema) => Dialect.Same(schema, Information);
 
     public bool IsEmpty => _objects.Count == 0 && Schemas.Count == 1;
     public object? Find(string schema, string name) => _objects.GetValueOrDefault((schema, name));
@@ -154,15 +165,15 @@ internal sealed class Catalog
     }
 
     public Catalog With(string schema, string name, object definition) =>
-        new(Dialect, new(_objects) { [(schema, name)] = definition }, Schemas, definition is TableDef t ? Math.Max(NextTableId, t.Id + 1) : NextTableId);
+        new(Dialect, new(_objects, _objects.Comparer) { [(schema, name)] = definition }, Schemas, definition is TableDef t ? Math.Max(NextTableId, t.Id + 1) : NextTableId);
 
     public Catalog Without(string schema, string name)
     {
-        var objects = new Dictionary<(string, string), object>(_objects);
+        var objects = new Dictionary<(string, string), object>(_objects, _objects.Comparer);
         objects.Remove((schema, name));
         return new(Dialect, objects, Schemas, NextTableId);
     }
 
     public Catalog WithSchema(string name) => new(Dialect, _objects, [.. Schemas, name], NextTableId);
-    public Catalog WithoutSchema(string name) => new(Dialect, _objects, [.. Schemas.Where(s => s != name)], NextTableId);
+    public Catalog WithoutSchema(string name) => new(Dialect, _objects, [.. Schemas.Where(s => !Dialect.Same(s, name))], NextTableId);
 }

@@ -287,7 +287,7 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
     public Database Database => database;
     public bool Strict => strict;
     public Dialect Dialect => database.Dialect;
-    public string Schema { get; private set; } = Catalog.DefaultSchema;
+    public string Schema { get; private set; } = database.Dialect.DefaultSchema;
     public TimeZoneInfo Zone { get; private set; } = TimeZoneInfo.Local;
     public bool InTransaction => _tx != null;
     public bool Broken => false;
@@ -501,7 +501,8 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
         {
             case "SCHEMA":
                 var name = (string)s.Value!;
-                if (!Current.Catalog.Schemas.Contains(name) && name != Catalog.Information && !Dialect.ImplicitSchemas) throw Err.Make("3F000", $"There is no schema {name}.");
+                if (Current.Catalog.Schema(name) is { } known) name = known;
+                else if (!Current.Catalog.IsInformation(name) && !Dialect.ImplicitSchemas) throw Err.Make("3F000", $"There is no schema {name}.");
                 Schema = name;
                 break;
             case "TIME ZONE":

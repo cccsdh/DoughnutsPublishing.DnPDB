@@ -59,7 +59,7 @@ public sealed class DnpDbConnectionStringBuilder : DbConnectionStringBuilder
         _ => throw new ArgumentException($"{name} is true or false, not '{s}'.")
     };
 
-    private static DnpDialect ToDialect(string s) => Engine.Dialect.Find(s)?.Id ?? throw new ArgumentException($"Dialect is one of {Engine.Dialect.Names}, not '{s}'.");
+    private static DnpDialect ToDialect(string s) => Engine.Dialect.Find(s)?.Id ?? throw new ArgumentException($"Dialect is one of {Engine.Dialect.Known}, not '{s}'.");
 
     private static int ToInt(string name, string s) =>
         int.TryParse(s, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) && n >= -1 ? n : throw new ArgumentException($"{name} is a number of seconds, not '{s}'.");

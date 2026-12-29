@@ -175,7 +175,7 @@ public sealed class DnpDbConnection : DbConnection
     /// <summary>A view of INFORMATION_SCHEMA by its name, such as Tables or Columns. Restrictions compare its first columns.</summary>
     public override DataTable GetSchema(string collectionName, string?[]? restrictionValues)
     {
-        var view = Information.Find(collectionName.ToUpperInvariant()) ?? throw new ArgumentException($"There is no collection {collectionName}.", nameof(collectionName));
+        var view = Information.Find(collectionName.ToUpperInvariant(), Dialect.Iso) ?? throw new ArgumentException($"There is no collection {collectionName}.", nameof(collectionName));
         using var c = CreateCommand();
         c.CommandText = $"SELECT * FROM INFORMATION_SCHEMA.{view.Name}";
         for (var i = 0; i < (restrictionValues?.Length ?? 0); i++)

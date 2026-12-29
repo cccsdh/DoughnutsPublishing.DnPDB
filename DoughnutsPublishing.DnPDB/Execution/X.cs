@@ -269,12 +269,15 @@ internal sealed class XCase : X
 }
 
 /// <summary>A string that compares as if the shorter of two had blanks at its end. Its text is that of the string, since the two are the same.</summary>
-internal sealed class XPadded : X
+internal sealed class XMarked : X
 {
     private readonly X _e;
-    public XPadded(X e) => (_e, Type, Slots, Volatile, HasSubquery) = (e, e.Type, e.Slots, e.Volatile, e.HasSubquery);
-    public override SqlValue Eval(Ctx c) => _e.Eval(c).Padded();
-    public override string ToString() => _e.ToString();
+    private readonly short _how;
+    public XMarked(X e, short how) => (_e, _how, Type, Slots, Volatile, HasSubquery) = (e, how, e.Type, e.Slots, e.Volatile, e.HasSubquery);
+    /// <summary>Whether COLLATE asked for another comparison than the dialect's.</summary>
+    public bool Exact => (_how & SqlValue.Exact) != 0;
+    public override SqlValue Eval(Ctx c) => _e.Eval(c).Marked(_how);
+    public override string ToString() => Exact ? $"{_e} COLLATE exact" : _e.ToString();
 }
 
 /// <summary>CASE with an operand, which is evaluated once and compared with each WHEN; also COALESCE's way of stopping early.</summary>
@@ -305,13 +308,14 @@ internal sealed class XLike : X
     public readonly X E, Pattern;
     private readonly X? _escape;
     private readonly bool _regex;
+    private readonly Dialect _dialect;
     private Compiled? _last;
 
     private sealed record Compiled(string Pattern, string? Escape, Func<string, bool> Test);
 
-    public XLike(X e, X pattern, X? escape, bool regex)
+    public XLike(X e, X pattern, X? escape, bool regex, Dialect dialect)
     {
-        (E, Pattern, _escape, _regex, Type) = (e, pattern, escape, regex, SqlType.Boolean);
+        (E, Pattern, _escape, _regex, _dialect, Type) = (e, pattern, escape, regex, dialect, SqlType.Boolean);
         var all = new[] { e, pattern }.Concat(escape == null ? [] : [escape]).ToList();
         Slots = Union(all);
         Volatile = all.Exists(x => x.Volatile);
@@ -323,7 +327,7 @@ internal sealed class XLike : X
     {
         get
         {
-            if (_regex || Pattern is not XConst { Value.Kind: Kind.String } p || _escape is not (null or XConst { Value.Kind: Kind.String })) return null;
+            if (_regex || _dialect.IgnoresCase || Pattern is not XConst { Value.Kind: Kind.String } p || _escape is not (null or XConst { Value.Kind: Kind.String })) return null;
             var (text, any) = Pieces(p.Value.AsString, (_escape as XConst)?.Value.AsString);
             var n = 0;
             while (n < text.Length && !any[n]) n++;
@@ -345,7 +349,7 @@ internal sealed class XLike : X
             escape = e.AsString;
         }
         var last = _last;
-        if (last == null || last.Pattern != p.AsString || last.Escape != escape) _last = last = new Compiled(p.AsString, escape, _regex ? Regex(p.AsString, escape) : Like(p.AsString, escape));
+        if (last == null || last.Pattern != p.AsString || last.Escape != escape) _last = last = new Compiled(p.AsString, escape, _regex ? Regex(p.AsString, escape) : _dialect.IgnoresCase ? Classes(p.AsString, escape) : Like(p.AsString, escape));
         return SqlValue.Bool(last.Test(v.AsString));
     }
 
@@ -390,6 +394,56 @@ internal sealed class XLike : X
             }
         }
         return (text.ToString(), [.. wild]);
+    }
+
+    // SQL Server's LIKE: without regard to case and to blanks at the end of the string, and with [a-z] and [^a-z]
+    private Func<string, bool> Classes(string pattern, string? escape)
+    {
+        if (escape is { Length: not 1 }) throw Err.Make("22019", "The escape of LIKE must be one character.");
+        var exact = E is XMarked { Exact: true } || Pattern is XMarked { Exact: true };
+        // A pattern of only text and % needs no regular expression
+        if (escape == null && pattern.AsSpan().IndexOfAny('_', '[') < 0 && pattern.Trim('%') is { Length: > 0 } text && !text.Contains('%') && !text.EndsWith(' '))
+        {
+            var how = exact ? StringComparison.Ordinal : StringComparison.InvariantCultureIgnoreCase;
+            var (leading, trailing) = (pattern[0] == '%', pattern[^1] == '%');
+            if (leading && trailing) return s => s.Contains(text, how);
+            if (trailing) return s => s.StartsWith(text, how);
+            if (leading) return s => s.TrimEnd(' ').EndsWith(text, how);
+            return s => s.TrimEnd(' ').Equals(text, how);
+        }
+        var regex = new System.Text.StringBuilder("^");
+        for (var i = 0; i < pattern.Length; i++)
+        {
+            var c = pattern[i];
+            if (escape != null && c == escape[0] && i + 1 < pattern.Length) regex.Append(Escaped(pattern[++i]));
+            else if (c == '%') regex.Append(".*");
+            else if (c == '_') regex.Append('.');
+            else if (c != '[') regex.Append(Escaped(c));
+            else
+            {
+                var close = pattern.IndexOf(']', i + 1);
+                // Without an end it matches nothing, and neither does an empty one
+                if (close <= i + 1) return _ => false;
+                var not = pattern[i + 1] == '^' && close > i + 2;
+                var inside = pattern[(i + (not ? 2 : 1))..close];
+                regex.Append(not ? "[^" : "[");
+                for (var k = 0; k < inside.Length; k++)
+                {
+                    if (k > 0 && k + 1 < inside.Length && inside[k] == '-') regex.Append('-');
+                    else regex.Append($"\\u{(int)inside[k]:x4}");
+                }
+                regex.Append(']');
+                i = close;
+            }
+        }
+        var r = Expression(regex + " *\\z", exact ? "s" : "si");
+        return s =>
+        {
+            try { return r.IsMatch(s); }
+            catch (RegexMatchTimeoutException) { throw Err.Make("2201B", "The pattern of LIKE takes too long."); }
+        };
+
+        static string Escaped(char c) => $"\\u{(int)c:x4}";
     }
 
     private static Func<string, bool> Like(string pattern, string? escape)

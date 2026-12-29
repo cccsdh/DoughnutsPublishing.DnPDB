@@ -594,7 +594,7 @@ internal sealed class Store : IDisposable
     private static void WriteRoot(BinaryWriter w, Root root)
     {
         var catalog = root.Catalog;
-        Many(w, [.. catalog.Schemas.Where(s => s != Catalog.DefaultSchema)], w.Write);
+        Many(w, [.. catalog.Schemas.Where(s => s != catalog.Dialect.DefaultSchema)], w.Write);
         Many(w, [.. catalog.Sequences], s =>
         {
             w.Write(s.Schema);
@@ -668,6 +668,7 @@ internal sealed class Store : IDisposable
                 Identity = r.ReadBoolean() ? new IdentityDef(r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadBoolean(), r.ReadBoolean()) : null
             }))
             {
+                Names = dialect.Names,
                 Indexes = Many(r, () => new IndexDef(r.ReadString(), Many(r, r.Read7BitEncodedInt), r.ReadBoolean()) { Constraint = r.ReadBoolean(), Primary = r.ReadBoolean(), NullsDistinct = r.ReadBoolean() }),
                 Checks = Many(r, () => new CheckDef(r.ReadString(), r.ReadString())),
                 Foreign = Many(r, () => new ForeignDef(r.ReadString(), Many(r, r.Read7BitEncodedInt), r.Read7BitEncodedInt(), Many(r, r.Read7BitEncodedInt), (RefAction)r.ReadByte(), (RefAction)r.ReadByte()))

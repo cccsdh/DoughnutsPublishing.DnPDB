@@ -8,7 +8,9 @@ namespace DoughnutsPublishing.DnPDB
         /// <summary>ISO SQL only.</summary>
         Iso,
         /// <summary>IBM Db2 for Linux, UNIX and Windows.</summary>
-        Db2
+        Db2,
+        /// <summary>Microsoft SQL Server.</summary>
+        SqlServer
     }
 }
 
@@ -24,11 +26,16 @@ namespace DoughnutsPublishing.DnPDB.Engine
 
         public static readonly Dialect Db2 = new(DnpDialect.Db2, "DB2")
         {
-            Db2Syntax = true, NullsHigh = true, PadsStrings = true, ConvertsImplicitly = true, TruncatesDecimals = true, DecimalDurations = true, ImplicitSchemas = true, ReadsText = Db2Text.Read, WritesText = Db2Text.Write,
+            Db2Syntax = true, NullsHigh = true, Strings = SqlValue.Padded, ConvertsImplicitly = true, TruncatesDecimals = true, DecimalDurations = true, ImplicitSchemas = true, ReadsText = Db2Text.Read, WritesText = Db2Text.Write,
             UniqueNulls = true, DropsReferences = true, IdentityStays = true, WholeAggregates = true, RemembersNumbers = true, Functions = Db2Functions.Bind, Views = Db2Catalog.Find
         };
 
-        private static readonly Dialect[] All = [Iso, Db2];
+        public static readonly Dialect SqlServer = new(DnpDialect.SqlServer, "SQLSERVER")
+        {
+            TSql = true, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "dbo", Strings = SqlValue.Padded | SqlValue.NoCase, ConvertsImplicitly = true, UniqueNulls = true, WholeAggregates = true, RemembersNumbers = true
+        };
+
+        private static readonly Dialect[] All = [Iso, Db2, SqlServer];
 
         private Dialect(DnpDialect id, string name) => (Id, Name) = (id, name);
 
@@ -39,13 +46,27 @@ namespace DoughnutsPublishing.DnPDB.Engine
 
         /// <summary>Special registers, labeled durations, isolation clauses, storage clauses and the like.</summary>
         public bool Db2Syntax { get; private init; }
+        /// <summary>Names in brackets, TOP, statements without semicolons, batches with variables and the like.</summary>
+        public bool TSql { get; private init; }
+
+        // ---- Names
+
+        /// <summary>How names compare. If they do without regard to case, a name that is not quoted keeps the case it was written in; otherwise it gets upper case.</summary>
+        public StringComparer Names { get; private init; } = StringComparer.Ordinal;
+        public bool KeepsCase => Names != StringComparer.Ordinal;
+        public bool Same(string? a, string? b) => Names.Equals(a, b);
+        /// <summary>The schema of names without one.</summary>
+        public string DefaultSchema { get; private init; } = "PUBLIC";
 
         // ---- Behaviour
 
         /// <summary>Whether NULL sorts above all values, rather than below.</summary>
         public bool NullsHigh { get; private init; }
+        /// <summary>How strings compare, as in <see cref="SqlValue.Marked"/>.</summary>
+        public short Strings { get; private init; }
         /// <summary>Whether strings compare as if the shorter one had blanks at its end.</summary>
-        public bool PadsStrings { get; private init; }
+        public bool PadsStrings => Strings != 0;
+        public bool IgnoresCase => (Strings & SqlValue.NoCase) != 0;
         /// <summary>Whether strings become numbers, dates and times, and the other way round, without a CAST.</summary>
         public bool ConvertsImplicitly { get; private init; }
         /// <summary>Whether decimals that do not fit are cut off, rather than rounded.</summary>
@@ -77,14 +98,14 @@ namespace DoughnutsPublishing.DnPDB.Engine
 
         public static Dialect Of(DnpDialect id) => Array.Find(All, d => d.Id == id) ?? throw new ArgumentOutOfRangeException(nameof(id), id, "Unknown dialect.");
         public static Dialect? Find(string name) => Array.Find(All, d => d.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-        public static string Names => string.Join(", ", All.Select(d => d.Name));
+        public static string Known => string.Join(", ", All.Select(d => d.Name));
 
-        public SqlValue String(string text) => PadsStrings ? SqlValue.Str(text).Padded() : SqlValue.Str(text);
+        public SqlValue String(string text) => SqlValue.Str(text).Marked(Strings);
 
         /// <summary>Marks the strings of a row that comes from a file, so that they compare as the dialect wants.</summary>
         public SqlValue[] Own(SqlValue[] row)
         {
-            if (PadsStrings) for (var i = 0; i < row.Length; i++) row[i] = row[i].Padded();
+            if (PadsStrings) for (var i = 0; i < row.Length; i++) row[i] = row[i].Marked(Strings);
             return row;
         }
 

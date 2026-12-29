@@ -4,7 +4,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 /// knows no indexes, and constraint names here are only unique within a table.</summary>
 internal sealed record Information(string Name, Col[] Cols, Func<Ctx, IEnumerable<SqlValue[]>> Rows)
 {
-    public static Information? Find(string name) => Array.Find(All, v => v.Name == name);
+    public static Information? Find(string name, Dialect dialect) => Array.Find(All, v => dialect.Same(v.Name, name));
 
     public static SqlValue S(string? s) => s == null ? SqlValue.Null : SqlValue.Str(s);
     public static SqlValue N(long? n) => n is { } v ? SqlValue.Int(v) : SqlValue.Null;
@@ -21,7 +21,7 @@ internal sealed record Information(string Name, Col[] Cols, Func<Ctx, IEnumerabl
         View("TABLES", "TABLE_CATALOG TABLE_SCHEMA TABLE_NAME TABLE_TYPE IS_INSERTABLE_INTO", (c, db) =>
             c.Root.Catalog.Tables.Select(t => new[] { db, S(t.Schema), S(t.Name), S("BASE TABLE"), S("YES") })
                 .Concat(c.Root.Catalog.Views.Select(v => new[] { db, S(v.Schema), S(v.Name), S("VIEW"), S("NO") }))
-                .Concat(All!.Select(v => new[] { db, S(Catalog.Information), S(v.Name), S("VIEW"), S("NO") }))),
+                .Concat((c.Root.Catalog.Dialect.TSql ? [] : All!).Select(v => new[] { db, S(Catalog.Information), S(v.Name), S("VIEW"), S("NO") }))),
         View("VIEWS", "TABLE_CATALOG TABLE_SCHEMA TABLE_NAME VIEW_DEFINITION CHECK_OPTION IS_UPDATABLE", (c, db) =>
             c.Root.Catalog.Views.Select(v => new[] { db, S(v.Schema), S(v.Name), S(v.Sql), S("NONE"), S("NO") })),
         View("COLUMNS", "TABLE_CATALOG TABLE_SCHEMA TABLE_NAME COLUMN_NAME ORDINAL_POSITION# COLUMN_DEFAULT IS_NULLABLE DATA_TYPE CHARACTER_MAXIMUM_LENGTH# NUMERIC_PRECISION# NUMERIC_SCALE# DATETIME_PRECISION# INTERVAL_TYPE " +

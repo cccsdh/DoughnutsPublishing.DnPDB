@@ -7,7 +7,7 @@ namespace DoughnutsPublishing.DnPDB.EntityFrameworkCore.Migrations;
 public sealed class DnpHistoryRepository(HistoryRepositoryDependencies dependencies) : HistoryRepository(dependencies)
 {
     protected override string ExistsSql => $"""
-        SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = {Literal(TableName)} AND TABLE_SCHEMA = {Literal(TableSchema ?? "PUBLIC")}
+        SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = {Literal(TableName)} AND TABLE_SCHEMA = {(TableSchema == null ? "CURRENT_SCHEMA" : Literal(TableSchema))}
         """;
 
     private string Literal(string s) => Dependencies.TypeMappingSource.GetMapping(typeof(string)).GenerateSqlLiteral(s);

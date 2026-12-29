@@ -163,6 +163,7 @@ internal sealed partial class Parser
             return new NegateExpr(e) { Pos = position };
         }
         var result = ParsePrimary();
+        if (_dialect.TSql) while (Try("COLLATE")) result = new CollateExpr(result, IsExact(Name("a collation"), Previous.Start)) { Pos = position };
         while (Is("AT") && (IsAt(1, "TIME") || IsAt(1, "LOCAL")))
         {
             _i++;
@@ -341,12 +342,12 @@ internal sealed partial class Parser
     {
         var first = _tokens[_i++];
         if (first.Kind == TokenKind.Word && IsSymbol("(")) return ParseCall(first);
-        var parts = new List<string> { first.Text };
+        var parts = new List<string> { NameOf(first) };
         while (IsSymbol(".") && parts.Count < 3)
         {
             _i++;
             if (Current.Kind is not (TokenKind.Word or TokenKind.Quoted)) throw Unexpected("a column name");
-            parts.Add(_tokens[_i++].Text);
+            parts.Add(NameOf(_tokens[_i++]));
         }
         // SYSIBM.LENGTH(x)
         if (_dialect.Db2Syntax && parts is ["SYSIBM" or "SYSFUN", _] && IsSymbol("(")) return ParseCall(Previous);

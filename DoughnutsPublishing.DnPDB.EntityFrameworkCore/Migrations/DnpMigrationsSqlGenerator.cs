@@ -134,10 +134,10 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
 
     private void Move(string kind, string name, string? schema, string? newName, string? newSchema, MigrationCommandListBuilder builder)
     {
-        // Without a schema, the model means PUBLIC
-        if ((newSchema ?? "PUBLIC") != (schema ?? "PUBLIC"))
+        // Without a schema, the model means the one of the connection
+        if (newSchema != schema)
         {
-            builder.Append($"ALTER {kind} ").Append(Quote(name, schema)).Append(" SET SCHEMA ").Append(Quote(newSchema ?? "PUBLIC"));
+            builder.Append($"ALTER {kind} ").Append(Quote(name, schema)).Append(" SET SCHEMA ").Append(newSchema == null ? "CURRENT_SCHEMA" : Quote(newSchema));
             End(builder);
         }
         if (newName == null || newName == name) return;
