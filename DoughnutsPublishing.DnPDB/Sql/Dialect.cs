@@ -32,7 +32,7 @@ namespace DoughnutsPublishing.DnPDB.Engine
 
         public static readonly Dialect SqlServer = new(DnpDialect.SqlServer, "SQLSERVER")
         {
-            TSql = true, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "dbo", Strings = SqlValue.Padded | SqlValue.NoCase, ConvertsImplicitly = true, UniqueNulls = true, WholeAggregates = true, RemembersNumbers = true
+            TSql = true, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "dbo", Strings = SqlValue.Padded | SqlValue.NoCase | SqlValue.Guids, Functions = SqlServerFunctions.Bind, ConvertsImplicitly = true, UniqueNulls = true, WholeAggregates = true, RemembersNumbers = true
         };
 
         private static readonly Dialect[] All = [Iso, Db2, SqlServer];

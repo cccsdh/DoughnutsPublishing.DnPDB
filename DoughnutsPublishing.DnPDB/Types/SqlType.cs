@@ -8,6 +8,26 @@ internal enum SqlTypeCode : byte
 
 internal enum IntervalField : byte { Year, Month, Day, Hour, Minute, Second }
 
+/// <summary>Types of other databases that are kept like one of ISO SQL, but look, convert or round differently.</summary>
+internal enum Variant : byte
+{
+    None,
+    /// <summary>NCHAR and NVARCHAR, whose characters count as two bytes.</summary>
+    National,
+    /// <summary>A BOOLEAN that is written 1 and 0.</summary>
+    Bit,
+    /// <summary>A TINYINT from 0 to 255.</summary>
+    Byte,
+    Money, SmallMoney,
+    /// <summary>A TIMESTAMP in steps of 1/300 second.</summary>
+    DateTime,
+    /// <summary>A TIMESTAMP in steps of a minute.</summary>
+    SmallDateTime,
+    RowVersion,
+    /// <summary>Text that a query made with FOR JSON, and that another takes in as it is.</summary>
+    Json
+}
+
 /// <summary>
 /// A declared or derived type. <c>Length</c> is the length of strings, the precision of numbers and the digits of an interval's
 /// leading field, or -1 without a limit. <c>Scale</c> is the number of decimals, also of seconds.
@@ -15,6 +35,8 @@ internal enum IntervalField : byte { Year, Month, Day, Hour, Minute, Second }
 internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0, IntervalField From = default, IntervalField To = default)
 {
     public const int MaxPrecision = 28;
+
+    public Variant Variant { get; init; }
 
     public static readonly SqlType
         Null = new(SqlTypeCode.Null), Boolean = new(SqlTypeCode.Boolean), TinyInt = new(SqlTypeCode.TinyInt), SmallInt = new(SqlTypeCode.SmallInt),
@@ -70,7 +92,9 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
         _ => Code.ToString().ToUpperInvariant()
     };
 
-    public override string ToString() => Code switch
+    public override string ToString() => Variant is not (Variant.None or Variant.National or Variant.Json) ? Variant switch { Variant.Byte => "TINYINT", _ => Variant.ToString().ToUpperInvariant() } : (Variant == Variant.None ? "" : "N") + Plain;
+
+    private string Plain => Code switch
     {
         SqlTypeCode.Numeric when Length >= 0 => $"NUMERIC({Length},{Scale})",
         SqlTypeCode.Char => $"CHAR({Length})",

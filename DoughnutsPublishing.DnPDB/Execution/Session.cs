@@ -178,7 +178,7 @@ internal sealed class Database(string name, Store? store, Root root)
 
     public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict)
     {
-        var key = new PlanKey(s, schema + "\0" + string.Create(types.Length, types, (span, t) => { for (var i = 0; i < span.Length; i++) span[i] = (char)('A' + (int)t[i].Code); }));
+        var key = new PlanKey(s, schema + "\0" + string.Create(types.Length, types, (span, t) => { for (var i = 0; i < span.Length; i++) span[i] = (char)('A' + (int)t[i].Code + ((int)t[i].Variant << 8)); }));
         if (_plans.TryGetValue(key, out var known) && known.Fits(root)) return known;
         var plan = Plan.Make(s, root, schema, types, strict);
         if (_plans.Count > 2000) _plans.Clear();
@@ -222,6 +222,11 @@ internal sealed class Plan
                 return new Plan { Query = bound.Op, Slot = bound.Slot, Cols = bound.Cols, Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _sizes = [.. b.Sizes] };
             }
             var (change, _) = b.Change(s);
+            if (change.Output is { Cols.Length: > 0 })
+            {
+                var shown = b.Shown(change);
+                return new Plan { Query = shown.Op, Slot = shown.Slot, Cols = shown.Cols, Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _sizes = [.. b.Sizes] };
+            }
             return new Plan { Change = change, Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _sizes = [.. b.Sizes] };
         }
         catch (InsufficientExecutionStackException) { throw Err.Make("54001", "The statement is nested too deeply."); }
@@ -279,6 +284,8 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
     private Tx? _tx;
     /// <summary>The numbers that this session took last, from an identity column and from sequences, for dialects that ask for them.</summary>
     public long? LastIdentity;
+    /// <summary>The table that takes values for its identity column, for SET IDENTITY_INSERT.</summary>
+    public int IdentityInsert = -1;
     public readonly Dictionary<(string Schema, string Name), long> LastNumbers = [];
     private bool _locked;
     private IsolationLevel _level = IsolationLevel.ReadCommitted;
@@ -465,7 +472,7 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
                 {
                     var rows = new List<SqlValue[]>();
                     using (var e = Rows(plan, c)) while (e.MoveNext()) rows.Add(e.Current);
-                    result = new StatementResult(-1, plan.Cols, rows.GetEnumerator());
+                    result = new StatementResult(s is ChangeStatement ? rows.Count : -1, plan.Cols, rows.GetEnumerator());
                 }
             }
             else
@@ -508,6 +515,14 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
             case "TIME ZONE":
                 Zone = s.Value is SqlValue v ? v.Kind == Kind.IntervalDT ? Fixed((int)(v.Bits / TimeSpan.TicksPerMinute)) : Binder.Zone(v.AsString) : TimeZoneInfo.Local;
                 break;
+            case "IDENTITY_INSERT":
+                var (table, on) = ((ObjectName, bool))s.Value!;
+                if ((Current.Catalog.Find(table.Schema ?? Schema, table.Name) ?? Current.Catalog.Find(Dialect.DefaultSchema, table.Name)) is not TableDef def) throw Binder.NoTable(Current.Catalog, table);
+                if (def.IdentityColumn < 0) throw Err.Make("42809", $"Table {def.Name} has no identity column.");
+                if (on && IdentityInsert >= 0 && IdentityInsert != def.Id && Current.Catalog.Tables.FirstOrDefault(t => t.Id == IdentityInsert) is { } busy) throw Err.Make("55000", $"IDENTITY_INSERT is ON for table {busy.Name} already.");
+                IdentityInsert = on ? def.Id : IdentityInsert == def.Id ? -1 : IdentityInsert;
+                break;
+            case "NOCOUNT" or "XACT_ABORT": break;
             case "ISOLATION": _level = s.Value as IsolationLevel? ?? _level; break;
             case "TRANSACTION":
                 if (_tx is { Work: null, Snapshot: null } && s.Value is IsolationLevel level) _tx.Level = level;

@@ -41,6 +41,8 @@ internal sealed record CaseExpr(Expr? Operand, List<(Expr When, Expr Then)> Bran
 /// <summary>COLLATE. Exact compares with regard to case, whatever the dialect does.</summary>
 internal sealed record CollateExpr(Expr E, bool Exact) : Expr { public override IEnumerable<Expr> Kids => [E]; }
 internal sealed record CastExpr(Expr E, SqlType Type) : Expr { public override IEnumerable<Expr> Kids => [E]; }
+/// <summary>CONVERT with a style, and TRY_CAST, TRY_CONVERT and TRY_PARSE, which give NULL for what cannot be converted.</summary>
+internal sealed record ConvertExpr(Expr E, SqlType Type, Expr? Style, bool Try) : Expr { public override IEnumerable<Expr> Kids => Style == null ? [E] : [E, Style]; }
 internal sealed record ExtractExpr(string Field, Expr E) : Expr { public override IEnumerable<Expr> Kids => [E]; }
 internal sealed record AtZoneExpr(Expr E, Expr? Zone) : Expr { public override IEnumerable<Expr> Kids => Zone == null ? [E] : [E, Zone]; }
 /// <summary>(a - b) DAY TO SECOND</summary>
@@ -90,7 +92,11 @@ internal sealed record Query(QueryBody Body)
     public Expr? Fetch { get; init; }
     public bool FetchPercent { get; init; }
     public bool WithTies { get; init; }
+    /// <summary>FOR JSON and FOR XML: all rows as one text.</summary>
+    public ForClause? For { get; init; }
 }
+
+internal sealed record ForClause(string Kind, string? Row, string? Root, bool Nulls, bool Wrapper);
 
 internal sealed record Cte(string Name, List<string>? Columns, Query Query);
 
@@ -109,7 +115,12 @@ internal sealed record SelectBody : QueryBody
     public List<List<Expr>>? GroupBy { get; init; }
     public Expr? Having { get; init; }
     public Dictionary<string, WindowSpec>? Windows { get; init; }
+    public TopClause? Top { get; init; }
+    /// <summary>The table to make, for SELECT INTO.</summary>
+    public ObjectName? Into { get; init; }
 }
+
+internal sealed record TopClause(Expr Count, bool Percent, bool Ties);
 
 /// <summary>An expression, or with <c>Star</c> all columns, of one table if <c>Qualifier</c> is given.</summary>
 internal sealed record SelectItem(Expr? E, string? Alias, bool Star, string[]? Qualifier, int Pos);
@@ -119,6 +130,10 @@ internal sealed record NamedTable(ObjectName Name, string? Alias, List<string>? 
 internal sealed record DerivedTable(Query Query, bool Lateral, string? Alias, List<string>? Columns) : TableRef;
 internal enum JoinKind : byte { Inner, Left, Right, Full }
 internal sealed record JoinTable(JoinKind Kind, TableRef L, TableRef R, Expr? On, List<string>? Using, bool Natural) : TableRef;
+/// <summary>A function that gives rows. With names columns, their types, and where they are in the JSON.</summary>
+internal sealed record FunctionTable(string Name, List<Expr> Args, List<(string Name, SqlType Type, string? Path, bool Json)>? With, string? Alias, List<string>? Columns) : TableRef;
+internal sealed record PivotTable(TableRef Source, FunctionExpr Call, ColumnExpr For, List<string> Values, string Alias) : TableRef;
+internal sealed record UnpivotTable(TableRef Source, string Value, string For, List<string> Columns, string Alias) : TableRef;
 internal enum DeltaKind : byte { Final, New, Old }
 internal sealed record DeltaTable(DeltaKind Kind, Statement Change, string? Alias, List<string>? Columns) : TableRef;
 
@@ -134,14 +149,36 @@ internal abstract record Statement
 internal sealed record QueryStatement(Query Query) : Statement;
 /// <summary>Accepted, but without an effect here, such as GRANT in some dialects.</summary>
 internal sealed record NoStatement : Statement;
+/// <summary>Definitions that stand in one statement.</summary>
+internal sealed record SeveralStatement(List<Statement> Parts) : Statement;
 internal sealed record ExplainStatement(Statement Inner) : Statement;
-internal sealed record InsertStatement(ObjectName Table, List<string>? Columns, Query? Source, bool? OverridingSystem) : Statement { public int Pos { get; init; } = -1; }
-internal sealed record Assignment(List<string> Columns, Expr Value, int Pos);
-internal sealed record UpdateStatement(ObjectName Table, string? Alias, List<Assignment> Set, Expr? Where) : Statement { public int Pos { get; init; } = -1; }
-internal sealed record DeleteStatement(ObjectName Table, string? Alias, Expr? Where) : Statement { public int Pos { get; init; } = -1; }
-internal sealed record MergeStatement(ObjectName Table, string? Alias, TableRef Source, Expr On, List<MergeClause> Clauses) : Statement { public int Pos { get; init; } = -1; }
+
+/// <summary>INSERT, UPDATE, DELETE and MERGE, with what SQL Server adds to them.</summary>
+internal abstract record ChangeStatement : Statement
+{
+    public int Pos { get; init; } = -1;
+    public List<Cte>? With { get; init; }
+    public TopClause? Top { get; init; }
+    /// <summary>UPDATE ... FROM and DELETE ... FROM.</summary>
+    public List<TableRef>? From { get; init; }
+    public OutputClause? Output { get; init; }
+    public OutputClause? OutputInto { get; init; }
+}
+internal sealed record OutputClause(List<SelectItem> Items, ObjectName? Into, List<string>? Columns);
+internal sealed record InsertStatement(ObjectName Table, List<string>? Columns, Query? Source, bool? OverridingSystem) : ChangeStatement;
+/// <summary>With an operator, the value is one side of it and the column the other, as in a += 1.</summary>
+internal sealed record Assignment(List<string> Columns, Expr Value, int Pos) { public string? Op { get; init; } }
+/// <summary>An expression that is bound already.</summary>
+internal sealed record BoundExpr(X X) : Expr;
+internal sealed record UpdateStatement(ObjectName Table, string? Alias, List<Assignment> Set, Expr? Where) : ChangeStatement;
+internal sealed record DeleteStatement(ObjectName Table, string? Alias, Expr? Where) : ChangeStatement;
+internal sealed record MergeStatement(ObjectName Table, string? Alias, TableRef Source, Expr On, List<MergeClause> Clauses) : ChangeStatement;
 /// <summary>Set updates, neither deletes, and Values inserts.</summary>
-internal sealed record MergeClause(bool Matched, Expr? Condition, List<Assignment>? Set, List<string>? Columns, List<Expr>? Values);
+internal sealed record MergeClause(bool Matched, Expr? Condition, List<Assignment>? Set, List<string>? Columns, List<Expr>? Values)
+{
+    /// <summary>For rows of the target that no row of the source matches.</summary>
+    public bool BySource { get; init; }
+}
 internal sealed record TruncateStatement(ObjectName Table, bool RestartIdentity) : Statement;
 
 internal sealed record SequenceOptions
@@ -154,6 +191,8 @@ internal sealed record SequenceOptions
     public bool Cycle { get; init; }
     public bool Restart { get; init; }
     public long? RestartWith { get; init; }
+    /// <summary>Whether the numbers go over the whole range of the type, and start at its end if no start is given.</summary>
+    public bool Full { get; init; }
 }
 
 /// <summary>An expression kept with the text it came from, because the catalog stores the text.</summary>
@@ -163,6 +202,9 @@ internal sealed record ColumnSpec(string Name, SqlType Type)
 {
     public bool NotNull { get; init; }
     public SourceExpr? Default { get; init; }
+    public string? DefaultName { get; init; }
+    /// <summary>Whether rows that exist get the default even if the column can be NULL.</summary>
+    public bool WithValues { get; init; }
     public SourceExpr? Generated { get; init; }
     public SequenceOptions? Identity { get; init; }
     public bool IdentityAlways { get; init; }
@@ -173,6 +215,8 @@ internal enum RefAction : byte { NoAction, Restrict, Cascade, SetNull, SetDefaul
 internal abstract record ConstraintSpec { public string? Name { get; set; } }
 internal sealed record KeySpec(bool Primary, List<string> Columns, bool NullsDistinct) : ConstraintSpec;
 internal sealed record CheckSpec(SourceExpr Condition) : ConstraintSpec;
+/// <summary>An index that is defined with its table.</summary>
+internal sealed record IndexSpec(List<string> Columns, bool Unique, SourceExpr? Filter, bool ExcludeNulls) : ConstraintSpec;
 internal sealed record ForeignSpec(List<string> Columns, ObjectName Target, List<string>? TargetColumns, RefAction OnDelete, RefAction OnUpdate) : ConstraintSpec;
 
 internal sealed record CreateTableStatement(ObjectName Name, List<ColumnSpec> Columns, List<ConstraintSpec> Constraints, bool IfNotExists) : Statement
@@ -181,11 +225,15 @@ internal sealed record CreateTableStatement(ObjectName Name, List<ColumnSpec> Co
     public List<string>? AsColumns { get; init; }
     public bool WithData { get; init; }
 }
-internal sealed record CreateViewStatement(ObjectName Name, List<string>? Columns, Query Query, string Sql, bool Replace) : Statement;
+internal sealed record CreateViewStatement(ObjectName Name, List<string>? Columns, Query Query, string Sql, bool Replace) : Statement
+{
+    public bool MustExist { get; init; }
+}
 internal sealed record CreateIndexStatement(string Name, ObjectName Table, List<string> Columns, bool Unique, bool IfNotExists) : Statement
 {
     /// <summary>Whether rows with NULL are left out of the check that values are unique.</summary>
     public bool ExcludeNulls { get; init; }
+    public SourceExpr? Filter { get; init; }
 }
 internal sealed record CreateSequenceStatement(ObjectName Name, SequenceOptions Options, bool IfNotExists) : Statement;
 internal sealed record AlterSequenceStatement(ObjectName Name, SequenceOptions Options, HashSet<string> Given) : Statement;
@@ -198,15 +246,20 @@ internal sealed record MoveStatement(string Kind, ObjectName Name, string? Schem
 internal abstract record AlterAction;
 internal sealed record AddColumn(ColumnSpec Column, bool IfNotExists) : AlterAction;
 internal sealed record DropColumn(string Name, bool IfExists, bool Cascade) : AlterAction;
-internal sealed record AddConstraint(ConstraintSpec Constraint) : AlterAction;
+internal sealed record AddConstraint(ConstraintSpec Constraint) : AlterAction { public bool NoCheck { get; init; } }
+/// <summary>Switches checks and foreign keys on or off; all of the table without names.</summary>
+internal sealed record EnableConstraints(List<string>? Names, bool On, bool Check) : AlterAction;
 /// <summary>Without a name, the primary key.</summary>
 internal sealed record DropConstraint(string? Name, bool IfExists, bool Cascade) : AlterAction;
 internal sealed record RenameColumn(string From, string To) : AlterAction;
-internal enum ColumnChange : byte { Type, SetDefault, DropDefault, SetNotNull, DropNotNull, DropIdentity, AddIdentity, RestartIdentity, DropExpression }
+internal enum ColumnChange : byte { Type, SetDefault, DropDefault, SetNotNull, DropNotNull, DropIdentity, AddIdentity, RestartIdentity, DropExpression, Reseed }
 internal sealed record AlterColumn(string Name, ColumnChange Change) : AlterAction
 {
     public SqlType? Type { get; init; }
     public SourceExpr? Default { get; init; }
+    public string? ConstraintName { get; init; }
+    /// <summary>What a change of the type says about NULL.</summary>
+    public bool? Nullable { get; init; }
     public SequenceOptions? Identity { get; init; }
     public bool Always { get; init; }
 }

@@ -15,7 +15,13 @@ if (folder == "-")
 {
     using var db = open(databases[0]);
     db.Reset();
-    foreach (var sql in Console.In.ReadToEnd().Replace("\r", "").Split("\n\n", StringSplitOptions.RemoveEmptyEntries)) Console.WriteLine($"{sql.Trim('\n')}\n--> {db.Run(sql.Trim('\n')).Replace("rows\n", "").Replace("\n", "\n--> ")}\n");
+    foreach (var block in Console.In.ReadToEnd().Replace("\r", "").Split("\n\n", StringSplitOptions.RemoveEmptyEntries))
+    {
+        var sql = block.Trim('\n');
+        // A title begins with an empty database
+        if (sql.StartsWith("## ")) { db.Reset(); Console.WriteLine(sql.Split('\n')[0]); sql = sql[(sql.IndexOf('\n') + 1)..]; }
+        Console.WriteLine($"{sql}\n--> {db.Run(sql).Replace("rows\n", "").Replace("\n", "\n--> ")}\n");
+    }
     return 0;
 }
 

@@ -36,12 +36,12 @@ internal sealed partial class Parser
             var statements = new List<Statement>();
             while (true)
             {
-                while (p.TrySymbol(";")) { }
+                while (p.TrySymbol(";") || dialect.TSql && p.TrySymbol("GO")) { }
                 if (p.Current.Kind == TokenKind.End) break;
                 p._writes = false;
                 var start = p.Current.Start;
                 var s = p.ParseStatement();
-                if (p.Current.Kind != TokenKind.End && !p.IsSymbol(";")) throw p.Unexpected();
+                if (p.Current.Kind != TokenKind.End && !p.IsSymbol(";") && !(dialect.TSql && p.StartsTSqlStatement)) throw p.Unexpected();
                 statements.Add(s with { Writes = p._writes, Text = sql[start..p.Previous.End] });
             }
             return new Script(sql, statements, p._parameters);
@@ -120,7 +120,10 @@ internal sealed partial class Parser
         if (_strict) throw Err.Make("0A000", $"{what} is not ISO SQL, and Strict=true allows nothing else.", position);
     }
 
-    private bool IsName => Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !Reserved.Contains(Current.Text) && !(_dialect.Db2Syntax && StartsDb2Clause);
+    private bool IsReserved(string word) => (_dialect.TSql ? TSqlReserved : Reserved).Contains(word);
+    private bool IsName => Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !IsReserved(Current.Text) && !(_dialect.Db2Syntax && StartsDb2Clause);
+    /// <summary>Whether an alias without AS follows.</summary>
+    private bool IsAlias => IsName && !(_dialect.TSql && StartsTSqlClause);
 
     private string Name(string what = "a name")
     {
@@ -133,6 +136,7 @@ internal sealed partial class Parser
 
     private ObjectName QualifiedName(string what = "a name")
     {
+        if (_dialect.TSql) return TSqlName(what);
         var first = Name(what);
         if (!TrySymbol(".")) return new ObjectName(null, first);
         // After a dot, Db2 has no reserved words: SYSCAT.REFERENCES
@@ -179,6 +183,7 @@ internal sealed partial class Parser
     private SqlType ParseType()
     {
         var position = Current.Start;
+        if (_dialect.TSql && TSqlType() is { } other) return other;
         if (Current.Kind != TokenKind.Word) throw Unexpected("a type");
         var word = _tokens[_i++].Text;
         if (_dialect.Db2Syntax && Db2Type(word, position) is { } special) return special;
@@ -319,13 +324,13 @@ internal sealed partial class Parser
         return n > 0 && StartsQuery(n);
     }
 
-    private Query ParseQueryExpression()
+    private Query ParseQueryExpression(List<Cte>? given = null)
     {
-        List<Cte>? with = null;
-        var recursive = false;
+        var with = given;
+        var recursive = given != null;
         if (Try("WITH"))
         {
-            recursive = Try("RECURSIVE") || _dialect.Db2Syntax;
+            recursive = Try("RECURSIVE") || _dialect.Db2Syntax || _dialect.TSql;
             with = Separated(() =>
             {
                 var name = Name();
@@ -338,6 +343,8 @@ internal sealed partial class Parser
                 return new Cte(name, columns, q);
             });
         }
+        // The rest is not a query, but a change that uses it
+        if (_dialect.TSql && with != null && !StartsQuery() && !IsSymbol("(")) return new Query(new ValuesBody([])) { With = with };
         var body = ParseSetOperation();
         var order = Try("ORDER", "BY") ? ParseSortList() : null;
         Expr? offset = null, fetch = null;
@@ -367,7 +374,13 @@ internal sealed partial class Parser
             if (ties && order == null) throw Err.Syntax("WITH TIES needs ORDER BY.", Previous.Start);
         }
         if (_dialect.Db2Syntax) Db2QueryEnd();
-        return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch, FetchPercent = percent, WithTies = ties };
+        if (body is SelectBody { Top: { } top })
+        {
+            if (offset != null || fetch != null) throw Err.Syntax("TOP does not go with OFFSET.", top.Count.Pos);
+            if (top.Ties && order == null) throw Err.Syntax("WITH TIES needs ORDER BY.", top.Count.Pos);
+            (fetch, percent, ties) = (top.Count, top.Percent, top.Ties);
+        }
+        return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch, FetchPercent = percent, WithTies = ties, For = _dialect.TSql ? TSqlQueryEnd() : null };
     }
 
     private QueryBody ParseSetOperation()
@@ -379,11 +392,14 @@ internal sealed partial class Parser
             var all = Try("ALL");
             if (!all) Try("DISTINCT");
             if (Is("CORRESPONDING")) throw Err.Unsupported("CORRESPONDING", Current.Start);
-            left = new SetBody(kind, all, left, ParseIntersect());
+            left = new SetBody(kind, all, Limited(left), Limited(ParseIntersect()));
         }
         if (Is("MINUS")) throw Err.Syntax("ISO SQL writes EXCEPT instead of MINUS.", Current.Start);
         return left;
     }
+
+    // TOP belongs to one side only
+    private static QueryBody Limited(QueryBody b) => b is SelectBody { Top: { } t } ? new NestedBody(new Query(b) { Fetch = t.Count, FetchPercent = t.Percent }) : b;
 
     private QueryBody ParseIntersect()
     {
@@ -392,7 +408,7 @@ internal sealed partial class Parser
         {
             var all = Try("ALL");
             if (!all) Try("DISTINCT");
-            left = new SetBody(SetKind.Intersect, all, left, ParseQueryPrimary());
+            left = new SetBody(SetKind.Intersect, all, Limited(left), Limited(ParseQueryPrimary()));
         }
         return left;
     }
@@ -427,11 +443,15 @@ internal sealed partial class Parser
 
     private SelectBody ParseSelect()
     {
-        if (Is("TOP") && Peek().Kind is TokenKind.Number or TokenKind.Parameter || Is("TOP") && IsSymbolAt(1, "("))
+        TopClause? top = null;
+        if (!_dialect.TSql && Is("TOP") && Peek().Kind is TokenKind.Number or TokenKind.Parameter || !_dialect.TSql && Is("TOP") && IsSymbolAt(1, "("))
             throw Err.Syntax("ISO SQL limits rows with FETCH FIRST n ROWS ONLY at the end of the query.", Current.Start);
         var distinct = Try("DISTINCT");
         if (!distinct) Try("ALL");
+        if (_dialect.TSql) top = ParseTop();
         var items = Separated(ParseSelectItem);
+        ObjectName? into = null;
+        if (_dialect.TSql && Try("INTO")) { into = QualifiedName("a table name"); _writes = true; }
         if (Is("INTO")) throw Err.Syntax("ISO SQL creates a table from a query with CREATE TABLE name AS (query) WITH DATA.", Current.Start);
         var from = Try("FROM") ? Separated(ParseTableRef) : [];
         var where = Try("WHERE") ? ParseExpr() : null;
@@ -447,6 +467,13 @@ internal sealed partial class Parser
                 group = [.. group.SelectMany(g => sets.Select(s => (List<Expr>)[.. g, .. s]))];
             } while (TrySymbol(","));
             if (unique) throw Err.Unsupported("GROUP BY DISTINCT", Current.Start);
+            // The older way to write ROLLUP and CUBE
+            if (_dialect.TSql && group.Count == 1 && (Try("WITH", "ROLLUP") || Try("WITH", "CUBE")))
+            {
+                var keys = group[0];
+                group = Previous.Text == "ROLLUP" ? [.. Enumerable.Range(0, keys.Count + 1).Select(n => keys.Take(keys.Count - n).ToList())]
+                    : [.. Enumerable.Range(0, 1 << keys.Count).Select(mask => keys.Where((_, k) => (mask >> (keys.Count - 1 - k) & 1) == 0).ToList())];
+            }
         }
         var having = Try("HAVING") ? ParseExpr() : null;
         Dictionary<string, WindowSpec>? windows = null;
@@ -460,7 +487,7 @@ internal sealed partial class Parser
                 windows[name] = ParseWindow();
             } while (TrySymbol(","));
         }
-        return new SelectBody { Distinct = distinct, Items = items, From = from, Where = where, GroupBy = group, Having = having, Windows = windows };
+        return new SelectBody { Distinct = distinct, Items = items, From = from, Where = where, GroupBy = group, Having = having, Windows = windows, Top = top, Into = into };
     }
 
     private SelectItem ParseSelectItem()
@@ -476,10 +503,18 @@ internal sealed partial class Parser
             _i += n + 3;
             return new SelectItem(null, null, true, parts, position);
         }
-        var e = ParseExpr();
+        // alias = value
         string? alias = null;
-        if (Try("AS")) alias = Current.Kind == TokenKind.Word ? NameOf(_tokens[_i++]) : Name("a column name");
-        else if (IsName) alias = Name();
+        if (_dialect.TSql && Current.Kind is TokenKind.Quoted or TokenKind.String or TokenKind.Word && IsSymbolAt(1, "=") && (Current.Kind == TokenKind.String || IsName))
+        {
+            alias = NameOf(_tokens[_i]);
+            _i += 2;
+            return new SelectItem(ParseExpr(), alias, false, null, position);
+        }
+        var e = ParseExpr();
+        if (_dialect.TSql && (Current.Kind == TokenKind.String || Is("AS") && Peek().Kind == TokenKind.String)) { Try("AS"); alias = _tokens[_i++].Text; }
+        else if (Try("AS")) alias = Current.Kind == TokenKind.Word ? NameOf(_tokens[_i++]) : Name("a column name");
+        else if (IsAlias) alias = Name();
         return new SelectItem(e, alias, false, null, position);
     }
 
@@ -528,6 +563,7 @@ internal sealed partial class Parser
         while (true)
         {
             var position = Current.Start;
+            if (_dialect.TSql && TSqlTable(left, position) is { } more) { left = more; continue; }
             if (Try("CROSS"))
             {
                 if (Is("APPLY")) throw Err.Syntax("ISO SQL writes CROSS JOIN LATERAL (query).", Current.Start);
@@ -537,11 +573,12 @@ internal sealed partial class Parser
             }
             var natural = Try("NATURAL");
             JoinKind kind;
-            if (Try("INNER")) { kind = JoinKind.Inner; Expect("JOIN"); }
+            if (Try("INNER")) { kind = JoinKind.Inner; TSqlJoinHint(); Expect("JOIN"); }
             else if (Is("LEFT") || Is("RIGHT") || Is("FULL"))
             {
                 kind = _tokens[_i++].Text switch { "LEFT" => JoinKind.Left, "RIGHT" => JoinKind.Right, _ => JoinKind.Full };
                 Try("OUTER");
+                TSqlJoinHint();
                 Expect("JOIN");
             }
             else if (Try("JOIN")) kind = JoinKind.Inner;
@@ -580,7 +617,7 @@ internal sealed partial class Parser
         }
     }
 
-    private TableRef ParseTablePrimary()
+    private TableRef ParseTablePrimary(bool apply = false)
     {
         var position = Current.Start;
         if (Is("FINAL") || Is("NEW") || Is("OLD"))
@@ -598,7 +635,7 @@ internal sealed partial class Parser
             }
         }
         // Db2's older way to write LATERAL
-        var lateral = Try("LATERAL") || _dialect.Db2Syntax && IsSymbolAt(1, "(") && Try("TABLE");
+        var lateral = apply || Try("LATERAL") || _dialect.Db2Syntax && IsSymbolAt(1, "(") && Try("TABLE");
         if (IsSymbol("("))
         {
             if (StartsQuery(1) || lateral)
@@ -632,21 +669,25 @@ internal sealed partial class Parser
             ExpectSymbol(")");
             return inner;
         }
-        if (lateral) throw Unexpected("'('");
+        if (lateral && !apply) throw Unexpected("'('");
         if (Is("UNNEST") && IsSymbolAt(1, "(") || Is("JSON_TABLE") && IsSymbolAt(1, "(")) throw Err.Unsupported(Current.Text, position);
+        if (_dialect.TSql && TSqlTableFunction() is { } function) return function;
         var name = QualifiedName("a table name");
+        if (_dialect.TSql) TSqlTableHints();
         if (IsSymbol("(")) throw Err.Unsupported("A table function", position);
         var (alias, columns) = Correlation();
+        if (_dialect.TSql) TSqlTableHints();
         return new NamedTable(name, alias, columns) { Pos = position };
 
-        (string?, List<string>?) Correlation()
-        {
-            string? alias = null;
-            if (Try("AS")) alias = Name();
-            else if (IsName && !Is("CROSS")) alias = Name();
-            if (alias == null) return (null, null);
-            return (alias, IsSymbol("(") ? NameList() : null);
-        }
+    }
+
+    private (string?, List<string>?) Correlation()
+    {
+        string? alias = null;
+        if (Try("AS")) alias = Name();
+        else if (IsAlias && !Is("CROSS")) alias = Name();
+        if (alias == null) return (null, null);
+        return (alias, IsSymbol("(") && !(_dialect.TSql && StartsTableHints) ? NameList() : null);
     }
 
     private List<SortItem> ParseSortList() => Separated(() =>

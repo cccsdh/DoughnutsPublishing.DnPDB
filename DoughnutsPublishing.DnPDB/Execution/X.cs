@@ -401,6 +401,8 @@ internal sealed class XLike : X
     {
         if (escape is { Length: not 1 }) throw Err.Make("22019", "The escape of LIKE must be one character.");
         var exact = E is XMarked { Exact: true } || Pattern is XMarked { Exact: true };
+        // The blanks at the end of an NVARCHAR count
+        var blank = E.Type.Variant == Variant.None && Pattern.Type.Variant == Variant.None;
         // A pattern of only text and % needs no regular expression
         if (escape == null && pattern.AsSpan().IndexOfAny('_', '[') < 0 && pattern.Trim('%') is { Length: > 0 } text && !text.Contains('%') && !text.EndsWith(' '))
         {
@@ -408,10 +410,29 @@ internal sealed class XLike : X
             var (leading, trailing) = (pattern[0] == '%', pattern[^1] == '%');
             if (leading && trailing) return s => s.Contains(text, how);
             if (trailing) return s => s.StartsWith(text, how);
-            if (leading) return s => s.TrimEnd(' ').EndsWith(text, how);
-            return s => s.TrimEnd(' ').Equals(text, how);
+            if (leading) return s => (blank ? s.TrimEnd(' ') : s).EndsWith(text, how);
+            return s => (blank ? s.TrimEnd(' ') : s).Equals(text, how);
         }
-        var regex = new System.Text.StringBuilder("^");
+        var r = Pattern_(pattern, escape, blank, exact);
+        return s =>
+        {
+            try { return r?.IsMatch(s) ?? false; }
+            catch (RegexMatchTimeoutException) { throw Err.Make("2201B", "The pattern of LIKE takes too long."); }
+        };
+    }
+
+    /// <summary>Where a pattern of SQL Server is found, counted from 1.</summary>
+    public static int Position(string pattern, string s)
+    {
+        // What comes before the first % must be at the start
+        var free = pattern.StartsWith('%');
+        var m = Pattern_(pattern.TrimStart('%'), null, true, false, free ? "" : "^")?.Match(s);
+        return m is { Success: true } ? m.Index + 1 : 0;
+    }
+
+    private static Regex? Pattern_(string pattern, string? escape, bool blank, bool exact, string start = "^")
+    {
+        var regex = new System.Text.StringBuilder(start);
         for (var i = 0; i < pattern.Length; i++)
         {
             var c = pattern[i];
@@ -423,7 +444,7 @@ internal sealed class XLike : X
             {
                 var close = pattern.IndexOf(']', i + 1);
                 // Without an end it matches nothing, and neither does an empty one
-                if (close <= i + 1) return _ => false;
+                if (close <= i + 1) return null;
                 var not = pattern[i + 1] == '^' && close > i + 2;
                 var inside = pattern[(i + (not ? 2 : 1))..close];
                 regex.Append(not ? "[^" : "[");
@@ -436,12 +457,7 @@ internal sealed class XLike : X
                 i = close;
             }
         }
-        var r = Expression(regex + " *\\z", exact ? "s" : "si");
-        return s =>
-        {
-            try { return r.IsMatch(s); }
-            catch (RegexMatchTimeoutException) { throw Err.Make("2201B", "The pattern of LIKE takes too long."); }
-        };
+        return Expression(regex + (blank ? " *\\z" : "\\z"), exact ? "s" : "si");
 
         static string Escaped(char c) => $"\\u{(int)c:x4}";
     }

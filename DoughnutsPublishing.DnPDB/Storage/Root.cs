@@ -64,14 +64,19 @@ internal sealed class TableData
             if (Indexes[i] is not { } tree) continue;
             var index = Def.Indexes[i];
             var key = KeyOf(index, row);
-            if (index.Unique && !(index.NullsDistinct && HasNull(key)))
-            {
-                var c = tree.Seek(key[..^1]);
-                if (c.Next() && StartsWith(c.Key, key, key.Length - 1)) throw Duplicate(index, row);
-            }
+            if (index.Unique && !(index.NullsDistinct && HasNull(key))) CheckUnique(tree, i, key, row);
             tree.Set(key, id);
         }
         Rows.Set(id, row);
+    }
+
+    private void CheckUnique(CowTree<SqlValue[], long, KeyComparer> tree, int i, SqlValue[] key, SqlValue[] row)
+    {
+        var filter = Def.Indexes[i].Filter == null ? null : Def.Filter(i);
+        if (filter != null && !filter(row)) return;
+        var c = tree.Seek(key[..^1]);
+        while (c.Next() && StartsWith(c.Key, key, key.Length - 1))
+            if (filter == null || Rows.TryGet(c.Value, out var other) && filter(other)) throw Duplicate(Def.Indexes[i], row);
     }
 
     public void Delete(SqlValue[] row)
@@ -84,7 +89,8 @@ internal sealed class TableData
     public void Update(List<(SqlValue[] Old, SqlValue[] New)> changes)
     {
         var moved = Def.RowIdColumn >= 0 && changes.Exists(c => c.Old[^1].Bits != c.New[Def.RowIdColumn].Bits);
-        if (moved)
+        // With a condition, a row can come under an index although its values stay
+        if (moved || Array.Exists(Def.Indexes, i => i.Filter != null))
         {
             foreach (var (old, _) in changes) Delete(old);
             foreach (var (_, row) in changes) Insert(row);
@@ -105,11 +111,7 @@ internal sealed class TableData
             foreach (var row in added)
             {
                 var key = KeyOf(index, row);
-                if (index.Unique && !(index.NullsDistinct && HasNull(key)))
-                {
-                    var c = tree.Seek(key[..^1]);
-                    if (c.Next() && StartsWith(c.Key, key, key.Length - 1)) throw Duplicate(index, row);
-                }
+                if (index.Unique && !(index.NullsDistinct && HasNull(key))) CheckUnique(tree, i, key, row);
                 tree.Set(key, row[^1].Bits);
             }
         }

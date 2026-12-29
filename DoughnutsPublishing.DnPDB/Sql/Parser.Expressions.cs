@@ -125,11 +125,12 @@ internal sealed partial class Parser
         var left = ParseMultiplicative();
         // 1 DAY + d; without the +, DAY would be a name
         if (_dialect.Db2Syntax && IsSymbolAt(1, "+") && Db2Duration(left) is { } first) left = first;
-        while (IsSymbol("+") || IsSymbol("-") || IsSymbol("||") || _dialect.Db2Syntax && Is("CONCAT"))
+        while (IsSymbol("+") || IsSymbol("-") || IsSymbol("||") || _dialect.TSql && (IsSymbol("&") || IsSymbol("^") || IsSymbol("|")) || _dialect.Db2Syntax && Is("CONCAT"))
         {
             var t = _tokens[_i++];
             var right = ParseMultiplicative();
             if (_dialect.Db2Syntax && t.Text is "+" or "-" && Db2Duration(right) is { } duration) right = duration;
+            if (t.Text is "&" or "^" or "|") { left = new FunctionExpr(t.Text, [left, right]) { Pos = t.Start }; continue; }
             left = new BinaryExpr(t.Text switch { "+" => BinOp.Add, "-" => BinOp.Sub, _ => BinOp.Concat }, left, right) { Pos = t.Start };
         }
         return left;
@@ -138,9 +139,10 @@ internal sealed partial class Parser
     private Expr ParseMultiplicative()
     {
         var left = ParseUnary();
-        while (IsSymbol("*") || IsSymbol("/"))
+        while (IsSymbol("*") || IsSymbol("/") || _dialect.TSql && IsSymbol("%"))
         {
             var t = _tokens[_i++];
+            if (t.Text == "%") { left = new FunctionExpr("%", [left, ParseUnary()]) { Pos = t.Start }; continue; }
             left = new BinaryExpr(t.Text == "*" ? BinOp.Mul : BinOp.Div, left, ParseUnary()) { Pos = t.Start };
         }
         return left;
@@ -150,6 +152,7 @@ internal sealed partial class Parser
     {
         var position = Current.Start;
         if (TrySymbol("+")) return ParseUnary();
+        if (_dialect.TSql && TrySymbol("~")) return new FunctionExpr("~", [ParseUnary()]) { Pos = position };
         if (TrySymbol("-"))
         {
             // -9223372036854775808 has no positive counterpart
@@ -163,6 +166,18 @@ internal sealed partial class Parser
             return new NegateExpr(e) { Pos = position };
         }
         var result = ParsePrimary();
+        // (SELECT ... FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)')
+        if (_dialect.TSql && result is SubqueryExpr && IsSymbol(".") && IsAt(1, "VALUE") && IsSymbolAt(2, "("))
+        {
+            _i += 3;
+            if (Current is not { Kind: TokenKind.String, Text: "." or "./text()[1]" or "text()[1]" or "(./text())[1]" }) throw Err.Unsupported("An XQuery other than '.'", Current.Start);
+            _i++;
+            ExpectSymbol(",");
+            if (Current.Kind != TokenKind.String) throw Unexpected("a type as a string");
+            var type = ((CastExpr)ParseExpression($"CAST(NULL AS {_tokens[_i++].Text})", _dialect)).Type;
+            ExpectSymbol(")");
+            result = new CastExpr(new FunctionExpr("XMLTEXT", [result]) { Pos = position }, type) { Pos = position };
+        }
         if (_dialect.TSql) while (Try("COLLATE")) result = new CollateExpr(result, IsExact(Name("a collation"), Previous.Start)) { Pos = position };
         while (Is("AT") && (IsAt(1, "TIME") || IsAt(1, "LOCAL")))
         {
@@ -182,10 +197,10 @@ internal sealed partial class Parser
         {
             case TokenKind.Number:
                 _i++;
-                return new LiteralExpr(t.Value, NumberType(t.Value)) { Pos = t.Start };
+                return new LiteralExpr(t.Value, _dialect.TSql ? TSqlNumberType(t) : NumberType(t.Value)) { Pos = t.Start };
             case TokenKind.String:
                 _i++;
-                return new LiteralExpr(SqlValue.Str(t.Text), new SqlType(SqlTypeCode.VarChar, t.Text.Length)) { Pos = t.Start };
+                return new LiteralExpr(SqlValue.Str(t.Text), new SqlType(SqlTypeCode.VarChar, t.Text.Length) { Variant = _dialect.TSql && _sql[t.Start] is 'N' or 'n' ? Variant.National : Variant.None }) { Pos = t.Start };
             case TokenKind.Binary:
                 _i++;
                 return new LiteralExpr(t.Value, new SqlType(SqlTypeCode.VarBinary, t.Value.AsBytes.Length)) { Pos = t.Start };
@@ -205,7 +220,7 @@ internal sealed partial class Parser
             default: throw Unexpected("an expression");
         }
 
-        if (_dialect.Db2Syntax && Db2Primary(t) is { } special) return special;
+        if ((_dialect.Db2Syntax ? Db2Primary(t) : _dialect.TSql ? TSqlPrimary(t) : null) is { } special) return special;
         switch (t.Text)
         {
             case "NULL": _i++; return new LiteralExpr(SqlValue.Null, SqlType.Null) { Pos = t.Start };
@@ -218,7 +233,7 @@ internal sealed partial class Parser
                 ExpectSymbol("(");
                 var operand = ParseExpr();
                 Expect("AS");
-                var type = ParseType();
+                var type = _dialect.TSql ? TSqlCastType() : ParseType();
                 ExpectSymbol(")");
                 return new CastExpr(operand, type) { Pos = t.Start };
             case "EXISTS": _i++; return new ExistsExpr(ParenthesizedQuery()) { Pos = t.Start };
@@ -259,7 +274,7 @@ internal sealed partial class Parser
             case "LEFT" or "RIGHT" when IsSymbolAt(1, "("): return ParseNameOrCall();
             case "ANY" or "SOME" when IsSymbolAt(1, "("): return ParseNameOrCall();
         }
-        return Reserved.Contains(t.Text) ? throw Unexpected("an expression") : ParseNameOrCall();
+        return IsReserved(t.Text) ? throw Unexpected("an expression") : ParseNameOrCall();
     }
 
     private static SqlType NumberType(SqlValue v)
@@ -343,12 +358,14 @@ internal sealed partial class Parser
         var first = _tokens[_i++];
         if (first.Kind == TokenKind.Word && IsSymbol("(")) return ParseCall(first);
         var parts = new List<string> { NameOf(first) };
-        while (IsSymbol(".") && parts.Count < 3)
+        while (IsSymbol(".") && parts.Count < (_dialect.TSql ? 4 : 3))
         {
             _i++;
             if (Current.Kind is not (TokenKind.Word or TokenKind.Quoted)) throw Unexpected("a column name");
             parts.Add(NameOf(_tokens[_i++]));
         }
+        // The name of the database says nothing here: a connection has one
+        if (parts.Count == 4) parts.RemoveAt(0);
         // SYSIBM.LENGTH(x)
         if (_dialect.Db2Syntax && parts is ["SYSIBM" or "SYSFUN", _] && IsSymbol("(")) return ParseCall(Previous);
         if (_dialect.Db2Syntax && parts.Count > 1 && Previous is { Kind: TokenKind.Word, Text: "NEXTVAL" or "CURRVAL" })
@@ -433,18 +450,18 @@ internal sealed partial class Parser
                 {
                     distinct = Try("DISTINCT");
                     if (!distinct) Try("ALL");
-                    args = Separated(ParseExpr);
+                    args = _dialect.TSql && TakesDatePart(name.Text) ? DatePartArguments() : Separated(ParseExpr);
                     if (Is("ORDER")) throw Unexpected("')'");
                     // LISTAGG(x, ',' ON OVERFLOW ERROR)
                     if (Try("ON")) { Expect("OVERFLOW"); if (Is("TRUNCATE")) throw Err.Unsupported("ON OVERFLOW TRUNCATE", Current.Start); Expect("ERROR"); }
                 }
-                var called = _dialect.Db2Syntax ? Db2Aggregate(name.Text, args.Count, distinct) : name.Text;
+                var called = _dialect.Db2Syntax ? Db2Aggregate(name.Text, args.Count, distinct) : _dialect.TSql ? TSqlAggregate(name.Text) : name.Text;
                 call = new FunctionExpr(called, args) { Pos = position, Star = star, Distinct = distinct, WithinGroup = order };
                 break;
             }
         }
         ExpectSymbol(")");
-        return _dialect.Db2Syntax ? Db2Tail(call) : ParseTail(call);
+        return _dialect.Db2Syntax ? Db2Tail(call) : _dialect.TSql ? TSqlTail(call, name.Text) : ParseTail(call);
 
         void Unit()
         {
@@ -487,6 +504,7 @@ internal sealed partial class Parser
             case "JSON_VALUE" or "JSON_QUERY" or "JSON_EXISTS":
                 args.Add(ParseExpr());
                 if (Try("FORMAT")) Expect("JSON");
+                if (_dialect.TSql && IsSymbol(")")) break;
                 ExpectSymbol(",");
                 args.Add(ParseExpr());
                 if (Is("PASSING")) throw Err.Unsupported("PASSING", Current.Start);

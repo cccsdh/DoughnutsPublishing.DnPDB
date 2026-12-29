@@ -32,6 +32,7 @@ internal sealed class Ddl(Ctx c)
             case MoveStatement x: Move(x); break;
             case DropStatement x: Drop(x); break;
             case TruncateStatement x: Truncate(x); break;
+            case SeveralStatement x: foreach (var part in x.Parts) Run(part); break;
             default: throw Err.Internal(s.GetType().Name);
         }
         return (_root, rows);
@@ -112,6 +113,8 @@ internal sealed class Ddl(Ctx c)
     /// <summary>Views are kept as text, so whether they still work shows when they are bound.</summary>
     private void CheckViews(bool cascade)
     {
+        // Here a view may refer to what is not there
+        if (Catalog.Dialect.TSql) return;
         var broken = true;
         while (broken)
         {
@@ -140,7 +143,8 @@ internal sealed class Ddl(Ctx c)
         var names = new HashSet<string>(Names);
         foreach (var column in s.Columns) if (!names.Add(column.Name)) throw Err.Make("42701", $"Column {column.Name} is defined twice.");
         if (s.Columns.Count(x => x.Identity != null) > 1) throw Err.Make("42P16", "A table can have only one identity column.");
-        var t = new TableDef(Catalog.NextTableId, schema, s.Name.Name, [.. s.Columns.Select(Define)]) { Names = Names };
+        var t = new TableDef(Catalog.NextTableId, schema, s.Name.Name, [.. s.Columns.Select(Define)]) { Dialect = Catalog.Dialect };
+        t = Typed(t);
         foreach (var k in s.Columns.SelectMany(x => x.Constraints).Concat(s.Constraints)) if (k is not ForeignSpec) t = With(t, k);
         t = Keyed(t);
         Put(t, token => new TableData(t, token, t.IdentityColumn >= 0 ? new SequenceState(t.Columns[t.IdentityColumn].Identity!.Start) : null));
@@ -156,8 +160,9 @@ internal sealed class Ddl(Ctx c)
         var q = b.Query(s.As!, null, null);
         if (s.AsColumns != null && s.AsColumns.Count != q.Cols.Length) throw Err.Make("42811", $"The query has {q.Cols.Length} column(s), but {s.AsColumns.Count} name(s) are given.");
         var columns = q.Cols.Select((x, i) => new ColumnDef(s.AsColumns?[i] ?? x.Name, Storable(x))).ToArray();
+        if (Catalog.Dialect.TSql && Array.Exists(columns, x => x.Name.Length == 0)) throw Err.Make("42601", "Every column of SELECT INTO needs a name.");
         if (columns.Select(x => x.Name).Distinct(Names).Count() != columns.Length) throw Err.Make("42701", "Two columns have the same name.");
-        var t = new TableDef(Catalog.NextTableId, schema, s.Name.Name, columns) { Names = Names };
+        var t = new TableDef(Catalog.NextTableId, schema, s.Name.Name, columns) { Dialect = Catalog.Dialect };
         var rows = new List<SqlValue[]>();
         if (s.WithData)
         {
@@ -181,6 +186,18 @@ internal sealed class Ddl(Ctx c)
         };
     }
 
+    /// <summary>Gives columns that only have an expression its type.</summary>
+    private static TableDef Typed(TableDef t)
+    {
+        for (var i = 0; i < t.Columns.Length; i++)
+        {
+            if (t.Columns[i] is not { Type.Code: SqlTypeCode.Null, Generated: { } sql } x) continue;
+            t = t with { Columns = [.. t.Columns] };
+            t.Columns[i] = x with { Type = TableRules.TypeOf(t with { Columns = Array.FindAll(t.Columns, o => o.Generated == null) }, sql) };
+        }
+        return t;
+    }
+
     private static ColumnDef Define(ColumnSpec s)
     {
         if ((s.Default != null ? 1 : 0) + (s.Generated != null ? 1 : 0) + (s.Identity != null ? 1 : 0) > 1) throw Err.Make("42601", $"Column {s.Name} can have only one of DEFAULT, GENERATED and IDENTITY.");
@@ -188,7 +205,7 @@ internal sealed class Ddl(Ctx c)
         return new ColumnDef(s.Name, s.Type)
         {
             Nullable = !s.NotNull && s.Identity == null && !s.Constraints.Exists(k => k is KeySpec { Primary: true }),
-            Default = s.Default?.Sql, Generated = s.Generated?.Sql, Identity = s.Identity == null ? null : Identity(s.Type, s.Identity, s.IdentityAlways)
+            Default = s.Default?.Sql, DefaultName = s.DefaultName, Generated = s.Generated?.Sql, Identity = s.Identity == null ? null : Identity(s.Type, s.Identity, s.IdentityAlways)
         };
     }
 
@@ -208,6 +225,7 @@ internal sealed class Ddl(Ctx c)
     {
         var (low, high) = type.Code switch
         {
+            SqlTypeCode.TinyInt when type.Variant == Variant.Byte => (0, 255),
             SqlTypeCode.TinyInt => (sbyte.MinValue, sbyte.MaxValue),
             SqlTypeCode.SmallInt => (short.MinValue, short.MaxValue),
             SqlTypeCode.Integer => (int.MinValue, int.MaxValue),
@@ -216,11 +234,13 @@ internal sealed class Ddl(Ctx c)
         };
         var up = o.Increment > 0;
         // Going up from 1, or down from -1, unless a start on the other side is given
+        if (o.Full) return Checked(o.Start ?? (up ? o.Min ?? low : o.Max ?? high), o.Min ?? low, o.Max ?? high);
         var min = o.Min ?? (up && (o.Start ?? 1) >= 1 ? 1 : low);
         var max = o.Max ?? (up || (o.Start ?? -1) > -1 ? high : -1);
-        var start = o.Start ?? (up ? min : max);
-        if (min >= max || start < min || start > max || min < low || max > high) throw Err.Make("2200H", "The start, minimum and maximum do not go together.");
-        return (start, min, max);
+        return Checked(o.Start ?? (up ? min : max), min, max);
+
+        (long, long, long) Checked(long start, long min, long max) =>
+            min >= max || start < min || start > max || min < low || max > high ? throw Err.Make("2200H", "The start, minimum and maximum do not go together.") : (start, min, max);
     }
 
     // ---- Constraints
@@ -232,7 +252,7 @@ internal sealed class Ddl(Ctx c)
         return name;
     }
 
-    private static bool HasName(TableDef t, string name) => Array.Exists(t.Indexes, i => t.Names.Equals(i.Name, name)) || Array.Exists(t.Checks, k => t.Names.Equals(k.Name, name)) || Array.Exists(t.Foreign, f => t.Names.Equals(f.Name, name));
+    private static bool HasName(TableDef t, string name) => Array.Exists(t.Indexes, i => t.Names.Equals(i.Name, name)) || Array.Exists(t.Checks, k => t.Names.Equals(k.Name, name)) || Array.Exists(t.Foreign, f => t.Names.Equals(f.Name, name)) || Array.Exists(t.Columns, c => c.DefaultName != null && t.Names.Equals(c.DefaultName, name));
     private StringComparer Names => Catalog.Dialect.Names;
     private bool Same(string? a, string? b) => Names.Equals(a, b);
 
@@ -250,6 +270,8 @@ internal sealed class Ddl(Ctx c)
                 var name = k.Name ?? NewName(t, k.Primary ? $"PK_{t.Name}" : $"UQ_{t.Name}_{string.Join('_', k.Columns)}");
                 return t with { Indexes = [.. t.Indexes, new IndexDef(name, columns, true) { Constraint = true, Primary = k.Primary, NullsDistinct = k.NullsDistinct }] };
             }
+            case IndexSpec k:
+                return t with { Indexes = [.. t.Indexes, Index(t, k.Name!, k.Columns, k.Unique, k.Filter, k.ExcludeNulls)] };
             case CheckSpec k:
                 NoSubquery(k.Condition.E);
                 return t with { Checks = [.. t.Checks, new CheckDef(k.Name ?? NewName(t, $"CK_{t.Name}"), k.Condition.Sql)] };
@@ -259,7 +281,7 @@ internal sealed class Ddl(Ctx c)
                 var target = Find<TableDef>(f.Target) is { } found ? found.Id == t.Id ? t : found : throw Binder.NoTable(Catalog, f.Target);
                 var targets = f.TargetColumns != null ? Columns(target, f.TargetColumns) : target.PrimaryKey?.Columns ?? throw Err.Make("42830", $"Table {target.Name} has no primary key to refer to.");
                 if (targets.Length != columns.Length) throw Err.Make("42830", "The foreign key and what it refers to differ in length.");
-                if (!Array.Exists(target.Indexes, i => i.Unique && i.Columns.Length == targets.Length && i.Columns.All(targets.Contains)))
+                if (!Array.Exists(target.Indexes, i => i.IsKey && i.Columns.Length == targets.Length && i.Columns.All(targets.Contains)))
                     throw Err.Make("42830", $"The columns ({string.Join(", ", targets.Select(i => target.Columns[i].Name))}) of table {target.Name} have no primary key or unique constraint.");
                 for (var i = 0; i < columns.Length; i++)
                     if (t.Columns[columns[i]].Type.Kind != target.Columns[targets[i]].Type.Kind)
@@ -280,9 +302,15 @@ internal sealed class Ddl(Ctx c)
     {
         var t = Table(s.Table);
         if (HasName(t, s.Name)) { if (s.IfNotExists) return; throw Err.Make("42P07", $"Table {t.Name} has an index or constraint {s.Name} already."); }
-        var columns = Columns(t, s.Columns);
+        Rebuild(t, t with { Indexes = [.. t.Indexes, Index(t, s.Name, s.Columns, s.Unique, s.Filter, s.ExcludeNulls)] });
+    }
+
+    private IndexDef Index(TableDef t, string name, List<string> names, bool unique, SourceExpr? filter, bool excludeNulls)
+    {
+        var columns = Columns(t, names);
         foreach (var i in columns) CheckIndexable(t.Columns[i]);
-        Rebuild(t, t with { Indexes = [.. t.Indexes, new IndexDef(s.Name, columns, s.Unique) { NullsDistinct = s.ExcludeNulls || !(s.Unique && Catalog.Dialect.UniqueNulls) }] });
+        if (filter != null) { NoSubquery(filter.E); TableRules.Test(t, filter.Sql); }
+        return new IndexDef(name, columns, unique) { NullsDistinct = excludeNulls || !(unique && Catalog.Dialect.UniqueNulls), Filter = filter?.Sql };
     }
 
     // ---- Views and sequences
@@ -290,6 +318,7 @@ internal sealed class Ddl(Ctx c)
     private void CreateView(CreateViewStatement s)
     {
         var schema = SchemaOf(s.Name);
+        if (s.MustExist && Find<ViewDef>(s.Name) == null) throw Err.Make("42P01", $"There is no view {s.Name}.");
         if (!(s.Replace && Catalog.Find(schema, s.Name.Name) is ViewDef)) IsFree(schema, s.Name.Name, false);
         var q = new Binder(_root, schema, [], false).Query(s.Query, null, null);
         if (s.Columns != null && s.Columns.Count != q.Cols.Length) throw Err.Make("42811", $"The query has {q.Cols.Length} column(s), but {s.Columns.Count} name(s) are given.");
@@ -333,17 +362,30 @@ internal sealed class Ddl(Ctx c)
         {
             case AddColumn a: Add(t, a); break;
             case DropColumn a: Drop(t, a); break;
-            case AddConstraint { Constraint: ForeignSpec f }:
+            case AddConstraint { Constraint: ForeignSpec f } a:
                 t = Redefine(With(t, f));
-                CheckForeign(t);
+                if (!a.NoCheck) CheckForeign(t);
                 break;
+            case AddConstraint { Constraint: IndexSpec i }: Rebuild(t, With(t, i)); break;
             case AddConstraint { Constraint: KeySpec k }:
                 var keyed = Keyed(With(t, k));
                 CheckNulls(t, keyed);
                 Rebuild(t, keyed);
                 break;
             case AddConstraint a:
-                CheckRows(Redefine(With(t, a.Constraint)));
+                t = Redefine(With(t, a.Constraint));
+                if (!a.NoCheck) CheckRows(t);
+                break;
+            case EnableConstraints a:
+                if (a.Names?.Find(n => !Array.Exists(t.Checks, k => Same(k.Name, n)) && !Array.Exists(t.Foreign, f => Same(f.Name, n))) is { } none) throw Err.Make("42704", $"Table {t.Name} has no constraint {none}.");
+                bool Named(string name) => a.Names == null || a.Names.Exists(n => Same(n, name));
+                t = Redefine(t with
+                {
+                    Checks = [.. t.Checks.Select(k => Named(k.Name) ? k with { Disabled = !a.On } : k)], Foreign = [.. t.Foreign.Select(f => Named(f.Name) ? f with { Disabled = !a.On } : f)]
+                });
+                if (!a.On || !a.Check) break;
+                CheckRows(t);
+                foreach (var f in t.Foreign) if (Named(f.Name)) new Writer(At(_root)).CheckAll(t, f);
                 break;
             case DropConstraint a: Drop(t, a); break;
             case RenameColumn a: Rename(t, a); break;
@@ -375,6 +417,7 @@ internal sealed class Ddl(Ctx c)
     {
         if (t.Find(a.Column.Name) >= 0) { if (a.IfNotExists) return; throw Err.Make("42701", $"Table {t.Name} has a column {a.Column.Name} already."); }
         var column = Define(a.Column);
+        if (column.Type.Code == SqlTypeCode.Null) column = column with { Type = TableRules.TypeOf(t with { Columns = Array.FindAll(t.Columns, o => o.Generated == null) }, column.Generated!) };
         if (column.Identity != null && t.IdentityColumn >= 0) throw Err.Make("42P16", "A table can have only one identity column.");
         var at = t.Columns.Length;
         var def = t with { Columns = [.. t.Columns, column] };
@@ -388,7 +431,7 @@ internal sealed class Ddl(Ctx c)
         def = Rebuild(t, def, row =>
         {
             SqlValue[] wide = [.. row[..^1], SqlValue.Null, row[^1]];
-            if (column.Generated == null) wide[at] = TableRules.Default(rc, probe, at);
+            if (column.Generated == null && (!Catalog.Dialect.TSql || !column.Nullable || a.Column.WithValues)) wide[at] = TableRules.Default(rc, probe, at);
             rules.Finish(rc, def, wide);
             return wide;
         }, identity);
@@ -401,6 +444,12 @@ internal sealed class Ddl(Ctx c)
         var at = t.Find(a.Name);
         if (at < 0) { if (a.IfExists) return; Column(t, a.Name); }
         if (t.Columns.Length == 1) throw Err.Make("42P16", $"{a.Name} is the only column of table {t.Name}.");
+        if (Catalog.Dialect.TSql)
+        {
+            if (Array.Find(t.Indexes, i => i.Columns.Contains(at) || i.Filter != null && Uses(i.Filter, a.Name)) is { } index) throw InUse($"index {index.Name}");
+            if (Array.Find(t.Foreign, f => f.Columns.Contains(at)) is { } key) throw InUse($"foreign key {key.Name}");
+            if (Array.Find(t.Checks, k => Uses(k.Sql, a.Name)) is { } condition) throw InUse($"check {condition.Name}");
+        }
         // What uses only this column goes with it; what uses others too needs CASCADE
         foreach (var i in t.Indexes)
             if (i.Constraint && i.Columns.Contains(at) && (i.Columns.Length > 1 || IsTarget(t, i)) && !a.Cascade) throw InUse($"constraint {i.Name}");
@@ -432,7 +481,7 @@ internal sealed class Ddl(Ctx c)
     private bool IsTarget(TableDef t, IndexDef i) =>
         Catalog.ReferencesTo(t.Id).Exists(r => r.Key.TargetColumns.Length == i.Columns.Length && r.Key.TargetColumns.All(i.Columns.Contains)
             // Another key on the same columns can take over
-            && t.Indexes.Count(o => o.Unique && o.Columns.Length == i.Columns.Length && o.Columns.All(i.Columns.Contains)) == 1);
+            && t.Indexes.Count(o => o.IsKey && o.Columns.Length == i.Columns.Length && o.Columns.All(i.Columns.Contains)) == 1);
 
     private void DropReferences(TableDef t, Func<ForeignDef, bool> which)
     {
@@ -455,8 +504,13 @@ internal sealed class Ddl(Ctx c)
         }
         else if (Array.Exists(t.Checks, k => Same(k.Name, a.Name))) Redefine(t with { Checks = [.. t.Checks.Where(k => !Same(k.Name, a.Name))] });
         else if (Array.Exists(t.Foreign, f => Same(f.Name, a.Name))) Redefine(t with { Foreign = [.. t.Foreign.Where(f => !Same(f.Name, a.Name))] });
+        else if (Catalog.Dialect.TSql && Array.FindIndex(t.Columns, x => x.Default != null && Same(DefaultName(t, Array.IndexOf(t.Columns, x)), a.Name)) is var at and >= 0)
+            Redefine(t with { Columns = [.. t.Columns.Select((x, i) => i == at ? x with { Default = null, DefaultName = null } : x)] });
         else if (!a.IfExists) throw Err.Make("42704", $"Table {t.Name} has no constraint {a.Name}.");
     }
+
+    /// <summary>The name of the constraint that SQL Server makes of a default.</summary>
+    public static string DefaultName(TableDef t, int column) => t.Columns[column].DefaultName ?? $"DF__{t.Name}__{t.Columns[column].Name}";
 
     private void Rename(TableDef t, RenameColumn a)
     {
@@ -465,7 +519,8 @@ internal sealed class Ddl(Ctx c)
         Redefine(t with
         {
             Columns = [.. t.Columns.Select((x, i) => (i == at ? x with { Name = a.To } : x) with { Generated = x.Generated == null ? null : Replace(x.Generated) })],
-            Checks = [.. t.Checks.Select(k => k with { Sql = Replace(k.Sql) })]
+            Checks = [.. t.Checks.Select(k => k with { Sql = Replace(k.Sql) })],
+            Indexes = [.. t.Indexes.Select(i => i.Filter == null ? i : i with { Filter = Replace(i.Filter) })]
         });
         CheckViews(false);
 
@@ -481,6 +536,15 @@ internal sealed class Ddl(Ctx c)
 
     private void Change(TableDef t, AlterColumn a)
     {
+        // DBCC CHECKIDENT: the next number is one step further, unless none was given yet
+        if (a.Change == ColumnChange.Reseed)
+        {
+            if (t.IdentityColumn < 0) throw Err.Make("42809", $"Table {t.Name} has no identity column.");
+            var numbers = t.Columns[t.IdentityColumn].Identity!;
+            var next = a.Identity!.RestartWith!.Value;
+            Rebuild(t, t with { }, identity: new SequenceState(_root.Table(t.Id).Identity!.Next == numbers.Start ? next : next + numbers.Increment));
+            return;
+        }
         var at = Column(t, a.Name);
         var x = t.Columns[at];
         TableDef With(ColumnDef column) => t with { Columns = [.. t.Columns.Select((o, i) => i == at ? column : o)] };
@@ -488,7 +552,10 @@ internal sealed class Ddl(Ctx c)
         {
             case ColumnChange.SetDefault:
                 if (x.Generated != null || x.Identity != null) throw Err.Make("42601", $"Column {x.Name} is generated, and cannot have a default.");
-                Redefine(With(x with { Default = a.Default!.Sql }));
+                if (Catalog.Dialect.TSql && x.Default != null) throw Err.Make("42P16", $"Column {x.Name} has a default already.");
+                if (a.ConstraintName != null && HasName(t, a.ConstraintName)) throw Err.Make("42710", $"Table {t.Name} has a constraint or index {a.ConstraintName} already.");
+                NoSubquery(a.Default!.E);
+                Redefine(With(x with { Default = a.Default.Sql, DefaultName = a.ConstraintName }));
                 break;
             case ColumnChange.DropDefault: Redefine(With(x with { Default = null })); break;
             case ColumnChange.SetNotNull:
@@ -541,6 +608,11 @@ internal sealed class Ddl(Ctx c)
                 });
                 CheckRows(Catalog.Table(t.Id));
                 CheckViews(false);
+                if (a.Nullable is { } nullable && nullable != x.Nullable && x.Identity == null)
+                {
+                    if (t.PrimaryKey?.Columns.Contains(at) == true) throw Err.Make("42P16", $"Column {x.Name} is part of the primary key, and cannot be NULL.");
+                    Change(Catalog.Table(t.Id), new AlterColumn(a.Name, nullable ? ColumnChange.DropNotNull : ColumnChange.SetNotNull));
+                }
                 break;
         }
 

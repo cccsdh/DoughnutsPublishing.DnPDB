@@ -115,6 +115,9 @@ public class EntityFrameworkTests
 
     /// <summary>Lets the same tests run on databases with another dialect.</summary>
     protected virtual DnpDialect Dialect => DnpDialect.Iso;
+    protected virtual sbyte SmallestByte => sbyte.MinValue;
+    /// <summary>The decimals of 10.0 / 3.</summary>
+    protected virtual int QuotientScale => 10;
 
     /// <summary>Lets the same tests run through a server.</summary>
     protected virtual string Through(string text) => text;
@@ -185,7 +188,7 @@ public class EntityFrameworkTests
     {
         var e = new Everything
         {
-            Id = Guid.NewGuid(), Byte = 255, SByte = -128, Short = -5, UShort = ushort.MaxValue, UInt = uint.MaxValue, ULong = ulong.MaxValue, Float = 1.5f,
+            Id = Guid.NewGuid(), Byte = 255, SByte = SmallestByte, Short = -5, UShort = ushort.MaxValue, UInt = uint.MaxValue, ULong = ulong.MaxValue, Float = 1.5f,
             Double = -2.25e10, Char = 'é', Date = new(2024, 2, 29), Time = new TimeOnly(1, 2, 3).Add(TimeSpan.FromTicks(1234567)),
             Span = new TimeSpan(-1, 2, 3, 4, 5), Local = new DateTime(2024, 2, 29, 1, 2, 3).AddTicks(7654321),
             Zoned = new DateTimeOffset(2024, 2, 29, 1, 2, 3, TimeSpan.FromHours(-5)).AddTicks(7654321), Precise = 123456789012345678.0123456789m, Tags = ["a", "b'c"]
@@ -236,7 +239,7 @@ public class EntityFrameworkTests
         Assert.AreEqual(9.125m, await db.Items.AverageAsync(i => i.Amount));
         Assert.AreEqual(20m, await db.Items.MaxAsync(i => i.Amount));
         Assert.AreEqual(3m, await db.Items.SumAsync(i => i.Fee));
-        Assert.AreEqual(3.3333333333m, Math.Round(await db.Items.Where(i => i.Amount == 10.5m).Select(i => (i.Amount - 0.5m) / 3m).SingleAsync(), 10));
+        Assert.AreEqual(Math.Round(3.3333333333m, QuotientScale), Math.Round(await db.Items.Where(i => i.Amount == 10.5m).Select(i => (i.Amount - 0.5m) / 3m).SingleAsync(), QuotientScale));
         Assert.IsTrue(await db.Batches.AllAsync(b => b.Name != ""));
 
         var groups = await db.Items.GroupBy(i => i.Batch!.Name).Select(g => new { g.Key, N = g.Count(), Sum = g.Sum(i => i.Amount), Active = g.Count(i => i.Active), Last = g.Max(i => i.Created) })

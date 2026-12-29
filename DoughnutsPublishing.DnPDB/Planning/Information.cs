@@ -60,7 +60,7 @@ internal sealed record Information(string Name, Col[] Cols, Func<Ctx, IEnumerabl
     ];
 
     public static IndexDef? KeyOf(Ctx c, ForeignDef f) =>
-        Array.Find(c.Root.Catalog.Table(f.Target).Indexes, i => i.Unique && i.Columns.Length == f.TargetColumns.Length && i.Columns.All(f.TargetColumns.Contains));
+        Array.Find(c.Root.Catalog.Table(f.Target).Indexes, i => i.IsKey && i.Columns.Length == f.TargetColumns.Length && i.Columns.All(f.TargetColumns.Contains));
 
     private static SqlValue[] Column(SqlValue db, string schema, string table, ColumnDef x, int i)
     {

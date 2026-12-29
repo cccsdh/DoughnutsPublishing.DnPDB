@@ -4,6 +4,7 @@ internal sealed record ColumnDef(string Name, SqlType Type)
 {
     public bool Nullable { get; init; } = true;
     public string? Default { get; init; }
+    public string? DefaultName { get; init; }
     /// <summary>The expression of a generated column.</summary>
     public string? Generated { get; init; }
     public IdentityDef? Identity { get; init; }
@@ -11,15 +12,19 @@ internal sealed record ColumnDef(string Name, SqlType Type)
 
 internal sealed record IdentityDef(long Start, long Increment, long Min, long Max, bool Cycle, bool Always);
 
-internal sealed record CheckDef(string Name, string Sql);
+internal sealed record CheckDef(string Name, string Sql) { public bool Disabled { get; init; } }
 internal sealed record IndexDef(string Name, int[] Columns, bool Unique)
 {
     /// <summary>Whether it stands for a PRIMARY KEY or UNIQUE constraint.</summary>
     public bool Constraint { get; init; }
     public bool Primary { get; init; }
     public bool NullsDistinct { get; init; } = true;
+    /// <summary>The condition of the rows whose values must differ. The index holds the others too.</summary>
+    public string? Filter { get; init; }
+    /// <summary>Whether a foreign key can refer to it.</summary>
+    public bool IsKey => Unique && Filter == null;
 }
-internal sealed record ForeignDef(string Name, int[] Columns, int Target, int[] TargetColumns, RefAction OnDelete, RefAction OnUpdate);
+internal sealed record ForeignDef(string Name, int[] Columns, int Target, int[] TargetColumns, RefAction OnDelete, RefAction OnUpdate) { public bool Disabled { get; init; } }
 
 internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] Columns)
 {
@@ -32,7 +37,8 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
 
     public IndexDef? PrimaryKey => Array.Find(Indexes, i => i.Primary);
     public int IdentityColumn => Array.FindIndex(Columns, c => c.Identity != null);
-    public StringComparer Names { get; init; } = StringComparer.Ordinal;
+    public Dialect Dialect { get; init; } = Dialect.Iso;
+    public StringComparer Names => Dialect.Names;
     public int Find(string name) => Array.FindIndex(Columns, c => Names.Equals(c.Name, name));
     public string FullName => $"{Schema}.{Name}";
 
@@ -42,10 +48,15 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
     // Bound defaults, checks and generated columns. Records copy fields, so a changed definition must start without them.
     private TableRules? _rules;
     public TableRules Rules(Root root) => _rules ??= new TableRules(this, root);
+
+    private Func<SqlValue[], bool>?[]? _filters;
+    /// <summary>Tells whether a row meets the condition of an index; null for an index without one.</summary>
+    public Func<SqlValue[], bool>? Filter(int index) => (_filters ??= Array.ConvertAll(Indexes, i => i.Filter == null ? null : TableRules.Test(this, i.Filter)))[index];
+
     private TableDef(TableDef other)
     {
         (Id, Schema, Name, Columns) = (other.Id, other.Schema, other.Name, other.Columns);
-        (Indexes, Checks, Foreign, RowIdColumn, Names) = (other.Indexes, other.Checks, other.Foreign, other.RowIdColumn, other.Names);
+        (Indexes, Checks, Foreign, RowIdColumn, Dialect) = (other.Indexes, other.Checks, other.Foreign, other.RowIdColumn, other.Dialect);
     }
 }
 

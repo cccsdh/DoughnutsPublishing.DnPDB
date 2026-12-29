@@ -39,7 +39,13 @@ public class SqlServerScriptThroughServerTests : SqlServerScriptTests { protecte
 public class EntityFrameworkOnDb2Tests : EntityFrameworkTests { protected override DnpDialect Dialect => DnpDialect.Db2; }
 
 [TestClass]
-public class EntityFrameworkOnSqlServerTests : EntityFrameworkTests { protected override DnpDialect Dialect => DnpDialect.SqlServer; }
+public class EntityFrameworkOnSqlServerTests : EntityFrameworkTests
+{
+    protected override DnpDialect Dialect => DnpDialect.SqlServer;
+    // TINYINT has no sign there
+    protected override sbyte SmallestByte => 0;
+    protected override int QuotientScale => 6;
+}
 
 [TestClass]
 public class DialectTests

@@ -12,6 +12,8 @@ internal static class Lexer
 {
     private static readonly string[] Symbols2 = ["<>", "<=", ">=", "||", "=>", "->"];
 
+    private static readonly string[] TSqlSymbols = ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::"];
+
     public static List<Token> Read(string sql, Dialect dialect)
     {
         var tokens = new List<Token>(sql.Length / 4 + 4);
@@ -31,6 +33,7 @@ internal static class Lexer
                 tokens.Add(new(TokenKind.Symbol, ";", start, ++i));
                 continue;
             }
+            if (dialect.TSql && TSql(sql, ref i, tokens)) continue;
             if (char.IsLetter(c) || c == '_')
             {
                 if (i + 1 < sql.Length && sql[i + 1] == '\'' && c is 'N' or 'n' or 'X' or 'x' && i + 1 < sql.Length && sql[i + 1] == '\'')
@@ -50,7 +53,7 @@ internal static class Lexer
                     tokens.Add(new(quote == '"' ? TokenKind.Quoted : TokenKind.String, text, start, i));
                     continue;
                 }
-                while (i < sql.Length && (char.IsLetterOrDigit(sql[i]) || sql[i] is '_' or '$')) i++;
+                while (i < sql.Length && (char.IsLetterOrDigit(sql[i]) || sql[i] is '_' or '$' || dialect.TSql && sql[i] is '#' or '@')) i++;
                 tokens.Add(new(TokenKind.Word, sql[start..i].ToUpperInvariant(), start, i));
             }
             else if (char.IsAsciiDigit(c) || c == '.' && i + 1 < sql.Length && char.IsAsciiDigit(sql[i + 1]))
@@ -61,7 +64,7 @@ internal static class Lexer
             {
                 var text = Quoted(sql, ref i, '\'');
                 // ISO joins literals that are separated by a line break
-                while (true)
+                while (!dialect.TSql)
                 {
                     var next = SkipBlank(sql, i);
                     if (next >= sql.Length || sql[next] != '\'' || sql.AsSpan(i, next - i).IndexOf('\n') < 0) break;
@@ -116,6 +119,72 @@ internal static class Lexer
         }
         tokens.Add(new(TokenKind.End, "end of statement", sql.Length, sql.Length));
         return tokens;
+    }
+
+    // What only T-SQL has. True when it added a token.
+    private static bool TSql(string sql, ref int i, List<Token> tokens)
+    {
+        var (c, start) = (sql[i], i);
+        var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
+        if (c == '[')
+        {
+            var text = Quoted(sql, ref i, ']');
+            if (text.Length == 0) throw Err.Syntax("A name in brackets cannot be empty.", start);
+            tokens.Add(new(TokenKind.Quoted, text, start, i));
+            return true;
+        }
+        if (c == '0' && next is 'x' or 'X' && c == '0')
+        {
+            i += 2;
+            while (i < sql.Length && char.IsAsciiHexDigit(sql[i])) i++;
+            var digits = sql[(start + 2)..i];
+            tokens.Add(new(TokenKind.Binary, digits, start, i, SqlValue.Bytes(System.Convert.FromHexString(digits.Length % 2 == 0 ? digits : "0" + digits))));
+            return true;
+        }
+        // $12.50 is money, and $action a word
+        if (c == '$' && (char.IsAsciiDigit(next) || next == '.'))
+        {
+            i++;
+            var number = Number(sql, ref i, false);
+            tokens.Add(number with { Text = "$" + number.Text, Start = start, Value = SqlValue.Dec(number.Value.AsDecimal + 0.0000m) });
+            return true;
+        }
+        if (c == '#' || c == '$' && char.IsLetter(next) || c == '@' && next == '@')
+        {
+            i++;
+            while (i < sql.Length && (char.IsLetterOrDigit(sql[i]) || sql[i] is '_' or '$' or '#' or '@')) i++;
+            tokens.Add(new(TokenKind.Word, sql[start..i].ToUpperInvariant(), start, i));
+            return true;
+        }
+        if (c is 'G' or 'g' && next is 'O' or 'o' && c is 'G' or 'g' && EndsBatch(sql, ref i, out var times))
+        {
+            tokens.Add(new(TokenKind.Symbol, "GO", start, i, SqlValue.Int(times)));
+            return true;
+        }
+        var two = i + 1 < sql.Length ? sql.AsSpan(i, 2) : default;
+        var symbol = two is "!=" ? "<>" : two is "!<" ? ">=" : two is "!>" ? "<=" : null;
+        foreach (var s in TSqlSymbols) if (two.SequenceEqual(s)) symbol = s;
+        if (symbol != null) i += 2;
+        else if (c is '%' or '&' or '^' or '~') { symbol = c.ToString(); i++; }
+        else return false;
+        tokens.Add(new(TokenKind.Symbol, symbol, start, i));
+        return true;
+    }
+
+    // GO alone on a line, perhaps with a number
+    private static bool EndsBatch(string sql, ref int i, out int times)
+    {
+        times = 1;
+        var line = sql.LastIndexOf('\n', i, i + 1) + 1;
+        if (!sql.AsSpan(line, i - line).IsWhiteSpace()) return false;
+        var end = sql.IndexOf('\n', i);
+        if (end < 0) end = sql.Length;
+        var rest = sql.AsSpan(i + 2, end - i - 2);
+        if (rest.IndexOf("--") is var comment and >= 0) rest = rest[..comment];
+        rest = rest.Trim().TrimEnd(';').TrimEnd();
+        if (rest.Length > 0 && !(sql[i + 2] is ' ' or '\t' && int.TryParse(rest, NumberStyles.None, CultureInfo.InvariantCulture, out times))) return false;
+        i = end;
+        return true;
     }
 
     // The last --#SET TERMINATOR in what stands between two tokens

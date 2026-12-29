@@ -891,3 +891,93 @@ internal sealed class Recursive : Op
 
     protected override string Label => $"Recursive #{_slot}";
 }
+
+/// <summary>A function that gives rows, computed anew for each row on its left.</summary>
+internal sealed class Generator : Op
+{
+    private readonly int _slot;
+    private readonly string _name;
+    private readonly X[] _args;
+    private readonly Func<SqlValue[], IEnumerable<SqlValue[]>> _rows;
+
+    public Generator(int slot, string name, X[] args, Func<SqlValue[], IEnumerable<SqlValue[]>> rows)
+    {
+        (_slot, _name, _args, _rows) = (slot, name, args, rows);
+        Out = [slot];
+        Fills(slot);
+        Reads(args);
+        Estimate = 10;
+    }
+
+    public override IEnumerable<bool> Run(Ctx c)
+    {
+        foreach (var row in _rows(Values(c, _args)))
+        {
+            c.Tick();
+            c.Rows[_slot] = row;
+            yield return true;
+        }
+    }
+
+    protected override string Label => $"{_name}({List(_args)}) #{_slot}";
+}
+
+/// <summary>Turns columns into rows, without those that are NULL.</summary>
+internal sealed class Unpivot : Op
+{
+    private readonly Op _child;
+    private readonly X[] _rest, _values;
+    private readonly SqlValue[] _names;
+    private readonly int _slot;
+
+    public Unpivot(Op child, X[] rest, X[] values, SqlValue[] names, int slot)
+    {
+        (_child, _rest, _values, _names, _slot) = (child, rest, values, names, slot);
+        Out = [slot];
+        Has(child);
+        Fills(slot);
+        Reads([.. rest, .. values]);
+        Estimate = child.Estimate * values.Length;
+    }
+
+    public override IEnumerable<bool> Run(Ctx c)
+    {
+        foreach (var _ in _child.Run(c))
+            for (var i = 0; i < _values.Length; i++)
+            {
+                var v = _values[i].Eval(c);
+                if (v.IsNull) continue;
+                c.Rows[_slot] = [.. Values(c, _rest), v, _names[i]];
+                yield return true;
+            }
+    }
+
+    protected override string Label => $"Unpivot {List(_values)} #{_slot}";
+}
+
+/// <summary>All rows as one text; none when there are no rows.</summary>
+internal sealed class RowsAsText : Op
+{
+    private readonly Op _child;
+    private readonly int _from, _slot;
+    private readonly Func<List<SqlValue[]>, SqlValue> _write;
+
+    public RowsAsText(Op child, int from, int slot, Func<List<SqlValue[]>, SqlValue> write)
+    {
+        (_child, _from, _slot, _write) = (child, from, slot, write);
+        Out = [slot];
+        Has(child);
+        Fills(slot);
+    }
+
+    public override IEnumerable<bool> Run(Ctx c)
+    {
+        var rows = new List<SqlValue[]>();
+        foreach (var _ in _child.Run(c)) rows.Add(c.Rows[_from]!);
+        if (rows.Count == 0) yield break;
+        c.Rows[_slot] = [_write(rows)];
+        yield return true;
+    }
+
+    protected override string Label => $"All rows as text #{_slot}";
+}

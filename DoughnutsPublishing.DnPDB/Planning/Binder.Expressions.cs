@@ -66,7 +66,7 @@ internal sealed partial class Binder
     /// Every string of such a dialect has to say that it compares with blanks. Columns do, because all that is written, loaded or computed does;
     /// parameters are marked when a statement starts.
     /// </summary>
-    private X Marked(X x, bool always = false) => !x.Type.IsString || !always && x is XCol or XParam or XMarked or XCoalesce ? x
+    private X Marked(X x, bool always = false) => !x.Type.IsString && !(_dialect.TSql && x.Type.Code == SqlTypeCode.Uuid) || !always && x is XCol or XParam or XMarked or XCoalesce ? x
         : x is XConst c ? new XConst(c.Value.Marked(_dialect.Strings), c.Type) : new XMarked(x, _dialect.Strings);
 
     private X Column(ColumnExpr e, Scope scope)
@@ -127,6 +127,7 @@ internal sealed partial class Binder
         switch (e)
         {
             case LiteralExpr l: return new XConst(l.Value, l.Type);
+            case BoundExpr b: return b.X;
             case ParamExpr p: return new XParam(p.Index, p.Index < parameters.Length ? parameters[p.Index] : throw Err.Make("07001", $"Parameter {p.Index + 1} has no value.", p.Pos));
             case DefaultExpr: throw Err.Syntax("DEFAULT can only stand alone, as a value of INSERT or UPDATE.", e.Pos);
             case NegateExpr n:
@@ -218,6 +219,7 @@ internal sealed partial class Binder
                 return c.Exact ? Exactly(x) : new XMarked(x, _dialect.Strings);
             }
             case CastExpr c: return Cast(Bind(c.E, scope), c.Type, c.Pos);
+            case ConvertExpr c: return CastTSql(Bind(c.E, scope), c.Type, c.Style == null ? null : Bind(c.Style, scope), c.Try, c.Pos);
             case ExtractExpr x:
             {
                 var v = Bind(x.E, scope);
@@ -309,7 +311,7 @@ internal sealed partial class Binder
     // ---- Types
 
     /// <summary>The type that holds values of both; strings give way to other types where they convert by themselves.</summary>
-    private SqlType? Common(SqlType a, SqlType b) => SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
+    private SqlType? Common(SqlType a, SqlType b) => _dialect.TSql ? SqlServerTypes.Common(a, b) : SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
 
     // What a string becomes when it meets a value of another type
     private static SqlType? Other(SqlType t) => t.IsNumber ? SqlType.DecFloat : t.IsDateTime || t.Code is SqlTypeCode.Boolean or SqlTypeCode.Uuid || t.IsBinary ? t : null;
@@ -319,6 +321,7 @@ internal sealed partial class Binder
     {
         var from = x.Type;
         if (from.IsNull || to.IsNull) return x;
+        if (_dialect.TSql) return AssignedTSql(x, to);
         if (_dialect.ConvertsImplicitly)
         {
             if (from.IsString && Other(to) != null) return FromText(x, to);
@@ -352,6 +355,7 @@ internal sealed partial class Binder
     public X ToText(X x)
     {
         if (x.Type.IsString || x.Type.IsNull) return x;
+        if (_dialect.TSql) return To(x, SqlType.VarChar);
         if (_dialect.WritesText is not { } write) return new XCast(x, SqlType.VarChar);
         var from = x.Type;
         return Marked(Constant(new XCall("TEXT", SqlType.VarChar, [x], (_, v) => SqlValue.Str(write(v[0], from)))));
@@ -360,6 +364,7 @@ internal sealed partial class Binder
     /// <summary>Gives an expression another type. Values that are stored alike need no conversion.</summary>
     public X Coerce(X x, SqlType type)
     {
+        if (_dialect.TSql && !x.Type.IsNull && !type.IsNull && type.Code != SqlTypeCode.Json) return To(x, type.IsBinary || type.IsString && x.Type.IsString ? type with { Length = -1, Code = type.IsBinary ? SqlTypeCode.VarBinary : SqlTypeCode.VarChar } : type);
         if (_dialect.ConvertsImplicitly && x.Type.IsString != type.IsString && x is not XConst { Value.IsNull: true } && !x.Type.IsNull && !type.IsNull) return Assigned(x, type);
         if (x is XConst { Value.IsNull: true }) return new XConst(SqlValue.Null, type);
         if (x.Type.IsNull || type.IsNull || x.Type.Kind == type.Kind && x.Type.Code != SqlTypeCode.Char == (type.Code != SqlTypeCode.Char)) return x;
@@ -376,6 +381,7 @@ internal sealed partial class Binder
 
     public X Cast(X x, SqlType type, int position)
     {
+        if (_dialect.TSql) return CastTSql(x, type, null, false, position);
         if (_dialect.ConvertsImplicitly && !x.Type.IsNull)
         {
             if (x.Type.IsString && type.IsDateTime) return FromText(x, type);
@@ -401,7 +407,8 @@ internal sealed partial class Binder
     /// <summary>Makes two sides comparable. The side that is a column stays as it is when possible, so that an index can serve it.</summary>
     private (X, X) Match(X l, X r, int position)
     {
-        if (_dialect.ConvertsImplicitly && !SqlType.Comparable(l.Type, r.Type))
+        if (_dialect.TSql) (l, r) = MatchTSql(l, r, position);
+        if (_dialect is { ConvertsImplicitly: true, TSql: false } && !SqlType.Comparable(l.Type, r.Type))
         {
             // The string becomes what the other side is, so that an index on that side still serves
             if (l.Type.IsString && Other(r.Type) is { } a) l = FromText(l, a);
@@ -519,6 +526,7 @@ internal sealed partial class Binder
 
     private X Arithmetic(BinOp op, X l, X r, int position)
     {
+        if (_dialect.TSql && op != BinOp.Concat && ArithmeticTSql(XArith.Symbol(op), l, r, position) is { } own) return own;
         if (_dialect.ConvertsImplicitly) (l, r) = Operands(op, l, r);
         SqlType a = l.Type, b = r.Type;
         if (op == BinOp.Concat)
@@ -644,11 +652,13 @@ internal sealed partial class Binder
         var x = Bind(z.E, scope);
         if (x.Type.Code is not (SqlTypeCode.Timestamp or SqlTypeCode.TimestampTz or SqlTypeCode.Null)) throw Err.Make("42804", $"AT TIME ZONE takes a timestamp, not {x.Type}.", z.Pos);
         var type = new SqlType(SqlTypeCode.TimestampTz, -1, x.Type.Scale);
-        x = Coerce(x, type);
+        // In SQL Server, a value without an offset is in that zone already, and only gets its offset
+        var local = _dialect.TSql && x.Type.Code == SqlTypeCode.Timestamp;
+        if (!local) x = Coerce(x, type);
         if (z.Zone == null) return new XCall("AT LOCAL", type, [x], (c, v) => Convert.ToZone(v[0], c.Zone));
         var zone = Bind(z.Zone, scope);
         if (zone.Type.Code != SqlTypeCode.IntervalDT && !zone.Type.IsString && !zone.Type.IsNull) throw Err.Make("42804", "A time zone is an interval such as INTERVAL '2' HOUR, or a name such as 'UTC'.", z.Pos);
-        return new XCall("AT TIME ZONE", type, [x, zone], (_, v) => v[1].Kind == Kind.IntervalDT ? SqlValue.TimestampTz(v[0].Bits, (int)(v[1].Bits / TimeSpan.TicksPerMinute)) : Convert.ToZone(v[0], Zone(v[1].AsString)));
+        return new XCall("AT TIME ZONE", type, [x, zone], (_, v) => local && v[1].Kind == Kind.String ? Convert.FromLocal(v[0].Bits, Zone(v[1].AsString)) : v[1].Kind == Kind.IntervalDT ? SqlValue.TimestampTz(v[0].Bits, (int)(v[1].Bits / TimeSpan.TicksPerMinute)) : Convert.ToZone(v[0], Zone(v[1].AsString)));
     }
 
     public static TimeZoneInfo Zone(string name)
@@ -683,7 +693,7 @@ internal sealed partial class Binder
         var text = call.ToString();
         var at = g.Calls.FindIndex(c => c.ToString() == text);
         if (at < 0 || Array.Exists(call.Args, a => a.Volatile)) { at = g.Calls.Count; g.Calls.Add(call); }
-        return new XCol(g.Slot, at + 1, call.Type, text);
+        return Shown(f.Name, new XCol(g.Slot, at + 1, call.Type, text));
     }
 
     private XCall GroupingOf(FunctionExpr f, Scope scope)
@@ -711,6 +721,7 @@ internal sealed partial class Binder
                 break;
             case "SUM" or "AVG":
                 Need(1);
+                if (_dialect.TSql) { type = Total(f.Name, args[0].Type, f.Pos); break; }
                 args[0] = Assigned(args[0], args[0].Type.IsString ? SqlType.DecFloat : args[0].Type);
                 if (!args[0].Type.IsNumber && !args[0].Type.IsInterval && !args[0].Type.IsNull) throw Wrong("a number");
                 type = _dialect.WholeAggregates && args[0].Type.IsInteger ? args[0].Type.Code == SqlTypeCode.BigInt ? SqlType.BigInt : SqlType.Integer : args[0].Type.IsInterval ? args[0].Type with { Length = 18 } : args[0].Type.IsFloat ? SqlType.Double : args[0].Type.Code == SqlTypeCode.DecFloat ? SqlType.DecFloat
@@ -763,7 +774,7 @@ internal sealed partial class Binder
         DnpDbException Wrong(string wanted) => Err.Make("42804", $"{f.Name} takes {wanted}, not {args[0].Type}.", f.Pos);
     }
 
-    private XCol Window(FunctionExpr f, Scope scope)
+    private X Window(FunctionExpr f, Scope scope)
     {
         if (scope.Windows == null || scope.Place != null) throw Err.Make("42P20", $"Window functions can only be used in SELECT and ORDER BY, not in {scope.Place ?? "this place"}.", f.Pos);
         var spec = Resolve(f.Over!, scope, f.Pos);
@@ -802,7 +813,7 @@ internal sealed partial class Binder
             var text = call.ToString();
             var at = windows.FindIndex(w => w.ToString() == text);
             if (at < 0) { at = windows.Count; windows.Add(call); }
-            return new XCol(scope.WindowSlot, at, call.Type, text);
+            return Shown(f.Name, new XCol(scope.WindowSlot, at, call.Type, text));
         }
         finally { scope.Windows = windows; }
 

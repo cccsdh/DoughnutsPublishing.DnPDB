@@ -2,7 +2,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 
 internal sealed partial class Binder
 {
-    public (ChangePlan, TableDef) Change(Statement s, Cte_? ctes = null) => s switch
+    public (ChangePlan, TableDef) Change(Statement s, Cte_? ctes = null) => _dialect.TSql ? ChangeTSql((ChangeStatement)s, ctes) : s switch
     {
         InsertStatement i => Insert(i, ctes),
         UpdateStatement u => Update(u, ctes),
@@ -29,6 +29,7 @@ internal sealed partial class Binder
 
     private X Assignable(X x, ColumnDef c, int position)
     {
+        if (c.Type.Variant == Variant.RowVersion && x.Type.Code != SqlTypeCode.Null) throw Err.Make("428C9", $"Column {c.Name} is a ROWVERSION, which fills itself.", position);
         x = Assigned(x, c.Type);
         if (!Convert.CanAssign(x.Type, c.Type))
         {
@@ -43,11 +44,12 @@ internal sealed partial class Binder
         new($"DEFAULT OF {t.Columns[column].Name}", t.Columns[column].Type, [], (c, _) => TableRules.Default(t.Rules(c.Root).Begin(c), c.Root.Table(t.Id), column), true, true);
 
     /// <summary>Whether values may be given for identity and generated columns.</summary>
-    private static void CheckGiven(ColumnDef c, bool isDefault, bool? overridingSystem, int position)
+    private void CheckGiven(ColumnDef c, bool isDefault, bool? overridingSystem, int position)
     {
         if (isDefault) return;
         if (c.Generated != null) throw Err.Make("428C9", $"Column {c.Name} is generated, and only takes DEFAULT.", position);
-        if (c.Identity is { Always: true } && overridingSystem == null) throw Err.Make("428C9", $"Column {c.Name} is GENERATED ALWAYS. Use OVERRIDING SYSTEM VALUE to give a value.", position);
+        // SET IDENTITY_INSERT is looked at when the statement runs
+        if (c.Identity is { Always: true } && overridingSystem == null && !_dialect.TSql) throw Err.Make("428C9", $"Column {c.Name} is GENERATED ALWAYS. Use OVERRIDING SYSTEM VALUE to give a value.", position);
     }
 
     private (ChangePlan, TableDef) Insert(InsertStatement s, Cte_? ctes)
@@ -56,9 +58,12 @@ internal sealed partial class Binder
         if (s.Source == null)
         {
             var one = new OneRowInto(NewSlot());
-            return (new InsertPlan(t, one, one.Out[0], [], false), t);
+            return (new InsertPlan(t, one, one.Out[0], [], false) { Output = Output(s, t, null) }, t);
         }
         var columns = Targets(t, s.Columns, s.Pos);
+        // All values are given, also those of columns that fill themselves, or only the others
+        if (_dialect.TSql && s.Columns == null && !(s.Source.Body is ValuesBody { Rows: [{ Count: var given }, ..] } && given == columns.Length && !Array.Exists(t.Columns, c => c.Identity is { Always: true } || c.Generated != null)))
+            columns = Array.FindAll(columns, i => !IsAutomatic(t.Columns[i]));
         Bound_ source;
         if (s.Source is { Body: ValuesBody v, With: null, OrderBy: null, Offset: null, Fetch: null })
         {
@@ -94,7 +99,8 @@ internal sealed partial class Binder
                 source = new Bound_(new Project(source.Op, values, slot), slot, source.Cols);
             }
         }
-        return (new InsertPlan(t, source.Op, source.Slot, columns, s.OverridingSystem == false), t);
+        if (s.Top is { } top) source = source with { Op = new LimitOp(source.Op, Top(top, ctes)) };
+        return (new InsertPlan(t, source.Op, source.Slot, columns, s.OverridingSystem == false) { Output = Output(s, t, null), System = s.OverridingSystem == true }, t);
 
         void Width(int n)
         {
@@ -102,13 +108,20 @@ internal sealed partial class Binder
         }
     }
 
-    private Assign[] Assignments(TableDef t, List<Assignment> list, Scope scope)
+    private Assign[] Assignments(TableDef t, List<Assignment> list, Scope scope, Source? target = null)
     {
         var result = new List<Assign>();
         _taken = [];
         foreach (var a in list)
         {
-            var columns = a.Columns.ConvertAll(n => ColumnOf(t, n, a.Pos));
+            var columns = a.Columns.ConvertAll(n => target == null ? ColumnOf(t, n, a.Pos) : Behind(t, target, n, a.Pos));
+            if (a.Op is { } op)
+            {
+                X old = new XCol(target!.Slot, Array.FindIndex(target.Cols, c => Same(c.Name, a.Columns[0])), t.Columns[columns[0]].Type, a.Columns[0]);
+                Expr left = new BoundExpr(old) { Pos = a.Pos };
+                Add(columns[0], Bind(op is "%" or "&" or "|" or "^" ? new FunctionExpr(op, [left, a.Value]) { Pos = a.Pos } : new BinaryExpr(op switch { "+" => BinOp.Add, "-" => BinOp.Sub, "*" => BinOp.Mul, _ => BinOp.Div }, left, a.Value) { Pos = a.Pos }, scope), a);
+                continue;
+            }
             if (columns.Count == 1 && a.Value is not RowExpr) { Add(columns[0], a.Value is DefaultExpr ? null : Bind(a.Value, scope), a); continue; }
             if (a.Value is RowExpr row)
             {
@@ -134,6 +147,7 @@ internal sealed partial class Binder
         {
             if (result.Exists(r => r.Column == column)) throw Err.Make("42701", $"Column {t.Columns[column].Name} is set twice.", a.Pos);
             CheckGiven(t.Columns[column], x == null, null, a.Pos);
+            if (_dialect.TSql && t.Columns[column].Identity is { Always: true }) throw Err.Make("428C9", $"Column {t.Columns[column].Name} is an identity column, and cannot be changed.", a.Pos);
             if (x != null) x = Assignable(x, t.Columns[column], a.Pos);
             result.Add(new Assign(column, x));
         }
@@ -179,12 +193,15 @@ internal sealed partial class Binder
         var op = new Loop(Plan(from.Rel, [], SlotSet.Empty), Access(target.Slot, t, on, from.Rel.Slots), true);
         both.Place = "MERGE";
         var only = new Scope(null, ctes) { Sources = from.Sources, Merged = from.Merged, Place = "MERGE" };
+        var missing = new Scope(null, ctes) { Sources = [target], Place = "MERGE" };
+        if (s.Top != null) throw Err.Unsupported("MERGE with TOP", s.Pos);
         var actions = s.Clauses.Select(c =>
         {
-            var scope = c.Matched ? both : only;
+            var scope = c.BySource ? missing : c.Matched ? both : only;
             var condition = c.Condition == null ? null : Condition(c.Condition, scope, "MERGE");
-            if (c.Values == null) return new MergeAction(c.Matched, condition, c.Set == null ? null : Assignments(t, c.Set, scope), null, null);
+            if (c.Values == null) return new MergeAction(c.Matched, condition, c.Set == null ? null : Assignments(t, c.Set, scope, target), null, null) { BySource = c.BySource };
             var columns = Targets(t, c.Columns, s.Pos);
+            if (_dialect.TSql && c.Columns == null) columns = Array.FindAll(columns, i => !IsAutomatic(t.Columns[i]));
             if (columns.Length != c.Values.Count) throw Err.Make("42601", $"INSERT has {columns.Length} column(s) and {c.Values.Count} value(s).", s.Pos);
             _taken = [];
             var values = c.Values.Select((e, i) =>
@@ -194,7 +211,7 @@ internal sealed partial class Binder
             }).ToArray();
             return new MergeAction(false, condition, null, columns, values);
         }).ToArray();
-        return (new MergePlan(t, op, target.Slot, actions), t);
+        return (new MergePlan(t, op, target.Slot, actions, [.. from.Sources.Select(f => f.Slot)]) { Output = Output(s, t, only) }, t);
     }
 }
 

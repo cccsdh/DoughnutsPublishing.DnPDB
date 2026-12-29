@@ -34,8 +34,10 @@ internal readonly struct SqlValue
     public static SqlValue Str(string v) => new(Kind.String, 0, v);
     /// <summary>How a string compares: as if the shorter of two had blanks at its end, without regard to case, or with regard to it whatever the other says.</summary>
     public const short Padded = 1, NoCase = 2, Exact = 4;
+    /// <summary>UUIDs in the order of SQL Server, which looks at the last six bytes first.</summary>
+    public const short Guids = 8;
     /// <summary>The same value, which as a string compares in another way. All strings that meet must be alike in this, except for <see cref="Exact"/>.</summary>
-    public SqlValue Marked(short how) => Kind == Kind.String && _extra != how ? new(Kind.String, 0, _ref, how) : this;
+    public SqlValue Marked(short how) => Kind == Kind.String && _extra != how ? new(Kind.String, 0, _ref, how) : Kind == Kind.Uuid && (how & Guids) != 0 ? new(Kind.Uuid, 0, _ref, Guids) : this;
     public static SqlValue Bytes(byte[] v) => new(Kind.Binary, 0, v);
     public static SqlValue Date(DateOnly v) => new(Kind.Date, v.DayNumber);
     public static SqlValue Time(long ticks) => new(Kind.Time, ticks);
@@ -110,7 +112,7 @@ internal readonly struct SqlValue
                     return a.AsDecimal.CompareTo(b.AsDecimal);
                 case Kind.Double: return a.AsDouble.CompareTo(b.AsDouble);
                 case Kind.Binary: return a.AsBytes.AsSpan().SequenceCompareTo(b.AsBytes);
-                case Kind.Uuid: return a.AsGuid.CompareTo(b.AsGuid);
+                case Kind.Uuid: return (a._extra | b._extra) == 0 ? a.AsGuid.CompareTo(b.AsGuid) : new System.Data.SqlTypes.SqlGuid(a.AsGuid).CompareTo(new System.Data.SqlTypes.SqlGuid(b.AsGuid));
                 default: return a._bits.CompareTo(b._bits);
             }
         }

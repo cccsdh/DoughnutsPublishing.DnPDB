@@ -110,6 +110,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     {
         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
         foreach (var w in q.With ?? []) ctes = With(w, q.Recursive, outer, ctes);
+        if (q.For != null) return ForText(Query(q with { With = null, For = null }, outer, ctes), q);
         if (q.Body is SelectBody select) return Select(select, q, outer, ctes);
         var b = q.Body is NestedBody nested ? Query(nested.Query, outer, ctes) : Body(q.Body, outer, ctes);
         if (q.OrderBy == null && q.Offset == null && q.Fetch == null) return b;
@@ -234,7 +235,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             var step = Body(union.R, outer, new Cte_(w.Name, null, cols, cache, marker, ctes));
             if (step.Cols.Length != cols.Length) throw Err.Make("42826", $"Both parts of the recursive query {w.Name} need the same number of columns.");
             for (var i = 0; i < cols.Length; i++)
-                if (SqlType.Common(cols[i].Type, step.Cols[i].Type) == null) throw Err.Make("42804", $"Column {cols[i].Name} of {w.Name} is {cols[i].Type} at first and then {step.Cols[i].Type}.");
+                if (Common(cols[i].Type, step.Cols[i].Type) == null) throw Err.Make("42804", $"Column {cols[i].Name} of {w.Name} is {cols[i].Type} at first and then {step.Cols[i].Type}.");
             var op = new Recursive(Shape(seed, cols).Op, Shape(step, cols).Op, union.All, slot, cache, marker);
             return new Cte_(w.Name, op, cols, NewCache(), -1, ctes);
         }
@@ -257,6 +258,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             NamedTable n => n.Name.Schema == null && Same(n.Name.Name, name),
             DerivedTable d => InQuery(d.Query),
             JoinTable j => InTable(j.L) || InTable(j.R),
+            PivotTable p => InTable(p.Source),
+            UnpivotTable u => InTable(u.Source),
             _ => false
         };
         bool InExpr(Expr e) => e switch { SubqueryExpr s => InQuery(s.Query), ExistsExpr x => InQuery(x.Query), InQueryExpr i => InQuery(i.Query), _ => false } || e.Kids.Any(InExpr);
@@ -273,6 +276,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     private Bound_ Select(SelectBody s, Query? q, Scope? outer, Cte_? ctes)
     {
+        var identify = _identify;
+        _identify = false;
         var from = new List<From>();
         foreach (var t in s.From) from.Add(BindFrom(t, outer, ctes, from));
         var scope = new Scope(outer, ctes)
@@ -317,7 +322,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         // Items and sort keys; these may add aggregates and window functions
         scope.Windows = [];
         scope.WindowSlot = NewSlot();
-        var (items, cols) = Items(s, scope);
+        var (items, cols) = Items(s.Items, scope);
+        if (identify) cols = Identified(s, grouped, scope, items, cols);
         List<SortKey>? keys = null;
         var slot = NewSlot();
         if (sortable.Count > 0)
@@ -357,18 +363,18 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (s.Alias != null && !seen.Add($"{s.Schema}\0{s.Alias}")) throw Err.Make("42712", $"{s.Alias} is in FROM twice. Give one of them another name.");
     }
 
-    private (List<X>, Col[]) Items(SelectBody s, Scope scope)
+    private (List<X>, Col[]) Items(List<SelectItem> list, Scope scope)
     {
         var (items, cols) = (new List<X>(), new List<Col>());
         _taken = [];
-        foreach (var item in s.Items)
+        foreach (var item in list)
         {
             if (!item.Star)
             {
                 var x = Bind(item.E!, scope);
                 var origin = x is XCol c && scope.Group == null ? scope.Sources.Find(f => f.Slot == c.Slot)?.Cols[c.Ordinal] : null;
                 items.Add(x);
-                cols.Add(new Col(item.Alias ?? (item.E is ColumnExpr named ? named.Name : $"C{cols.Count + 1}"), x.Type, origin?.Nullable ?? x is not XConst { Value.IsNull: false }) { Origin = origin?.Origin });
+                cols.Add(new Col(item.Alias ?? (item.E is ColumnExpr named ? named.Name : _dialect.TSql ? "" : $"C{cols.Count + 1}"), x.Type, origin?.Nullable ?? x is not XConst { Value.IsNull: false }) { Origin = origin?.Origin });
                 continue;
             }
             if (scope.Sources.Count == 0) throw Err.Make("42601", "* needs a FROM.", item.Pos);
@@ -389,7 +395,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         }
     }
 
-    private X Condition(Expr e, Scope scope, string? place)
+    public X Condition(Expr e, Scope scope, string? place)
     {
         scope.Place = place;
         var x = Bind(e, scope);
@@ -416,8 +422,12 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     private From BindFrom(TableRef t, Scope? outer, Cte_? ctes, List<From> before)
     {
+        if (ReferenceEquals(t, _targetRef)) return BindTarget(t, ctes, _with);
         switch (t)
         {
+            case FunctionTable f: return OfFunction(f, outer, ctes, before);
+            case PivotTable p: return Pivoted(p, outer, ctes, before);
+            case UnpivotTable u: return Unpivoted(u, outer, ctes, before);
             case NamedTable n: return Named(n, outer, ctes);
             case DerivedTable d:
             {
@@ -458,7 +468,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                         X a = Bind(column, ls), b = Bind(column, rs);
                         on.Add(Compare(BinOp.Eq, a, b, j.Pos));
                         merged.RemoveAll(m => Same(m.Item1, name));
-                        X value = j.Kind switch { JoinKind.Right => b, JoinKind.Full => new XCoalesce([a, b], SqlType.Common(a.Type, b.Type)!), _ => a };
+                        X value = j.Kind switch { JoinKind.Right => b, JoinKind.Full => new XCoalesce([a, b], Common(a.Type, b.Type)!), _ => a };
                         merged.Add((name, value));
                         foreach (var s in sources) if (Array.Exists(s.Cols, c => Same(c.Name, name))) s.Hidden.Add(name);
                     }

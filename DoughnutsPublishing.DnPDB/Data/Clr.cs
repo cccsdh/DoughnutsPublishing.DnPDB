@@ -10,7 +10,7 @@ internal static class Clr
     public static Type TypeOf(SqlType t) => t.Code switch
     {
         SqlTypeCode.Boolean => typeof(bool),
-        SqlTypeCode.TinyInt => typeof(sbyte),
+        SqlTypeCode.TinyInt => t.Variant == Variant.Byte ? typeof(byte) : typeof(sbyte),
         SqlTypeCode.SmallInt => typeof(short),
         SqlTypeCode.Integer => typeof(int),
         SqlTypeCode.BigInt => typeof(long),
@@ -38,7 +38,7 @@ internal static class Clr
             // Without the first cast, all of them would become decimals
             SqlTypeCode.Integer => (object)(int)v.Bits,
             SqlTypeCode.SmallInt => (short)v.Bits,
-            SqlTypeCode.TinyInt => (sbyte)v.Bits,
+            SqlTypeCode.TinyInt => t.Variant == Variant.Byte ? (byte)v.Bits : (object)(sbyte)v.Bits,
             SqlTypeCode.Numeric or SqlTypeCode.DecFloat => (decimal)v.Bits,
             _ => v.Bits
         },
