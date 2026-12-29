@@ -306,7 +306,6 @@ internal sealed partial class Parser
             return new SetStatement("IDENTITY_INSERT", (table, On()));
         }
         if (Try("TRANSACTION")) return new SetStatement("ISOLATION", TransactionModes());
-        if (Try("NOCOUNT") || Try("XACT_ABORT")) return new SetStatement(Previous.Text, On());
         if (Try("STATISTICS")) { _i++; On(); return new NoStatement(); }
         if (Try("LOCK_TIMEOUT") || Try("TEXTSIZE") || Try("DEADLOCK_PRIORITY") || Try("QUERY_GOVERNOR_COST_LIMIT")) { TrySymbol("-"); _i++; return new NoStatement(); }
         if (Try("LANGUAGE")) return Only("US_ENGLISH", "ENGLISH");
@@ -316,12 +315,16 @@ internal sealed partial class Parser
         // SET ANSI_NULLS, QUOTED_IDENTIFIER ON
         var names = Separated(() =>
         {
+            if (Is("NOCOUNT") || Is("XACT_ABORT")) return _tokens[_i++].Text;
             if (!OnOnly.Contains(Current.Text) && !OffOnly.Contains(Current.Text)) throw Err.Unsupported("SET " + Current.Text, position);
             return _tokens[_i++].Text;
         });
         var on = On();
+        var own = names.FindAll(n => n is "NOCOUNT" or "XACT_ABORT").ConvertAll<Statement>(n => new SetStatement(n, on));
+        names.RemoveAll(n => n is "NOCOUNT" or "XACT_ABORT");
         if (names.Find(n => (on ? OffOnly : OnOnly).Contains(n)) is { } wrong && wrong != "ANSI_NULL_DFLT_OFF") throw Err.Unsupported($"SET {wrong} {(on ? "ON" : "OFF")}", position);
-        return new NoStatement();
+        if (own.Count > 1) _procedural = true;
+        return own.Count == 0 ? new NoStatement() : own.Count == 1 ? own[0] : new BlockStatement(own);
 
         bool On()
         {

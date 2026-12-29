@@ -128,6 +128,16 @@ internal sealed partial class Binder
         {
             case LiteralExpr l: return new XConst(l.Value, l.Type);
             case BoundExpr b: return b.X;
+            case AssignExpr a:
+            {
+                var x = Bind(a.E, scope);
+                var slot = a.Slot;
+                return new XCall("SET", x.Type, [x], (c, v) =>
+                {
+                    if (c.Params != null) c.Params[slot] = v[0].Marked(_dialect.Strings);
+                    return v[0];
+                }, false, true);
+            }
             case ParamExpr p: return new XParam(p.Index, p.Index < parameters.Length ? parameters[p.Index] : throw Err.Make("07001", $"Parameter {p.Index + 1} has no value.", p.Pos));
             case DefaultExpr: throw Err.Syntax("DEFAULT can only stand alone, as a value of INSERT or UPDATE.", e.Pos);
             case NegateExpr n:

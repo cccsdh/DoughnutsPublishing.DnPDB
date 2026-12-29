@@ -20,6 +20,8 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
     private readonly CancellationToken _outer;
     private int _next;
     private StatementResult? _result;
+    // What follows in the same batch
+    private Func<StatementResult?>? _more;
     private SqlValue[]? _row, _ahead;
     private bool _peeked, _hasRows, _closed, _failed;
     private int _affected = -1;
@@ -39,29 +41,37 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
     internal bool Advance()
     {
         Leave();
-        while (_next < _script.Statements.Count)
-            if (Run(_next++)) return true;
-        return false;
+        while (true)
+        {
+            if (_more != null ? Run(-1) : _next < _script.Statements.Count && Run(_next++)) return true;
+            if (_more == null && _next >= _script.Statements.Count) return false;
+        }
     }
 
     internal async Task<bool> AdvanceAsync()
     {
         Leave();
-        while (_next < _script.Statements.Count)
+        while (true)
         {
+            if (_more != null) { if (Run(-1)) return true; continue; }
+            if (_next >= _script.Statements.Count) return false;
             var index = _next++;
             try { await _connection.Require().PrepareAsync(_script, index, _values, _types, Deadline, _source.Token).ConfigureAwait(false); }
             catch (Exception ex) { throw Failed(ex); }
             if (Run(index)) return true;
         }
-        return false;
     }
 
+    // A statement, or for -1 the next result of the last one
     private bool Run(int index)
     {
         try
         {
-            var result = _connection.Require().Execute(_script, index, _values, _types, Deadline, _source.Token);
+            var result = index < 0 ? _more!()! : _connection.Require().Execute(_script, index, _values, _types, Deadline, _source.Token);
+            _more = result.More;
+            foreach (var m in result.Messages) _connection.Tell(m);
+            foreach (var (slot, value, type) in result.Outputs) _command.Take(_script, slot, value, type);
+            if (result.Failure != null) throw result.Failure;
             if (result.Affected >= 0) _affected = Math.Max(_affected, 0) + result.Affected;
             if (result.Cols == null) return false;
             _result = result;
@@ -76,10 +86,26 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
 
     private Exception Failed(Exception ex)
     {
+        if (!_failed) Finish(ex);
         _failed = true;
         Close();
         if (ex is DnpDbException { SqlState: "57014" } or OperationCanceledException && _outer.IsCancellationRequested) return new OperationCanceledException(ex.Message, ex, _outer);
         return ex is DnpDbException e ? e.Locate(_command.CommandText) : ex;
+    }
+
+    // After most errors SQL Server goes on with the next statement
+    private void Finish(Exception ex)
+    {
+        _failed = true;
+        while (ex is DnpDbException { EndsBatch: false } && _script.Dialect.TSql && _next < _script.Statements.Count && _connection.Session is { Broken: false } session && !_source.IsCancellationRequested)
+        {
+            try
+            {
+                using var r = session.Execute(_script, _next++, _values, _types, Deadline, _source.Token);
+                if (r.Cols != null) while (r.Next() != null) { }
+            }
+            catch (Exception next) { ex = next; }
+        }
     }
 
     private void Leave()

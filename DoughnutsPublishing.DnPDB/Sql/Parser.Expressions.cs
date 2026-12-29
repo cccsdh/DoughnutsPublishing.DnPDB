@@ -206,6 +206,7 @@ internal sealed partial class Parser
                 return new LiteralExpr(t.Value, new SqlType(SqlTypeCode.VarBinary, t.Value.AsBytes.Length)) { Pos = t.Start };
             case TokenKind.Parameter:
                 _i++;
+                if (_dialect.TSql && t.Text.Length > 0 && t.Value.IsTrue) return new ParamExpr(TSqlVariable(t)) { Pos = t.Start };
                 if (t.Text.Length > 0 && t.Value.IsTrue) Extension("A parameter with @", t.Start);
                 var index = t.Text.Length == 0 ? -1 : _parameters.FindIndex(p => string.Equals(p, t.Text, StringComparison.OrdinalIgnoreCase));
                 if (index < 0)

@@ -33,15 +33,16 @@ internal sealed partial class Parser
         try
         {
             var p = new Parser(sql, dialect, strict);
+            if (dialect.TSql) return new Script(sql, p.TSqlScript(), p._parameters) { Dialect = dialect };
             var statements = new List<Statement>();
             while (true)
             {
-                while (p.TrySymbol(";") || dialect.TSql && p.TrySymbol("GO")) { }
+                while (p.TrySymbol(";")) { }
                 if (p.Current.Kind == TokenKind.End) break;
                 p._writes = false;
                 var start = p.Current.Start;
                 var s = p.ParseStatement();
-                if (p.Current.Kind != TokenKind.End && !p.IsSymbol(";") && !(dialect.TSql && p.StartsTSqlStatement)) throw p.Unexpected();
+                if (p.Current.Kind != TokenKind.End && !p.IsSymbol(";")) throw p.Unexpected();
                 statements.Add(s with { Writes = p._writes, Text = sql[start..p.Previous.End] });
             }
             return new Script(sql, statements, p._parameters);
@@ -493,6 +494,7 @@ internal sealed partial class Parser
     private SelectItem ParseSelectItem()
     {
         var position = Current.Start;
+        if (_dialect.TSql && TSqlAssignment() is { } assigned) return assigned;
         if (TrySymbol("*")) return new SelectItem(null, null, true, null, position);
         // name.* and schema.name.*
         for (var n = 0; n <= 2; n += 2)

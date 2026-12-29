@@ -26,9 +26,9 @@ internal sealed record Information(string Name, Col[] Cols, Func<Ctx, IEnumerabl
             c.Root.Catalog.Views.Select(v => new[] { db, S(v.Schema), S(v.Name), S(v.Sql), S("NONE"), S("NO") })),
         View("COLUMNS", "TABLE_CATALOG TABLE_SCHEMA TABLE_NAME COLUMN_NAME ORDINAL_POSITION# COLUMN_DEFAULT IS_NULLABLE DATA_TYPE CHARACTER_MAXIMUM_LENGTH# NUMERIC_PRECISION# NUMERIC_SCALE# DATETIME_PRECISION# INTERVAL_TYPE " +
             "IS_IDENTITY IDENTITY_GENERATION IDENTITY_START# IDENTITY_INCREMENT# IS_GENERATED GENERATION_EXPRESSION COLUMN_TYPE", (c, db) =>
-            c.Root.Catalog.Tables.SelectMany(t => t.Columns.Select((x, i) => Column(db, t.Schema, t.Name, x, i)))
-                .Concat(c.Root.Catalog.Views.SelectMany(v => new Binder(c.Root, v.Schema, [], false).Query(v.Query(c.Root.Catalog.Dialect), null, null).Cols.Select((x, i) =>
-                    Column(db, v.Schema, v.Name, new ColumnDef(v.Columns?[i] ?? x.Name, x.Type) { Nullable = x.Nullable }, i))))),
+            c.Root.Catalog.Tables.SelectMany(t => t.Columns.Select((x, i) => Column(c, db, t.Schema, t.Name, x, i)))
+                .Concat(c.Root.Catalog.Views.SelectMany(v => ColumnsOf(c, v).Select((x, i) =>
+                    Column(c, db, v.Schema, v.Name, new ColumnDef(v.Columns?[i] ?? x.Name, x.Type) { Nullable = x.Nullable }, i))))),
         View("TABLE_CONSTRAINTS", "CONSTRAINT_CATALOG CONSTRAINT_SCHEMA CONSTRAINT_NAME TABLE_CATALOG TABLE_SCHEMA TABLE_NAME CONSTRAINT_TYPE IS_DEFERRABLE INITIALLY_DEFERRED ENFORCED NULLS_DISTINCT", (c, db) =>
             c.Root.Catalog.Tables.SelectMany(t => t.Indexes.Where(i => i.Constraint).Select(i => (i.Name, Type: i.Primary ? "PRIMARY KEY" : "UNIQUE", Distinct: i.Primary ? null : i.NullsDistinct ? "YES" : "NO"))
                 .Concat(t.Checks.Select(k => (k.Name, "CHECK", (string?)null))).Concat(t.Foreign.Select(f => (f.Name, "FOREIGN KEY", (string?)null)))
@@ -62,15 +62,37 @@ internal sealed record Information(string Name, Col[] Cols, Func<Ctx, IEnumerabl
     public static IndexDef? KeyOf(Ctx c, ForeignDef f) =>
         Array.Find(c.Root.Catalog.Table(f.Target).Indexes, i => i.IsKey && i.Columns.Length == f.TargetColumns.Length && i.Columns.All(f.TargetColumns.Contains));
 
-    private static SqlValue[] Column(SqlValue db, string schema, string table, ColumnDef x, int i)
+    /// <summary>The columns of a view; none if what it refers to is gone, which some dialects allow.</summary>
+    public static Col[] ColumnsOf(Ctx c, ViewDef v)
+    {
+        try { return new Binder(c.Root, v.Schema, [], false).Query(v.Query(c.Root.Catalog.Dialect), null, null).Cols; }
+        catch (DnpDbException) when (c.Root.Catalog.Dialect.TSql) { return []; }
+    }
+
+    // SQL Server has its own names for types, and shows defaults in parentheses
+    private static SqlValue[] AsTSql(SqlValue[] row, SqlType type)
+    {
+        var (name, _, precision, scale) = SqlServerCatalog.Describe(type);
+        row[5] = S(SqlServerCatalog.Definition(row[5].IsNull ? null : row[5].AsString));
+        row[7] = S(name);
+        var text = name is "char" or "varchar" or "nchar" or "nvarchar" or "binary" or "varbinary";
+        if (text && row[8].IsNull) row[8] = N(-1);
+        var number = !text && name is "tinyint" or "smallint" or "int" or "bigint" or "decimal" or "money" or "smallmoney" or "float" or "real";
+        (row[9], row[10]) = (number ? N(precision) : SqlValue.Null, number && name is not ("float" or "real") ? N(scale) : SqlValue.Null);
+        row[11] = name is "date" or "time" or "datetime" or "datetime2" or "datetimeoffset" or "smalldatetime" ? N(scale) : SqlValue.Null;
+        return row;
+    }
+
+    private static SqlValue[] Column(Ctx c, SqlValue db, string schema, string table, ColumnDef x, int i)
     {
         var t = x.Type;
         long? precision = t.Code switch { SqlTypeCode.TinyInt => 8, SqlTypeCode.SmallInt => 16, SqlTypeCode.Integer => 32, SqlTypeCode.BigInt => 64, SqlTypeCode.Real => 24, SqlTypeCode.Double => 53, _ => t.IsDecimal ? t.Length < 0 ? SqlType.MaxPrecision : t.Length : null };
-        return
+        SqlValue[] row =
         [
             db, S(schema), S(table), S(x.Name), N(i + 1), S(x.Default), YesNo(x.Nullable), S(t.Name), N((t.IsString || t.IsBinary) && t.Length >= 0 ? t.Length : null), N(precision),
             N(t.IsInteger ? 0 : t.Code == SqlTypeCode.Numeric ? t.Scale : null), N(t.IsDateTime ? t.Scale : null), S(t.IsInterval ? t.ToString()[9..] : null),
             YesNo(x.Identity != null), S(x.Identity == null ? null : x.Identity.Always ? "ALWAYS" : "BY DEFAULT"), N(x.Identity?.Start), N(x.Identity?.Increment), S(x.Generated == null ? "NEVER" : "ALWAYS"), S(x.Generated), S(t.ToString())
         ];
+        return c.Root.Catalog.Dialect.TSql ? AsTSql(row, t) : row;
     }
 }

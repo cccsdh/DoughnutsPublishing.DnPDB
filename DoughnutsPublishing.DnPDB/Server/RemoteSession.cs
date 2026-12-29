@@ -335,12 +335,24 @@ internal sealed class RemoteSession : ISession
     private StatementResult Result(BinaryReader r, long deadline, CancellationToken cancel)
     {
         var affected = r.ReadInt32();
-        if (!r.ReadBoolean()) return new StatementResult(affected);
+        var messages = new string[r.Read7BitEncodedInt()];
+        for (var i = 0; i < messages.Length; i++) messages[i] = r.ReadString();
+        var outputs = new (int, SqlValue, SqlType)[r.Read7BitEncodedInt()];
+        for (var i = 0; i < outputs.Length; i++)
+        {
+            var (slot, type) = (r.Read7BitEncodedInt(), Store.ReadType(r));
+            outputs[i] = (slot, Store.ReadRow(r)[0], type);
+        }
+        var failure = r.ReadBoolean() ? r.ReadError() as DnpDbException : null;
+        var next = r.ReadInt32();
+        // Everything has run already, so what follows only has to be fetched
+        Func<StatementResult?>? more = next == 0 ? null : () => Result(_link.Call(Request.Next, w => w.Write(next), cancel), deadline, cancel);
+        if (!r.ReadBoolean()) return new StatementResult(affected) { Messages = messages, Outputs = outputs, Failure = failure, More = more };
         var cursor = r.ReadInt32();
         var cols = new Col[r.Read7BitEncodedInt()];
         for (var i = 0; i < cols.Length; i++) cols[i] = new Col(r.ReadString(), Store.ReadType(r), r.ReadBoolean());
         var rows = new RemoteRows(_link, cursor, r, cancel) { Deadline = deadline };
-        return new StatementResult(affected, cols, rows, d => rows.Deadline = d);
+        return new StatementResult(affected, cols, rows, d => rows.Deadline = d) { Messages = messages, Outputs = outputs, Failure = failure, More = more };
     }
 
     /// <summary>Rows that come in portions.</summary>

@@ -81,7 +81,7 @@ internal sealed class Writer(Ctx c)
 {
     private readonly List<Action> _checks = [];
 
-    private void Log(TableDef t, SqlValue[] row, bool deleted) => c.Root.Log?.Add((t.Id, row, deleted));
+    private void Log(TableDef t, SqlValue[] row, bool deleted) { if (t.Id >= 0) c.Root.Log?.Add((t.Id, row, deleted)); }
 
     public void Insert(TableDef t, List<SqlValue[]> rows)
     {
@@ -300,7 +300,7 @@ internal sealed class InsertPlan(TableDef table, Op source, int slot, int[] colu
         w.Finish();
         var shown = output?.Finish() ?? None;
         // A query as the source, or several rows, leave it as it was
-        if (identity >= 0 && (dialect.TSql ? rows.Count > 0 : rows.Count == 1 && source is ValuesOp or OneRowInto)) c.Session.LastIdentity = rows[^1][identity].Bits;
+        if (identity >= 0 && (dialect.TSql ? rows.Count > 0 : rows.Count == 1 && source is ValuesOp or OneRowInto)) c.Session.ScopeIdentity = c.Session.LastIdentity = rows[^1][identity].Bits;
         return new ChangeResult(rows.Count, None, rows) { Shown = shown };
     }
 

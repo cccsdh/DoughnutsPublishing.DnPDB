@@ -87,7 +87,17 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     // ---- Names
 
+    private object? Temporary(string name)
+    {
+        UsesTemporary = true;
+        return root.Temporary?.Catalog.Find(_dialect.DefaultSchema, name);
+    }
+
+    /// <summary>Whether the plan is for the temporary tables of one session.</summary>
+    public bool UsesTemporary { get; private set; }
+
     public T? Find<T>(ObjectName name) where T : class =>
+        _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
         (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? root.Catalog.Find(_dialect.DefaultSchema, name.Name)) as T;
 
     public TableDef Table(ObjectName name, int position = -1)
@@ -99,6 +109,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     public static DnpDbException NoTable(Catalog catalog, ObjectName name, int position = -1)
     {
+        if (catalog.Dialect.TSql && name.Name is ['@', ..]) return Err.Make("42P02", $"The table variable {name.Name} is not declared.", position).As(1087);
         var similar = catalog.Tables.Select(t => t.Name).Concat(catalog.Views.Select(v => v.Name)).FirstOrDefault(n => string.Equals(n, name.Name, StringComparison.OrdinalIgnoreCase));
         var hint = similar != null && similar != name.Name ? $" There is one named \"{similar}\"; quote the name to keep its case." : "";
         return Err.Make("42P01", $"There is no table {name}.{hint}", position);

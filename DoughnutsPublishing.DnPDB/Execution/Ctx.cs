@@ -13,6 +13,8 @@ internal sealed class Ctx
     public required object?[] Cache;
     public required DateTimeOffset Now;
     public CancellationToken Cancel;
+    /// <summary>The types of the parameters, for definitions that hold a query.</summary>
+    public SqlType[] Types = [];
     /// <summary>When to give up, in Environment.TickCount64; 0 is never.</summary>
     public long Deadline;
     private int _ticks;

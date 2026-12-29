@@ -189,6 +189,8 @@ internal sealed class Root
     public List<(int Table, SqlValue[] Row, bool Deleted)>? Log { get; }
     /// <summary>Whether a table was emptied without logging its rows.</summary>
     public bool Truncated;
+    /// <summary>The temporary tables of the session that looks at this version. Their ids are below zero.</summary>
+    public Root? Temporary { get; private init; }
 
     private Root(Catalog catalog, TableData?[] tables, List<(int, SqlValue[], bool)>? log)
     {
@@ -202,12 +204,19 @@ internal sealed class Root
     /// <summary>A copy that can be changed while others read this one.</summary>
     public Root Fork(List<(int, SqlValue[], bool)>? log) => new(Catalog, (TableData?[])_tables.Clone(), log) { Truncated = Truncated && log != null };
 
-    public TableData Table(int id) => _tables[id] ?? throw Err.Internal($"Table {id} is gone.");
+    /// <summary>Where a table stands among its own kind.</summary>
+    public static int At(int id) => id < 0 ? ~id : id;
+
+    /// <summary>The same version, seen together with temporary tables.</summary>
+    public Root With(Root? temporary) => new(Catalog, _tables, Log) { Truncated = Truncated, Temporary = temporary };
+
+    public TableData Table(int id) => (id < 0 ? (Temporary ?? this)._tables[~id] : _tables[id]) ?? throw Err.Internal($"Table {id} is gone.");
 
     public TableData TableForWrite(int id)
     {
+        if (id < 0 && Temporary != null) return Temporary.TableForWrite(id);
         var t = Table(id);
-        if (!t.Owned(_token)) _tables[id] = t = t.Fork(_token);
+        if (!t.Owned(_token)) _tables[At(id)] = t = t.Fork(_token);
         return t;
     }
 
@@ -215,14 +224,14 @@ internal sealed class Root
     public Root WithTable(Catalog catalog, TableDef def, Func<object, TableData?> make)
     {
         var tables = _tables;
-        Array.Resize(ref tables, Math.Max(tables.Length, def.Id + 1));
+        Array.Resize(ref tables, Math.Max(tables.Length, At(def.Id) + 1));
         if (ReferenceEquals(tables, _tables)) tables = (TableData?[])tables.Clone();
-        var r = new Root(catalog, tables, Log);
-        tables[def.Id] = make(r._token);
+        var r = new Root(catalog, tables, Log) { Temporary = Temporary };
+        tables[At(def.Id)] = make(r._token);
         return r;
     }
 
-    public Root WithCatalog(Catalog catalog) => new(catalog, (TableData?[])_tables.Clone(), Log);
+    public Root WithCatalog(Catalog catalog) => new(catalog, (TableData?[])_tables.Clone(), Log) { Temporary = Temporary };
 
     /// <summary>An independent database with the same content. Only the sequences have to be copied.</summary>
     public Root Clone()

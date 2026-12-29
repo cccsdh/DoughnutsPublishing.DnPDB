@@ -144,6 +144,10 @@ internal abstract record Statement
     /// <summary>Whether it needs the write lock.</summary>
     public bool Writes { get; init; }
     public string Text { get; init; } = "";
+    /// <summary>Whether it changes only temporary tables, which needs no lock.</summary>
+    public bool Temporary { get; init; }
+    /// <summary>Its line in the batch or procedure, counted from 1.</summary>
+    public int Line { get; init; }
 }
 
 internal sealed record QueryStatement(Query Query) : Statement;
@@ -265,9 +269,50 @@ internal sealed record AlterColumn(string Name, ColumnChange Change) : AlterActi
 }
 internal sealed record AlterTableStatement(ObjectName Name, List<AlterAction> Actions) : Statement;
 
+// ---- Programs of statements
+
+/// <summary>Statements that share variables. Slots of parameters that it assigns are given back to the client.</summary>
+internal sealed record BatchStatement(List<Statement> Body, (int Slot, SqlType Type)[] Variables, int[] Assigned) : Statement;
+internal sealed record BlockStatement(List<Statement> Body) : Statement;
+internal sealed record AssignStatement(int Slot, QueryStatement Value) : Statement;
+/// <summary>The condition gives 1 or 0.</summary>
+internal sealed record IfStatement(QueryStatement Condition, Statement Then, Statement? Else) : Statement;
+internal sealed record WhileStatement(QueryStatement Condition, Statement Body) : Statement;
+internal enum Jump : byte { None, Break, Continue, Return }
+internal sealed record JumpStatement(Jump Jump, QueryStatement? Value) : Statement;
+internal sealed record TryStatement(List<Statement> Body, List<Statement> Handler) : Statement;
+internal sealed record PrintStatement(QueryStatement Value) : Statement;
+/// <summary>Without parts, the error that is being handled once more.</summary>
+internal sealed record ThrowStatement(QueryStatement[]? Parts) : Statement;
+internal sealed record RaiseStatement(QueryStatement[] Parts) : Statement;
+internal sealed record WaitStatement(QueryStatement Delay) : Statement;
+/// <summary>Without a name, the text is what runs.</summary>
+internal sealed record CallStatement(ObjectName? Name, QueryStatement? Source, List<Argument> Arguments, int Result) : Statement
+{
+    public int Pos { get; init; }
+    /// <summary>Whether the text is the name of a procedure, as in EXEC @name.</summary>
+    public bool NamesProcedure { get; init; }
+}
+/// <summary>Without a value, the default. The slot takes what an output parameter gives.</summary>
+internal sealed record Argument(string? Name, QueryStatement? Value, int Slot);
+/// <summary>INSERT INTO ... EXEC.</summary>
+internal sealed record InsertCallStatement(InsertStatement Insert, CallStatement Call) : Statement;
+internal sealed record CreateProcedureStatement(ObjectName Name, string Sql, bool Replace, bool MustExist) : Statement;
+
+internal sealed record ProcedureParameter(string Name, int Slot, SqlType Type, QueryStatement? Default, bool Output);
+internal sealed record Procedure(List<ProcedureParameter> Parameters, BatchStatement Body, int Slots);
+
+/// <summary>Sets a variable for each row, and has its value.</summary>
+internal sealed record AssignExpr(int Slot, Expr E) : Expr { public override IEnumerable<Expr> Kids => [E]; }
+
 internal enum TxAction : byte { Begin, Commit, Rollback, Savepoint, RollbackTo, Release }
 internal sealed record TransactionStatement(TxAction Action, string? Savepoint, System.Data.IsolationLevel? Isolation) : Statement;
 internal sealed record SetStatement(string What, object? Value) : Statement;
 
 /// <summary>Everything in one command text. Parameters are numbered in order of appearance; equal names share a number.</summary>
-internal sealed record Script(string Text, List<Statement> Statements, List<string?> Parameters);
+internal sealed record Script(string Text, List<Statement> Statements, List<string?> Parameters)
+{
+    public Dialect Dialect { get; init; } = Dialect.Iso;
+    /// <summary>Whether a parameter is a variable of the script itself.</summary>
+    public bool IsVariable(int i) => Parameters[i] is ['\0', ..];
+}

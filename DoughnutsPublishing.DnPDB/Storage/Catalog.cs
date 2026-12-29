@@ -66,6 +66,13 @@ internal sealed record ViewDef(string Schema, string Name, string[]? Columns, st
     public Query Query(Dialect dialect) => _query ??= Parser.ParseQuery(Sql, dialect);
 }
 
+/// <summary>A procedure is kept as the statement that made it.</summary>
+internal sealed record ProcedureDef(string Schema, string Name, string Sql)
+{
+    private Procedure? _parsed;
+    public Procedure Parsed => _parsed ??= Parser.ParseProcedure(Sql, Dialect.SqlServer);
+}
+
 internal sealed record SequenceDef(string Schema, string Name, SqlType Type, long Start, long Increment, long Min, long Max, bool Cycle, SequenceState State)
 {
     public long Take() => State.Take(Increment, Min, Max, Cycle, Name);
@@ -154,6 +161,8 @@ internal sealed class Catalog
     public IEnumerable<ViewDef> Views => _objects.Values.OfType<ViewDef>().OrderBy(v => (v.Schema, v.Name));
     public IEnumerable<SequenceDef> Sequences => _objects.Values.OfType<SequenceDef>().OrderBy(s => (s.Schema, s.Name));
 
+    public IEnumerable<ProcedureDef> Procedures => _objects.Values.OfType<ProcedureDef>().OrderBy(p => (p.Schema, p.Name));
+
     private Dictionary<int, TableDef>? _byId;
     public TableDef Table(int id) => (_byId ??= Tables.ToDictionary(t => t.Id))[id];
 
@@ -176,7 +185,7 @@ internal sealed class Catalog
     }
 
     public Catalog With(string schema, string name, object definition) =>
-        new(Dialect, new(_objects, _objects.Comparer) { [(schema, name)] = definition }, Schemas, definition is TableDef t ? Math.Max(NextTableId, t.Id + 1) : NextTableId);
+        new(Dialect, new(_objects, _objects.Comparer) { [(schema, name)] = definition }, Schemas, definition is TableDef t ? Math.Max(NextTableId, Root.At(t.Id) + 1) : NextTableId);
 
     public Catalog Without(string schema, string name)
     {

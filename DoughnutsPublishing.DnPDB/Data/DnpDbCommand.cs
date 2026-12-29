@@ -21,11 +21,12 @@ public sealed class DnpDbCommand : DbCommand
         get => _timeout ?? Connection?.DefaultTimeout ?? 30;
         set => _timeout = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
     }
+    /// <summary>Only databases with the dialect of SQL Server have procedures.</summary>
     public override CommandType CommandType
     {
-        get => CommandType.Text;
-        set { if (value != CommandType.Text) throw new NotSupportedException("Only CommandType.Text is supported."); }
-    }
+        get;
+        set => field = value is CommandType.Text or CommandType.StoredProcedure ? value : throw new NotSupportedException($"CommandType.{value} is not supported.");
+    } = CommandType.Text;
     public override bool DesignTimeVisible { get; set; }
     public override UpdateRowSource UpdatedRowSource { get; set; }
     public new DnpDbConnection? Connection { get; set; }
@@ -49,8 +50,43 @@ public sealed class DnpDbCommand : DbCommand
     {
         if (string.IsNullOrWhiteSpace(CommandText)) throw new InvalidOperationException("The command has no text.");
         var session = (Connection ?? throw new InvalidOperationException("The command has no connection.")).Require();
-        try { return Database.ScriptFor(CommandText, session.Strict, session.Dialect); }
-        catch (DnpDbException ex) { throw ex.Locate(CommandText); }
+        if (!session.Dialect.TSql && (CommandType != CommandType.Text || Parameters.HasOutput)) throw new NotSupportedException("Only databases with the dialect of SQL Server have procedures and output parameters.");
+        var text = CommandType == CommandType.StoredProcedure ? Call(session.Dialect) : CommandText;
+        try { return Database.ScriptFor(text, session.Strict, session.Dialect); }
+        catch (DnpDbException ex) { throw ex.Locate(text); }
+    }
+
+    private const string Returned = "RETURN_VALUE";
+
+    // EXEC @RETURN_VALUE = [dbo].[p] @a = @a, @b = @b OUTPUT
+    private string Call(Dialect dialect)
+    {
+        var name = Parser.TryName(CommandText.Trim(), dialect) ?? throw Err.Syntax($"'{CommandText}' is not the name of a procedure.", 0);
+        var text = new System.Text.StringBuilder("EXEC ");
+        var arguments = new List<string>();
+        foreach (DnpDbParameter p in Parameters)
+        {
+            if (p.PlainName.Any(c => !char.IsLetterOrDigit(c) && c is not ('_' or '$' or '#' or '@'))) throw new ArgumentException($"'{p.ParameterName}' cannot be the name of a parameter.");
+            if (p.Direction == ParameterDirection.ReturnValue) text.Append('@').Append(p.PlainName.Length == 0 ? Returned : p.PlainName).Append(" = ");
+            else if (p.PlainName.Length == 0) throw new InvalidOperationException("The parameters of a procedure need names.");
+            // As with SqlClient, null is not NULL but an argument that is left out
+            else if (p.Direction != ParameterDirection.Input || p.Value != null) arguments.Add($"@{p.PlainName} = @{p.PlainName}{(p.Direction == ParameterDirection.Input ? "" : " OUTPUT")}");
+        }
+        if (name.Schema != null) text.Append('[').Append(name.Schema.Replace("]", "]]")).Append("].");
+        text.Append('[').Append(name.Name.Replace("]", "]]")).Append("] ");
+        return text.AppendJoin(", ", arguments).ToString();
+    }
+
+    private int Find(string name) => Parameters.IndexOf(name) is >= 0 and var i ? i : name == Returned ? Parameters.IndexOfReturnValue() : -1;
+
+    /// <summary>Gives a parameter the value that a batch or procedure left in it.</summary>
+    internal void Take(Script script, int slot, in SqlValue value, SqlType type)
+    {
+        if (script.IsVariable(slot) || script.Parameters[slot] is not { } name || Find(name) is not (>= 0 and var i)) return;
+        var p = (DnpDbParameter)Parameters[i];
+        if (p.Direction == ParameterDirection.Input) return;
+        var result = Clr.ToObject(value, type);
+        p.Value = p.Size > 0 && result is string s && s.Length > p.Size ? s[..p.Size] : result;
     }
 
     private DnpDbDataReader Start(CommandBehavior behavior, CancellationToken cancel)
@@ -60,12 +96,14 @@ public sealed class DnpDbCommand : DbCommand
         var types = script.Parameters.Count == 0 ? [] : new SqlType[script.Parameters.Count];
         for (int i = 0, next = 0; i < values.Length; i++)
         {
+            if (script.IsVariable(i)) { types[i] = SqlType.Null; continue; }
             var name = script.Parameters[i];
             // Those without a name go by their order
-            var k = name == null ? next++ : Parameters.IndexOf(name);
+            var k = name == null ? next++ : Find(name);
+            if (k < 0 && script.Dialect.TSql) throw Err.Make("42P02", $"The variable @{name} is not declared, and there is no parameter with this name.");
             if (k < 0 || k >= Parameters.Count) throw Err.Make("07001", name == null ? $"Parameter {i + 1} has no value." : $"Parameter {name} has no value.");
             var p = (DnpDbParameter)Parameters[k];
-            (values[i], types[i]) = Clr.From(p.Value, p.Declared);
+            (values[i], types[i]) = Clr.From(p.Direction is ParameterDirection.Output or ParameterDirection.ReturnValue ? null : p.Value, p.Declared);
         }
         var source = _running = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         return new DnpDbDataReader(this, Connection!, script, values, types, behavior, CommandTimeout, source, cancel);

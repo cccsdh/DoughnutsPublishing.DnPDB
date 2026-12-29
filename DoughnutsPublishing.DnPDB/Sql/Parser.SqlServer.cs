@@ -150,6 +150,7 @@ internal sealed partial class Parser
 
     private Expr? TSqlPrimary(Token t)
     {
+        if (t.Text is "@@ROWCOUNT" or "@@ERROR") _procedural = true;
         if (t.Text.StartsWith("@@")) { _i++; return new FunctionExpr(t.Text, []) { Pos = t.Start }; }
         switch (t.Text)
         {
@@ -356,7 +357,7 @@ internal sealed partial class Parser
             return TSqlMerge(q.With);
         }
         if (IsSymbol("(") || StartsQuery()) return OfQuery(ParseQueryExpression());
-        return Current.Kind == TokenKind.Word ? TSqlDefinition(Current.Start) : null;
+        return Current.Kind is TokenKind.Word or TokenKind.Quoted ? TSqlProgram(Current.Start) ?? TSqlDefinition(Current.Start) : null;
     }
 
     // SELECT ... INTO makes a table
@@ -403,7 +404,21 @@ internal sealed partial class Parser
             if (overriding == false) Expect("USER");
             Expect("VALUE");
         }
-        return s with { Source = ParseQueryExpression(), OverridingSystem = overriding };
+        _fromCall = Is("EXEC") || Is("EXECUTE");
+        return _fromCall ? s : s with { Source = ParseQueryExpression(), OverridingSystem = overriding };
+    }
+
+    private bool _fromCall;
+
+    private Statement TSqlInsertOrCall()
+    {
+        _fromCall = false;
+        var s = TSqlInsert(null);
+        if (!_fromCall) return s;
+        _i++;
+        _procedural = true;
+        var temporary = IsTemporary(s);
+        return new InsertCallStatement(s with { Writes = !temporary, Temporary = temporary }, (CallStatement)TSqlCall());
     }
 
     private UpdateStatement TSqlUpdate(List<Cte>? with)

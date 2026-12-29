@@ -1,9 +1,11 @@
 namespace DoughnutsPublishing.DnPDB.Engine;
 
 /// <summary>Definitions. Each statement gives a new version of the database, so DDL takes part in transactions like anything else.</summary>
-internal sealed class Ddl(Ctx c)
+internal sealed class Ddl(Ctx c, Root? temporary = null)
 {
-    private Root _root = c.Root;
+    // Temporary tables have a catalog of their own
+    private Root _root = temporary ?? c.Root;
+    private int NewId => temporary != null ? ~Catalog.NextTableId : Catalog.NextTableId;
     private Catalog Catalog => _root.Catalog;
 
     /// <returns>The new version, and for CREATE TABLE AS the number of rows.</returns>
@@ -32,6 +34,7 @@ internal sealed class Ddl(Ctx c)
             case MoveStatement x: Move(x); break;
             case DropStatement x: Drop(x); break;
             case TruncateStatement x: Truncate(x); break;
+            case CreateProcedureStatement x: CreateProcedure(x); break;
             case SeveralStatement x: foreach (var part in x.Parts) Run(part); break;
             default: throw Err.Internal(s.GetType().Name);
         }
@@ -42,6 +45,7 @@ internal sealed class Ddl(Ctx c)
 
     private string SchemaOf(ObjectName n)
     {
+        if (temporary != null) return Catalog.Dialect.DefaultSchema;
         var schema = n.Schema ?? c.Session.Schema;
         if (Catalog.IsInformation(schema)) throw Err.Make("42501", "INFORMATION_SCHEMA cannot be changed.");
         if (Catalog.Dialect.ImplicitSchemas && Catalog.Schema(schema) == null) _root = _root.WithCatalog(Catalog.WithSchema(schema));
@@ -49,6 +53,7 @@ internal sealed class Ddl(Ctx c)
     }
 
     private T? Find<T>(ObjectName n) where T : class =>
+        temporary != null ? Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name) as T :
         (n.Schema != null ? Catalog.Find(n.Schema, n.Name) : Catalog.Find(c.Session.Schema, n.Name) ?? Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name)) as T;
 
     private TableDef Table(ObjectName n) => Find<TableDef>(n) ?? throw Binder.NoTable(Catalog, n);
@@ -143,30 +148,31 @@ internal sealed class Ddl(Ctx c)
         var names = new HashSet<string>(Names);
         foreach (var column in s.Columns) if (!names.Add(column.Name)) throw Err.Make("42701", $"Column {column.Name} is defined twice.");
         if (s.Columns.Count(x => x.Identity != null) > 1) throw Err.Make("42P16", "A table can have only one identity column.");
-        var t = new TableDef(Catalog.NextTableId, schema, s.Name.Name, [.. s.Columns.Select(Define)]) { Dialect = Catalog.Dialect };
+        var t = new TableDef(NewId, schema, s.Name.Name, [.. s.Columns.Select(Define)]) { Dialect = Catalog.Dialect };
         t = Typed(t);
         foreach (var k in s.Columns.SelectMany(x => x.Constraints).Concat(s.Constraints)) if (k is not ForeignSpec) t = With(t, k);
         t = Keyed(t);
         Put(t, token => new TableData(t, token, t.IdentityColumn >= 0 ? new SequenceState(t.Columns[t.IdentityColumn].Identity!.Start) : null));
         t.Rules(_root);
+        // SQL Server does not enforce foreign keys of temporary tables
         foreach (var k in s.Columns.SelectMany(x => x.Constraints).Concat(s.Constraints))
-            if (k is ForeignSpec) t = Redefine(With(t, k));
+            if (k is ForeignSpec && temporary == null) t = Redefine(With(t, k));
         return 0;
     }
 
     private int CreateTableAs(CreateTableStatement s, string schema)
     {
-        var b = new Binder(_root, c.Session.Schema, [], false);
+        var b = new Binder(c.Root, c.Session.Schema, c.Types, false);
         var q = b.Query(s.As!, null, null);
         if (s.AsColumns != null && s.AsColumns.Count != q.Cols.Length) throw Err.Make("42811", $"The query has {q.Cols.Length} column(s), but {s.AsColumns.Count} name(s) are given.");
         var columns = q.Cols.Select((x, i) => new ColumnDef(s.AsColumns?[i] ?? x.Name, Storable(x))).ToArray();
         if (Catalog.Dialect.TSql && Array.Exists(columns, x => x.Name.Length == 0)) throw Err.Make("42601", "Every column of SELECT INTO needs a name.");
         if (columns.Select(x => x.Name).Distinct(Names).Count() != columns.Length) throw Err.Make("42701", "Two columns have the same name.");
-        var t = new TableDef(Catalog.NextTableId, schema, s.Name.Name, columns) { Dialect = Catalog.Dialect };
+        var t = new TableDef(NewId, schema, s.Name.Name, columns) { Dialect = Catalog.Dialect };
         var rows = new List<SqlValue[]>();
         if (s.WithData)
         {
-            var run = new Ctx { Root = _root, Session = c.Session, Params = [], Rows = new SqlValue[]?[b.Slots], Cache = new object?[b.Caches], Now = c.Now, Cancel = c.Cancel };
+            var run = new Ctx { Root = c.Root, Session = c.Session, Params = c.Params, Rows = new SqlValue[]?[b.Slots], Cache = new object?[b.Caches], Now = c.Now, Cancel = c.Cancel };
             foreach (var _ in q.Op.Run(run)) rows.Add(Catalog.Dialect.Own([.. run.Rows[q.Slot]!.Select((v, i) => Convert.Store(v, columns[i].Type, columns[i].Name, c.Zone)), SqlValue.Null]));
         }
         Put(t, token =>
@@ -327,6 +333,14 @@ internal sealed class Ddl(Ctx c)
         // The names are fixed now, so that SELECT * keeps its meaning only as long as the tables do
         _root = _root.WithCatalog(Catalog.With(schema, s.Name.Name, new ViewDef(schema, s.Name.Name, [.. names], s.Sql)));
         if (s.Replace) CheckViews(false);
+    }
+
+    private void CreateProcedure(CreateProcedureStatement s)
+    {
+        if (s.MustExist && Find<ProcedureDef>(s.Name) == null) throw Err.Make("42P01", $"There is no procedure {s.Name}.");
+        var schema = SchemaOf(s.Name);
+        if (!(s.Replace && Catalog.Find(schema, s.Name.Name) is ProcedureDef)) IsFree(schema, s.Name.Name, false);
+        _root = _root.WithCatalog(Catalog.With(schema, s.Name.Name, new ProcedureDef(schema, s.Name.Name, s.Sql)));
     }
 
     private void CreateSequence(CreateSequenceStatement s)
@@ -717,7 +731,7 @@ internal sealed class Ddl(Ctx c)
                 if (Catalog.Schema(s.Name.Name) == null) { if (s.IfExists) return; throw Err.Make("3F000", $"There is no schema {s.Name.Name}."); }
                 if (Same(s.Name.Name, Catalog.Dialect.DefaultSchema)) throw Err.Make("42501", $"Schema {Catalog.Dialect.DefaultSchema} cannot be dropped.");
                 var inside = Catalog.Views.Select(v => (v.Schema, v.Name, Kind: "VIEW")).Concat(Catalog.Tables.Select(t => (t.Schema, t.Name, Kind: "TABLE")))
-                    .Concat(Catalog.Sequences.Select(q => (q.Schema, q.Name, Kind: "SEQUENCE"))).Where(o => Same(o.Schema, s.Name.Name)).ToList();
+                    .Concat(Catalog.Sequences.Select(q => (q.Schema, q.Name, Kind: "SEQUENCE"))).Concat(Catalog.Procedures.Select(p => (p.Schema, p.Name, Kind: "PROCEDURE"))).Where(o => Same(o.Schema, s.Name.Name)).ToList();
                 if (inside.Count > 0 && !s.Cascade) throw Err.Make("2BP01", $"Schema {s.Name.Name} is not empty. Add CASCADE to drop what is in it.");
                 foreach (var o in inside) Drop(new DropStatement(o.Kind, new ObjectName(o.Schema, o.Name), true, true));
                 _root = _root.WithCatalog(Catalog.WithoutSchema(s.Name.Name));
@@ -726,6 +740,10 @@ internal sealed class Ddl(Ctx c)
                 if (Find<ViewDef>(s.Name) is not { } view) { if (s.IfExists) return; throw Err.Make("42P01", $"There is no view {s.Name}."); }
                 _root = _root.WithCatalog(Catalog.Without(view.Schema, view.Name));
                 CheckViews(s.Cascade);
+                return;
+            case "PROCEDURE":
+                if (Find<ProcedureDef>(s.Name) is not { } procedure) { if (s.IfExists) return; throw Err.Make("42704", $"There is no procedure {s.Name}."); }
+                _root = _root.WithCatalog(Catalog.Without(procedure.Schema, procedure.Name));
                 return;
             case "SEQUENCE":
                 if (Find<SequenceDef>(s.Name) is not { } sequence) { if (s.IfExists) return; throw Err.Make("42704", $"There is no sequence {s.Name}."); }

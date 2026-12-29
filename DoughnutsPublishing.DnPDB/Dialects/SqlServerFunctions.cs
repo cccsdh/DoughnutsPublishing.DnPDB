@@ -433,9 +433,9 @@ internal static class SqlServerFunctions
 
             // ---- Session
             case "@@VERSION": return new XConst(SqlValue.Str("Microsoft SQL Server (DnPDB)"), SqlServerTypes.NVarChar);
-            case "SCOPE_IDENTITY" or "@@IDENTITY": Need(0); return new XCall(f.Name, new SqlType(SqlTypeCode.Numeric, 38), [], (c, _) => c.Session.LastIdentity is { } n ? SqlValue.Dec(n) : SqlValue.Null, true, true);
+            case "SCOPE_IDENTITY" or "@@IDENTITY": Need(0); return new XCall(f.Name, new SqlType(SqlTypeCode.Numeric, 38), [], (c, _) => (f.Name == "@@IDENTITY" ? c.Session.LastIdentity : c.Session.ScopeIdentity) is { } n ? SqlValue.Dec(n) : SqlValue.Null, true, true);
         }
-        return null;
+        return SqlServerErrors.Bind(f, a) ?? SqlServerCatalog.Bind(b, f, a);
 
         X Call(SqlType type, Func<SqlValue[], SqlValue> run) => new XCall(f.Name, type, a, (_, v) => run(v));
         X Float(Func<double, double> run)

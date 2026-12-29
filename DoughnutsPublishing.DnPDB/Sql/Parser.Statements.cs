@@ -16,7 +16,7 @@ internal sealed partial class Parser
         _i++;
         switch (t.Text)
         {
-            case "INSERT": _writes = true; return _dialect.TSql ? TSqlInsert(null) : ParseInsert();
+            case "INSERT": _writes = true; return _dialect.TSql ? TSqlInsertOrCall() : ParseInsert();
             case "UPDATE": _writes = true; return _dialect.TSql ? TSqlUpdate(null) : ParseUpdate();
             case "DELETE": _writes = true; return _dialect.TSql ? TSqlDelete(null) : ParseDelete();
             case "MERGE": _writes = true; return _dialect.TSql ? TSqlMerge(null) : ParseMerge();
@@ -299,14 +299,7 @@ internal sealed partial class Parser
         if (IsSymbol("(") && Peek(2) is { Kind: TokenKind.Symbol, Text: "," or ")" }) names = NameList();
         else if (!Is("AS"))
         {
-            ExpectSymbol("(");
-            do
-            {
-                if (_dialect.TSql && IsSymbol(")")) break;
-                if (StartsConstraint) constraints.Add(ParseTableConstraint());
-                else columns.Add(ParseColumn());
-            } while (TrySymbol(","));
-            ExpectSymbol(")");
+            (columns, constraints) = TableElements();
             if (_dialect.Db2Syntax) Db2StorageOptions();
             if (_dialect.TSql) TSqlStorage();
             return new CreateTableStatement(name, columns, constraints, exists);
@@ -318,6 +311,20 @@ internal sealed partial class Parser
         else if (_dialect.Db2Syntax && Try("DEFINITION", "ONLY")) data = false;
         if (_dialect.Db2Syntax) Db2StorageOptions();
         return new CreateTableStatement(name, columns, constraints, exists) { As = query, AsColumns = names, WithData = data };
+    }
+
+    private (List<ColumnSpec>, List<ConstraintSpec>) TableElements()
+    {
+        var (columns, constraints) = (new List<ColumnSpec>(), new List<ConstraintSpec>());
+        ExpectSymbol("(");
+        do
+        {
+            if (_dialect.TSql && IsSymbol(")")) break;
+            if (StartsConstraint) constraints.Add(ParseTableConstraint());
+            else columns.Add(ParseColumn());
+        } while (TrySymbol(","));
+        ExpectSymbol(")");
+        return (columns, constraints);
     }
 
     private SourceExpr Source(Func<Expr> parse)

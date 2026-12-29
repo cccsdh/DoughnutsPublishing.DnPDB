@@ -656,6 +656,7 @@ internal sealed class Store : IDisposable
             Many(w, v.Columns ?? [], w.Write);
             w.Write(v.Sql);
         });
+        if (more) Many(w, [.. catalog.Procedures], p => { w.Write(p.Schema); w.Write(p.Name); w.Write(p.Sql); });
     }
 
     private static Root ReadRoot(BinaryReader r, Dialect dialect)
@@ -690,6 +691,7 @@ internal sealed class Store : IDisposable
         }
         catalog = root.Catalog;
         foreach (var v in Many(r, () => new ViewDef(r.ReadString(), r.ReadString(), Many(r, r.ReadString), r.ReadString()))) catalog = catalog.With(v.Schema, v.Name, v);
+        if (more) foreach (var p in Many(r, () => new ProcedureDef(r.ReadString(), r.ReadString(), r.ReadString()))) catalog = catalog.With(p.Schema, p.Name, p);
         return root.WithCatalog(catalog);
     }
 

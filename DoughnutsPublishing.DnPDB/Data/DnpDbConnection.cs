@@ -95,6 +95,10 @@ public sealed class DnpDbConnection : DbConnection
         base.Dispose(disposing);
     }
 
+    /// <summary>For what PRINT says, in databases with the dialect of SQL Server.</summary>
+    public event EventHandler<DnpDbInfoMessageEventArgs>? InfoMessage;
+    internal void Tell(string message) => InfoMessage?.Invoke(this, new DnpDbInfoMessageEventArgs(message));
+
     internal ISession Require() => Session ?? throw new InvalidOperationException("The connection is not open.");
     internal void Track(DnpDbDataReader reader) => _readers.Add(reader);
     internal void Forget(DnpDbDataReader reader) => _readers.Remove(reader);
@@ -189,4 +193,10 @@ public sealed class DnpDbConnection : DbConnection
         table.Load(reader);
         return table;
     }
+}
+
+/// <summary>A message from the database that is no error.</summary>
+public sealed class DnpDbInfoMessageEventArgs(string message) : EventArgs
+{
+    public string Message => message;
 }

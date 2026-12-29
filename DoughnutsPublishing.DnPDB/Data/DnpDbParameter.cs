@@ -25,11 +25,8 @@ public sealed class DnpDbParameter : DbParameter
     public override int Size { get; set; }
     [AllowNull] public override string SourceColumn { get; set; } = string.Empty;
     public override bool SourceColumnNullMapping { get; set; }
-    public override ParameterDirection Direction
-    {
-        get => ParameterDirection.Input;
-        set { if (value != ParameterDirection.Input) throw new NotSupportedException("DnPDB parameters are input only."); }
-    }
+    /// <summary>Only databases with the dialect of SQL Server have others than <see cref="ParameterDirection.Input"/>.</summary>
+    public override ParameterDirection Direction { get; set; } = ParameterDirection.Input;
 
     internal DbType? Declared => _dbType;
     internal string PlainName => _name.TrimStart('@', ':');
@@ -51,6 +48,8 @@ public sealed class DnpDbParameterCollection : DbParameterCollection
     public override bool Contains(string value) => IndexOf(value) >= 0;
     public override void CopyTo(Array array, int index) => ((ICollection)_items).CopyTo(array, index);
     public override IEnumerator GetEnumerator() => _items.GetEnumerator();
+    internal bool HasOutput => _items.Exists(p => p.Direction != ParameterDirection.Input);
+    internal int IndexOfReturnValue() => _items.FindIndex(p => p.Direction == ParameterDirection.ReturnValue);
     public override int IndexOf(object value) => value is DnpDbParameter p ? _items.IndexOf(p) : -1;
     public override int IndexOf(string parameterName)
     {

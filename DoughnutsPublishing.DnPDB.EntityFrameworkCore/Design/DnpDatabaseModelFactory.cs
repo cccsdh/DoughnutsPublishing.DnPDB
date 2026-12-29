@@ -57,6 +57,8 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         {
             if (!tables.TryGetValue((r.Text(0), r.Text(1)), out var table)) continue;
             var (type, value, generated) = (r.Text(3), r.Maybe(5), r.Maybe(7));
+            // Some dialects show defaults in parentheses
+            while (value is ['(', .. var inner, ')'] && !inner.Contains('(') || value is ['(', '(', .., ')', ')']) value = value[1..^1];
             if (value != null && value.Equals("NULL", StringComparison.OrdinalIgnoreCase)) value = null;
             table.Columns.Add(new DatabaseColumn
             {

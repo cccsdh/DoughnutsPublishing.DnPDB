@@ -177,6 +177,8 @@ public sealed class DnpServer : IDisposable
         private Session? _session;
         private Registry.Entry? _entry;
         private readonly Dictionary<int, StatementResult> _cursors = [];
+        // What follows in batches that gave a result already
+        private readonly Dictionary<int, StatementResult> _following = [];
         private int _nextCursor;
 
         // A portion of rows ends with whichever comes first
@@ -326,6 +328,7 @@ public sealed class DnpServer : IDisposable
                 case Request.Create: w.Write(server.Create(r.ReadString(), Wire.ReadDialect(r))); break;
                 case Request.Delete: w.Write(server.Delete(r.ReadString())); break;
                 case Request.Execute: Execute(r, m, cancel); break;
+                case Request.Next: Write(_following.Remove(r.ReadInt32(), out var following) ? following : throw Err.Make("24000", "The results are not available any more."), m); break;
                 case Request.Drop: if (_cursors.Remove(r.ReadInt32(), out var dropped)) dropped.Dispose(); break;
                 case Request.Fetch:
                 {
@@ -353,8 +356,27 @@ public sealed class DnpServer : IDisposable
             var values = Store.ReadRow(r);
             var result = Session.Execute(script, index, values, types, deadline, cancel);
 
+            Write(result, m);
+        }
+
+        private void Write(StatementResult result, Wire.Message m)
+        {
             var w = m.Writer;
             w.Write(result.Affected);
+            w.Write7BitEncodedInt(result.Messages.Length);
+            foreach (var s in result.Messages) w.Write(s);
+            w.Write7BitEncodedInt(result.Outputs.Length);
+            foreach (var (slot, value, type) in result.Outputs)
+            {
+                w.Write7BitEncodedInt(slot);
+                Store.WriteType(w, type);
+                Store.WriteRow(w, [value]);
+            }
+            w.Write(result.Failure != null);
+            if (result.Failure != null) w.Write(result.Failure);
+            var next = result.More?.Invoke();
+            if (next != null) _following[++_nextCursor] = next;
+            w.Write(next == null ? 0 : _nextCursor);
             w.Write(result.Cols != null);
             if (result.Cols == null) return;
             var cursor = ++_nextCursor;
@@ -400,6 +422,7 @@ public sealed class DnpServer : IDisposable
         {
             foreach (var c in _cursors.Values) c.Dispose();
             _cursors.Clear();
+            _following.Clear();
             _session?.Dispose();
             _session = null;
             if (_entry != null) Registry.Release(_entry);
