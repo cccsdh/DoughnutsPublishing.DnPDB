@@ -57,6 +57,64 @@ internal static class DateMath
         return SqlValue.Months(months);
     }
 
+    // ---- Durations as numbers: 10203 is 1 year, 2 months and 3 days, or 1 hour, 2 minutes and 3 seconds; for timestamps, all six and a fraction
+
+    /// <summary>The difference of two values of the same type.</summary>
+    public static X Duration((X L, X R) sides)
+    {
+        var t = sides.L.Type;
+        var scale = Math.Min(t.Scale, 7);
+        var type = t.Code switch { SqlTypeCode.Date => new SqlType(SqlTypeCode.Numeric, 8), SqlTypeCode.Time => new SqlType(SqlTypeCode.Numeric, 6), _ => new SqlType(SqlTypeCode.Numeric, 14 + scale, scale) };
+        return new XCall("-", type, [sides.L, sides.R], (_, v) =>
+        {
+            var (a, b) = (v[0], v[1]);
+            var negative = SqlValue.Compare(a, b) < 0;
+            if (negative) (a, b) = (b, a);
+            var d = a.Kind == Kind.Time ? Clock(a.Bits - b.Bits) : Days(new DateTime(Ticks(a)), new DateTime(Ticks(b)), a.Kind != Kind.Date);
+            return SqlValue.Dec(Convert.Rescale(negative ? -d : d, type.Scale));
+        });
+
+        static decimal Clock(long ticks)
+        {
+            var s = new TimeSpan(ticks);
+            return s.Hours * 10000 + s.Minutes * 100 + s.Seconds + (decimal)(ticks % TimeSpan.TicksPerSecond) / TimeSpan.TicksPerSecond;
+        }
+
+        // A day that is missing is borrowed from the month of the earlier date
+        static decimal Days(DateTime a, DateTime b, bool time)
+        {
+            var clock = a.TimeOfDay.Ticks - b.TimeOfDay.Ticks;
+            var (year, month, day) = (a.Year - b.Year, a.Month - b.Month, a.Day - b.Day);
+            if (clock < 0) { clock += TimeSpan.TicksPerDay; day--; }
+            if (day < 0) { day += DateTime.DaysInMonth(b.Year, b.Month); month--; }
+            if (month < 0) { month += 12; year--; }
+            var date = year * 10000m + month * 100 + day;
+            return time ? date * 1000000 + Clock(clock) : date;
+        }
+    }
+
+    /// <summary>Whether a number has the digits of a duration that goes with a date, time or timestamp.</summary>
+    public static bool IsDuration(SqlType date, SqlType number) => date.Code switch
+    {
+        SqlTypeCode.Date => number is { Length: 8, Scale: 0 },
+        SqlTypeCode.Time => number is { Length: 6, Scale: 0 },
+        _ => number is { Length: 8, Scale: 0 } or { Length: 6, Scale: 0 } || number.Length == 14 + number.Scale
+    };
+
+    public static SqlValue ShiftBy(in SqlValue v, decimal duration, bool minus)
+    {
+        var whole = (long)decimal.Truncate(duration);
+        var (date, time) = v.Kind == Kind.Date || v.Kind != Kind.Time && Math.Abs(whole) is >= 1_000_000 and < 100_000_000 ? (whole, 0L) : (whole / 1_000_000, whole % 1_000_000);
+        var ticks = (time / 10000 * 3600 + time / 100 % 100 * 60 + time % 100) * TimeSpan.TicksPerSecond + (long)((duration - whole) * TimeSpan.TicksPerSecond);
+        var result = v;
+        if (date != 0)
+        {
+            result = Shift(result, SqlValue.Months(date / 10000 * 12 + date / 100 % 100), minus);
+            result = Shift(result, SqlValue.Span(date % 100 * TimeSpan.TicksPerDay), minus);
+        }
+        return ticks == 0 ? result : Shift(result, SqlValue.Span(ticks), minus);
+    }
+
     public static SqlType ExtractType(string field) => field == "SECOND" ? new SqlType(SqlTypeCode.Numeric, 19, 7) : SqlType.Integer;
 
     public static bool CanExtract(string field, SqlType t) => field switch

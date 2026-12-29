@@ -43,6 +43,7 @@ internal sealed class Ddl(Ctx c)
     {
         var schema = n.Schema ?? c.Session.Schema;
         if (schema == Catalog.Information) throw Err.Make("42501", "INFORMATION_SCHEMA cannot be changed.");
+        if (Catalog.Dialect.ImplicitSchemas && !Catalog.Schemas.Contains(schema)) _root = _root.WithCatalog(Catalog.WithSchema(schema));
         return Catalog.Schemas.Contains(schema) ? schema : throw Err.Make("3F000", $"There is no schema {schema}.");
     }
 
@@ -117,7 +118,7 @@ internal sealed class Ddl(Ctx c)
             broken = false;
             foreach (var v in Catalog.Views)
             {
-                try { new Binder(_root, v.Schema, [], false).Query(v.Query, null, null); }
+                try { new Binder(_root, v.Schema, [], false).Query(v.Query(Catalog.Dialect), null, null); }
                 catch (DnpDbException ex)
                 {
                     if (!cascade) throw Err.Make("2BP01", $"View {v.Schema}.{v.Name} depends on this: {ex.Message}");
@@ -161,7 +162,7 @@ internal sealed class Ddl(Ctx c)
         if (s.WithData)
         {
             var run = new Ctx { Root = _root, Session = c.Session, Params = [], Rows = new SqlValue[]?[b.Slots], Cache = new object?[b.Caches], Now = c.Now, Cancel = c.Cancel };
-            foreach (var _ in q.Op.Run(run)) rows.Add([.. run.Rows[q.Slot]!.Select((v, i) => Convert.Store(v, columns[i].Type, columns[i].Name, c.Zone)), SqlValue.Null]);
+            foreach (var _ in q.Op.Run(run)) rows.Add(Catalog.Dialect.Own([.. run.Rows[q.Slot]!.Select((v, i) => Convert.Store(v, columns[i].Type, columns[i].Name, c.Zone)), SqlValue.Null]));
         }
         Put(t, token =>
         {
@@ -279,7 +280,7 @@ internal sealed class Ddl(Ctx c)
         if (HasName(t, s.Name)) { if (s.IfNotExists) return; throw Err.Make("42P07", $"Table {t.Name} has an index or constraint {s.Name} already."); }
         var columns = Columns(t, s.Columns);
         foreach (var i in columns) CheckIndexable(t.Columns[i]);
-        Rebuild(t, t with { Indexes = [.. t.Indexes, new IndexDef(s.Name, columns, s.Unique)] });
+        Rebuild(t, t with { Indexes = [.. t.Indexes, new IndexDef(s.Name, columns, s.Unique) { NullsDistinct = s.ExcludeNulls || !(s.Unique && Catalog.Dialect.UniqueNulls) }] });
     }
 
     // ---- Views and sequences
@@ -424,7 +425,7 @@ internal sealed class Ddl(Ctx c)
         DnpDbException InUse(string what) => Err.Make("2BP01", $"Column {a.Name} of table {t.Name} is used by {what}.");
     }
 
-    private static bool Uses(string sql, string column) => Lexer.Read(sql).Exists(k => k.Kind is TokenKind.Word or TokenKind.Quoted && k.Text == column);
+    private bool Uses(string sql, string column) => Lexer.Read(sql, Catalog.Dialect).Exists(k => k.Kind is TokenKind.Word or TokenKind.Quoted && k.Text == column);
 
     private bool IsTarget(TableDef t, IndexDef i) =>
         Catalog.ReferencesTo(t.Id).Exists(r => r.Key.TargetColumns.Length == i.Columns.Length && r.Key.TargetColumns.All(i.Columns.Contains)
@@ -439,6 +440,7 @@ internal sealed class Ddl(Ctx c)
 
     private void Drop(TableDef t, DropConstraint a)
     {
+        if (a.Name == null) a = a with { Name = t.PrimaryKey?.Name ?? throw Err.Make("42704", $"Table {t.Name} has no primary key.") };
         if (Array.Find(t.Indexes, i => i.Constraint && i.Name == a.Name) is { } index)
         {
             if (IsTarget(t, index))
@@ -467,7 +469,7 @@ internal sealed class Ddl(Ctx c)
 
         string Replace(string sql)
         {
-            foreach (var k in Lexer.Read(sql).AsEnumerable().Reverse())
+            foreach (var k in Lexer.Read(sql, Catalog.Dialect).AsEnumerable().Reverse())
                 if (k.Kind is TokenKind.Word or TokenKind.Quoted && k.Text == a.From) sql = sql[..k.Start] + Quote(a.To) + sql[k.End..];
             return sql;
         }
@@ -530,8 +532,9 @@ internal sealed class Ddl(Ctx c)
                     var next = (SqlValue[])row.Clone();
                     // Text forms depend on the old type; what does not fit is an error, not cut off
                     var v = next[at];
-                    if (!v.IsNull && a.Type!.IsString && v.Kind != Kind.String) v = SqlValue.Str(Convert.ToText(v, x.Type));
+                    if (!v.IsNull && a.Type!.IsString && v.Kind != Kind.String) v = Catalog.Dialect.String(Convert.ToText(v, x.Type));
                     next[at] = Convert.Store(v, a.Type!, x.Name, c.Zone);
+                    Catalog.Dialect.Own(next);
                     return next;
                 });
                 CheckRows(Catalog.Table(t.Id));
@@ -657,7 +660,7 @@ internal sealed class Ddl(Ctx c)
                 return;
             default:
                 if (Find<TableDef>(s.Name) is not { } t) { if (s.IfExists) return; throw Binder.NoTable(Catalog, s.Name); }
-                if (Catalog.ReferencesTo(t.Id).Find(r => r.Table.Id != t.Id) is { Key: not null } used && !s.Cascade) throw Err.Make("2BP01", $"Foreign key {used.Key.Name} of table {used.Table.Name} refers to table {t.Name}.");
+                if (Catalog.ReferencesTo(t.Id).Find(r => r.Table.Id != t.Id) is { Key: not null } used && !s.Cascade && !Catalog.Dialect.DropsReferences) throw Err.Make("2BP01", $"Foreign key {used.Key.Name} of table {used.Table.Name} refers to table {t.Name}.");
                 DropReferences(t, _ => true);
                 _root = _root.WithTable(Catalog.Without(t.Schema, t.Name), t, _ => null);
                 CheckViews(s.Cascade);

@@ -54,9 +54,20 @@ internal sealed partial class Binder
                 }
             }
         }
-        try { return BindCore(e, scope); }
+        try
+        {
+            var x = BindCore(e, scope);
+            return _dialect.PadsStrings ? Marked(x, e is FunctionExpr { Name: "LISTAGG" }) : x;
+        }
         catch (DnpDbException ex) when (ex.Position < 0 && e.Pos >= 0) { throw Err.Make(ex.SqlState, ex.Message, e.Pos); }
     }
+
+    /// <summary>
+    /// Every string of such a dialect has to say that it compares with blanks. Columns do, because all that is written, loaded or computed does;
+    /// parameters are marked when a statement starts.
+    /// </summary>
+    private static X Marked(X x, bool always = false) => !x.Type.IsString || !always && x is XCol or XParam or XPadded or XCoalesce ? x
+        : x is XConst c ? new XConst(c.Value.Padded(), c.Type) : new XPadded(x);
 
     private X Column(ColumnExpr e, Scope scope)
     {
@@ -151,7 +162,7 @@ internal sealed partial class Binder
             }
             case LikeExpr l:
             {
-                X s = Bind(l.E, scope), p = Bind(l.Pattern, scope);
+                X s = Assigned(Bind(l.E, scope), SqlType.VarChar), p = Bind(l.Pattern, scope);
                 var escape = l.Escape == null ? null : Bind(l.Escape, scope);
                 foreach (var x in new[] { s, p, escape })
                     if (x is { Type: { IsString: false, IsNull: false } }) throw Err.Make("42804", $"LIKE compares strings, not {x.Type}.", l.Pos);
@@ -199,7 +210,7 @@ internal sealed partial class Binder
                 return new XSubquery(SubqueryUse.Scalar, q.Op, q.Slot, NewCache(), [], default, q.Cols[0].Type);
             }
             case RowExpr r: throw Err.Make("42601", "A row can only be compared with another row.", r.Pos);
-            case CaseExpr c: return Case(c, scope);
+            case CaseExpr c: return Perhaps(() => Case(c, scope));
             case CastExpr c: return Cast(Bind(c.E, scope), c.Type, c.Pos);
             case ExtractExpr x:
             {
@@ -215,7 +226,22 @@ internal sealed partial class Binder
             {
                 var s = Find<SequenceDef>(n.Sequence) ?? throw Err.Make("42704", $"There is no sequence {n.Sequence}.", n.Pos);
                 var (schemaName, name) = (s.Schema, s.Name);
-                return new XCall($"NEXT VALUE FOR {name}", s.Type, [], (c, _) => SqlValue.Int((c.Root.Catalog.Find(schemaName, name) as SequenceDef ?? throw Err.Make("42704", $"There is no sequence {name}.")).Take()), true, true);
+                var remember = _dialect.RemembersNumbers;
+                // A row gets one number, however often it asks
+                if (remember && !_taken.Add((schemaName, name))) return new XCall($"NEXT VALUE FOR {name}", s.Type, [], (c, _) => SqlValue.Int(c.Session.LastNumbers[(schemaName, name)]), true, true);
+                return new XCall($"NEXT VALUE FOR {name}", s.Type, [], (c, _) =>
+                {
+                    var n = (c.Root.Catalog.Find(schemaName, name) as SequenceDef ?? throw Err.Make("42704", $"There is no sequence {name}.")).Take();
+                    if (remember) c.Session.LastNumbers[(schemaName, name)] = n;
+                    return SqlValue.Int(n);
+                }, true, true);
+            }
+            case PreviousValueExpr p:
+            {
+                var s = Find<SequenceDef>(p.Sequence) ?? throw Err.Make("42704", $"There is no sequence {p.Sequence}.", p.Pos);
+                var key = (s.Schema, s.Name);
+                return new XCall($"PREVIOUS VALUE FOR {s.Name}", s.Type, [], (c, _) =>
+                    c.Session.LastNumbers.TryGetValue(key, out var n) ? SqlValue.Int(n) : throw Err.Make("51035", $"This session has not taken a value of sequence {key.Name} yet, so there is no previous one."), true, true);
             }
             case IsJsonExpr j:
             {
@@ -276,24 +302,84 @@ internal sealed partial class Binder
 
     // ---- Types
 
+    /// <summary>The type that holds values of both; strings give way to other types where they convert by themselves.</summary>
+    private SqlType? Common(SqlType a, SqlType b) => SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
+
+    // What a string becomes when it meets a value of another type
+    private static SqlType? Other(SqlType t) => t.IsNumber ? SqlType.DecFloat : t.IsDateTime || t.Code is SqlTypeCode.Boolean or SqlTypeCode.Uuid || t.IsBinary ? t : null;
+
+    /// <summary>A value on its way into a column or argument of a type, where the dialect converts it without being asked. Otherwise, it stays as it is.</summary>
+    public X Assigned(X x, SqlType to)
+    {
+        var from = x.Type;
+        if (from.IsNull || to.IsNull) return x;
+        if (_dialect.ConvertsImplicitly)
+        {
+            if (from.IsString && Other(to) != null) return FromText(x, to);
+            if (to.IsString && (from.IsNumber || from.IsDateTime || from.Code == SqlTypeCode.Boolean)) return ToText(x);
+        }
+        return CutDecimals(x, to);
+    }
+
+    // DECFLOAT is the exception that is rounded
+    private X CutDecimals(X x, SqlType to)
+    {
+        if (!_dialect.TruncatesDecimals || to is not { Code: SqlTypeCode.Numeric, Length: >= 0 } || !x.Type.IsNumber || x.Type.IsInteger || x.Type.Code == SqlTypeCode.DecFloat || x.Type is { Code: SqlTypeCode.Numeric, Length: >= 0 } && x.Type.Scale <= to.Scale) return x;
+        var scale = to.Scale;
+        return Constant(new XCall("CUT", SqlType.Numeric, [x], (_, v) => SqlValue.Dec(decimal.Round(v[0].AsDecimal, scale, MidpointRounding.ToZero))));
+    }
+
+    /// <summary>What does not depend on anything is computed once, which also lets an index use it.</summary>
+    private static X Constant(X x) => x is XCall { Args: [XConst c] } ? new XConst(c.Value.IsNull ? c.Value : x.Eval(null!), x.Type) : x;
+
+    private X FromText(X x, SqlType to)
+    {
+        if (to.IsDateTime && _dialect.ReadsText is { } read)
+            return Constant(new XCall($"{to}", to, [x], (_, v) => read(v[0].AsString, to) is { } value ? Convert.Cast(value, to) : throw Err.Make("22007", $"'{v[0].AsString}' is not a valid {to}.")));
+        if (to.IsBinary) return Constant(new XCall($"{to}", to, [x], (_, v) => Convert.Cast(SqlValue.Bytes(System.Text.Encoding.UTF8.GetBytes(v[0].AsString)), to)));
+        if (to is { Code: SqlTypeCode.Numeric, Length: >= 0 } && _dialect.TruncatesDecimals)
+            return new XCast(Constant(new XCall("CUT", SqlType.Numeric, [x], (_, v) => SqlValue.Dec(decimal.Round(Convert.Cast(v[0], SqlType.DecFloat).AsDecimal, to.Scale, MidpointRounding.ToZero)))), to);
+        return Constant(new XCall($"{to}", to, [x], (_, v) => Convert.Cast(v[0], to)));
+    }
+
+    /// <summary>The text of a value as the dialect writes it.</summary>
+    public X ToText(X x)
+    {
+        if (x.Type.IsString || x.Type.IsNull) return x;
+        if (_dialect.WritesText is not { } write) return new XCast(x, SqlType.VarChar);
+        var from = x.Type;
+        return Marked(Constant(new XCall("TEXT", SqlType.VarChar, [x], (_, v) => SqlValue.Str(write(v[0], from)))));
+    }
+
     /// <summary>Gives an expression another type. Values that are stored alike need no conversion.</summary>
     public X Coerce(X x, SqlType type)
     {
+        if (_dialect.ConvertsImplicitly && x.Type.IsString != type.IsString && x is not XConst { Value.IsNull: true } && !x.Type.IsNull && !type.IsNull) return Assigned(x, type);
         if (x is XConst { Value.IsNull: true }) return new XConst(SqlValue.Null, type);
         if (x.Type.IsNull || type.IsNull || x.Type.Kind == type.Kind && x.Type.Code != SqlTypeCode.Char == (type.Code != SqlTypeCode.Char)) return x;
-        return new XCast(x, type);
+        return _dialect.PadsStrings ? Marked(new XCast(x, type)) : new XCast(x, type);
     }
 
     public X[] Unify(X[] xs, int position, out SqlType type)
     {
         type = SqlType.Null;
-        foreach (var x in xs) type = SqlType.Common(type, x.Type) ?? throw Err.Make("42804", $"{type} and {x.Type} do not go together. Add a CAST.", position);
+        foreach (var x in xs) type = Common(type, x.Type) ?? throw Err.Make("42804", $"{type} and {x.Type} do not go together. Add a CAST.", position);
         var t = type;
         return Array.ConvertAll(xs, x => Coerce(x, t));
     }
 
-    private static X Cast(X x, SqlType type, int position)
+    public X Cast(X x, SqlType type, int position)
     {
+        if (_dialect.ConvertsImplicitly && !x.Type.IsNull)
+        {
+            if (x.Type.IsString && type.IsDateTime) return FromText(x, type);
+            if (x.Type.IsString && type.IsNumber || x.Type.IsNumber) x = Assigned(x, type.IsNumber ? type : x.Type);
+            if (type.IsString && !x.Type.IsString && Convert.CanCast(x.Type, type))
+            {
+                // What does not fit is cut off, as with strings
+                return new XCast(ToText(x), type);
+            }
+        }
         if (!Convert.CanCast(x.Type, type)) throw Err.Make("42846", $"{x.Type} cannot be converted to {type}.", position);
         if (x is XConst { Value.IsNull: true }) return new XConst(SqlValue.Null, type);
         if (x.Type.IsInterval && type.IsNumber)
@@ -309,6 +395,12 @@ internal sealed partial class Binder
     /// <summary>Makes two sides comparable. The side that is a column stays as it is when possible, so that an index can serve it.</summary>
     private (X, X) Match(X l, X r, int position)
     {
+        if (_dialect.ConvertsImplicitly && !SqlType.Comparable(l.Type, r.Type))
+        {
+            // The string becomes what the other side is, so that an index on that side still serves
+            if (l.Type.IsString && Other(r.Type) is { } a) l = FromText(l, a);
+            else if (r.Type.IsString && Other(l.Type) is { } b) r = FromText(r, b);
+        }
         if (!SqlType.Comparable(l.Type, r.Type)) throw Err.Make("42804", $"{l.Type} cannot be compared with {r.Type}.{Hint(l, r)}", position);
         if (l.Type.IsNull || r.Type.IsNull) return (l, r);
         if (l.Type.Code == SqlTypeCode.Json) throw Err.Make("42883", "JSON values cannot be compared. Use JSON_VALUE.", position);
@@ -317,6 +409,7 @@ internal sealed partial class Binder
             var type = SqlType.Common(l.Type, r.Type)!;
             return (Coerce(l, type), Coerce(r, type));
         }
+        if (_dialect.PadsStrings) return (l, r);
         if (l.Type.Code == SqlTypeCode.Char && l.Type.Length > (r.Type.Code == SqlTypeCode.Char ? r.Type.Length : -1)) r = Padded(r, l.Type.Length);
         else if (r.Type.Code == SqlTypeCode.Char && r.Type.Length > (l.Type.Code == SqlTypeCode.Char ? l.Type.Length : -1)) l = Padded(l, r.Type.Length);
         return (l, r);
@@ -342,6 +435,13 @@ internal sealed partial class Binder
                 _ => " Add a CAST."
             };
         }
+    }
+
+    /// <summary>Equal, or both NULL.</summary>
+    public X Same(X l, X r, int position)
+    {
+        (l, r) = Match(l, r, position);
+        return new XSame(l, r);
     }
 
     public X Compare(BinOp op, X l, X r, int position)
@@ -371,7 +471,7 @@ internal sealed partial class Binder
         {
             var e = Bind(i.E, scope);
             var items = i.Items.Select(x => Bind(x, scope)).ToArray();
-            var plain = e.Type.Code != SqlTypeCode.Char;
+            var plain = e.Type.Code != SqlTypeCode.Char || _dialect.PadsStrings;
             for (var k = 0; k < items.Length; k++)
             {
                 var (l, r) = Match(e, items[k], i.Pos);
@@ -394,8 +494,18 @@ internal sealed partial class Binder
 
     // ---- Arithmetic
 
+    // What only one branch takes from a sequence is not there for the rest of the row
+    private X Perhaps(Func<X> bind)
+    {
+        var before = _taken;
+        _taken = [.. before];
+        try { return bind(); }
+        finally { _taken = before; }
+    }
+
     private X Arithmetic(BinOp op, X l, X r, int position)
     {
+        if (_dialect.ConvertsImplicitly) (l, r) = Operands(op, l, r);
         SqlType a = l.Type, b = r.Type;
         if (op == BinOp.Concat)
         {
@@ -410,14 +520,28 @@ internal sealed partial class Binder
         if (a.IsInterval && b.IsInterval && op is BinOp.Add or BinOp.Sub && a.Code == b.Code) return Shift(SqlType.Common(a, b)!, l, r);
         if (a.IsInterval && b.IsNumber && op is BinOp.Mul or BinOp.Div && a.IsInterval && b.IsNumber) return Scale(l, r, op == BinOp.Div);
         if (a.IsNumber && b.IsInterval && op == BinOp.Mul) return Scale(r, l, false);
+        if (_dialect.DecimalDurations && a.Code == SqlTypeCode.Date && b.Code == SqlTypeCode.IntervalDT && b.From != IntervalField.Day) throw Err.Make("42816", "A DATE has no hours, minutes or seconds. Use TIMESTAMP.", position);
+        // Whole numbers are days, and seconds for TIME
+        if (_dialect.DecimalDurations && a.IsDateTime && b.IsInteger && op is BinOp.Add or BinOp.Sub && a.IsDateTime && b.IsInteger) return Arithmetic(op, l, Unit(a, r), position);
+        if (_dialect.DecimalDurations && a.IsInteger && b.IsDateTime && op == BinOp.Add) return Arithmetic(op, r, Unit(b, l), position);
         if (a.IsDateTime && b.IsInterval && op is BinOp.Add or BinOp.Sub && Fits(a, b)) return Shift(Finer(a, b), l, r);
         if (a.IsInterval && b.IsDateTime && op == BinOp.Add && Fits(b, a)) return Shift(Finer(b, a), r, l);
-        if (a.IsDateTime && b.IsDateTime && op == BinOp.Sub && SqlType.Comparable(a, b)) return Difference(l, r, position);
+        if (a.IsDateTime && b.IsDateTime && op == BinOp.Sub && SqlType.Comparable(a, b)) return _dialect.DecimalDurations ? DateMath.Duration(Match(l, r, position)) : Difference(l, r, position);
+        if (_dialect.DecimalDurations && a.IsDateTime && b.Code == SqlTypeCode.Numeric && op is BinOp.Add or BinOp.Sub && DateMath.IsDuration(a, b))
+        {
+            var minus = op == BinOp.Sub;
+            return new XCall(minus ? "-" : "+", a, [l, r], (_, v) => DateMath.ShiftBy(v[0], v[1].AsDecimal, minus));
+        }
         if (a.IsNull && b.IsInterval || a.IsInterval && b.IsNull || a.IsNull && b.IsDateTime || a.IsDateTime && b.IsNull) return new XConst(SqlValue.Null, a.IsNull ? b : a);
 
         var hint = a.IsString && b.IsString && op == BinOp.Add ? " ISO SQL joins strings with ||."
+            : a.IsDateTime && b.IsNumber && _dialect.Db2Syntax ? " Say what to add, as in + 1 DAY."
             : a.IsDateTime && b.IsNumber ? " Add an interval, such as INTERVAL '1' DAY or n * INTERVAL '1' DAY." : "";
         throw Err.Make("42804", $"{XArith.Symbol(op)} does not work with {a} and {b}.{hint}", position);
+
+        X Unit(SqlType date, X n) => date.Code == SqlTypeCode.Time
+            ? Arithmetic(BinOp.Mul, n, new XConst(SqlValue.Span(TimeSpan.TicksPerSecond), new SqlType(SqlTypeCode.IntervalDT, 18, 0, IntervalField.Second, IntervalField.Second)), position)
+            : Arithmetic(BinOp.Mul, n, new XConst(SqlValue.Span(TimeSpan.TicksPerDay), new SqlType(SqlTypeCode.IntervalDT, 18, 0, IntervalField.Day, IntervalField.Day)), position);
 
         static int Sum(int x, int y) => x < 0 || y < 0 ? -1 : x + y;
         static bool Fits(SqlType date, SqlType interval) => date.Code != SqlTypeCode.Time || interval.Code == SqlTypeCode.IntervalDT;
@@ -451,6 +575,15 @@ internal sealed partial class Binder
         }
     }
 
+    private (X, X) Operands(BinOp op, X l, X r)
+    {
+        if (op == BinOp.Concat) return l.Type.IsBinary || r.Type.IsBinary ? (l, r) : (Assigned(l, SqlType.VarChar), Assigned(r, SqlType.VarChar));
+        if (l.Type.IsString && r.Type.IsNumber || l.Type.IsNumber && r.Type.IsString || l.Type.IsString && r.Type.IsString) return (Assigned(l, SqlType.DecFloat), Assigned(r, SqlType.DecFloat));
+        if (op == BinOp.Sub && l.Type.IsDateTime && r.Type.IsString) return (l, FromText(r, l.Type));
+        if (op == BinOp.Sub && r.Type.IsDateTime && l.Type.IsString) return (FromText(l, r.Type), r);
+        return (l, r);
+    }
+
     private static SqlType Result(SqlType a, SqlType b)
     {
         if (a.IsNull && b.IsNull) return SqlType.Integer;
@@ -479,12 +612,15 @@ internal sealed partial class Binder
     private X IntervalOf(IntervalOfExpr i, Scope scope)
     {
         var type = i.Type with { Length = 18 };
-        if (i.E is BinaryExpr { Op: BinOp.Sub } b && type.Code == SqlTypeCode.IntervalYM)
+        if (i.E is BinaryExpr { Op: BinOp.Sub } b && (type.Code == SqlTypeCode.IntervalYM || _dialect.DecimalDurations))
         {
             X l = Bind(b.L, scope), r = Bind(b.R, scope);
-            if (l.Type.IsDateTime && r.Type.IsDateTime) return new XCast(Difference(l, r, i.Pos, months: true), type);
+            if (l.Type.IsDateTime && r.Type.IsDateTime) return new XCast(Difference(l, r, i.Pos, months: type.Code == SqlTypeCode.IntervalYM), type);
         }
         var x = Bind(i.E, scope);
+        // (n + 1) DAY
+        if (_dialect.DecimalDurations && x.Type.IsNumber && type.From == type.To)
+            return Arithmetic(BinOp.Mul, x, new XConst(type.Code == SqlTypeCode.IntervalYM ? SqlValue.Months(type.From == IntervalField.Year ? 12 : 1) : SqlValue.Span(Convert.Unit(type.From)), type), i.Pos);
         if (x.Type.Code != type.Code && !x.Type.IsNull) throw Err.Make("42804", $"{type} can only follow the difference of two dates or times, not {x.Type}.", i.Pos);
         return new XCast(x, type);
     }
@@ -514,7 +650,11 @@ internal sealed partial class Binder
         if (f.Name == "GROUPING") return GroupingOf(f, scope);
         if (f.Over != null) return Window(f, scope);
         if (WindowNames.Contains(f.Name)) throw Err.Make("42P20", $"{f.Name} needs OVER (...).", f.Pos);
-        if (!AggregateNames.Contains(f.Name)) return Functions.Bind(this, f, [.. f.Args.Select(a => Bind(a, scope))]);
+        if (!AggregateNames.Contains(f.Name))
+        {
+            var args = f.Name is "COALESCE" or "VALUE" or "NVL" or "IFNULL" or "NVL2" or "DECODE" ? f.Args.Select(a => Perhaps(() => Bind(a, scope))) : f.Args.Select(a => Bind(a, scope));
+            return Functions.Bind(this, f, [.. args]);
+        }
         if (Owner(f, scope) is var owner && owner != scope)
         {
             if (owner.Group == null) throw Err.Make("42803", $"{f.Name} belongs to an outer query, which has no grouping{(owner.Place == null ? "" : $" in {owner.Place}")}.", f.Pos);
@@ -553,12 +693,13 @@ internal sealed partial class Binder
         {
             case "COUNT":
                 if (!f.Star) Need(1);
-                type = SqlType.BigInt;
+                type = _dialect.WholeAggregates ? SqlType.Integer : SqlType.BigInt;
                 break;
             case "SUM" or "AVG":
                 Need(1);
+                args[0] = Assigned(args[0], args[0].Type.IsString ? SqlType.DecFloat : args[0].Type);
                 if (!args[0].Type.IsNumber && !args[0].Type.IsInterval && !args[0].Type.IsNull) throw Wrong("a number");
-                type = args[0].Type.IsInterval ? args[0].Type with { Length = 18 } : args[0].Type.IsFloat ? SqlType.Double : args[0].Type.Code == SqlTypeCode.DecFloat ? SqlType.DecFloat
+                type = _dialect.WholeAggregates && args[0].Type.IsInteger ? args[0].Type.Code == SqlTypeCode.BigInt ? SqlType.BigInt : SqlType.Integer : args[0].Type.IsInterval ? args[0].Type with { Length = 18 } : args[0].Type.IsFloat ? SqlType.Double : args[0].Type.Code == SqlTypeCode.DecFloat ? SqlType.DecFloat
                     : args[0].Type.IsDecimal || f.Name == "AVG" ? SqlType.Numeric : SqlType.BigInt;
                 break;
             case "MIN" or "MAX" or "ANY_VALUE":
@@ -573,6 +714,7 @@ internal sealed partial class Binder
                 break;
             case "LISTAGG":
                 if (args.Length is not (1 or 2)) Need(2);
+                args = Array.ConvertAll(args, a => Assigned(a, SqlType.VarChar));
                 if (Array.Exists(args, a => !a.Type.IsString && !a.Type.IsNull)) throw Wrong("a string");
                 type = SqlType.VarChar;
                 break;

@@ -44,6 +44,8 @@ internal sealed record AtZoneExpr(Expr E, Expr? Zone) : Expr { public override I
 /// <summary>(a - b) DAY TO SECOND</summary>
 internal sealed record IntervalOfExpr(Expr E, SqlType Type) : Expr { public override IEnumerable<Expr> Kids => [E]; }
 internal sealed record NextValueExpr(ObjectName Sequence) : Expr;
+/// <summary>The number that this session took from a sequence last.</summary>
+internal sealed record PreviousValueExpr(ObjectName Sequence) : Expr;
 internal sealed record OverlapsExpr(RowExpr L, RowExpr R) : Expr { public override IEnumerable<Expr> Kids => [L, R]; }
 internal sealed record FunctionExpr(string Name, List<Expr> Args) : Expr
 {
@@ -128,6 +130,8 @@ internal abstract record Statement
 }
 
 internal sealed record QueryStatement(Query Query) : Statement;
+/// <summary>Accepted, but without an effect here, such as GRANT in some dialects.</summary>
+internal sealed record NoStatement : Statement;
 internal sealed record ExplainStatement(Statement Inner) : Statement;
 internal sealed record InsertStatement(ObjectName Table, List<string>? Columns, Query? Source, bool? OverridingSystem) : Statement { public int Pos { get; init; } = -1; }
 internal sealed record Assignment(List<string> Columns, Expr Value, int Pos);
@@ -176,7 +180,11 @@ internal sealed record CreateTableStatement(ObjectName Name, List<ColumnSpec> Co
     public bool WithData { get; init; }
 }
 internal sealed record CreateViewStatement(ObjectName Name, List<string>? Columns, Query Query, string Sql, bool Replace) : Statement;
-internal sealed record CreateIndexStatement(string Name, ObjectName Table, List<string> Columns, bool Unique, bool IfNotExists) : Statement;
+internal sealed record CreateIndexStatement(string Name, ObjectName Table, List<string> Columns, bool Unique, bool IfNotExists) : Statement
+{
+    /// <summary>Whether rows with NULL are left out of the check that values are unique.</summary>
+    public bool ExcludeNulls { get; init; }
+}
 internal sealed record CreateSequenceStatement(ObjectName Name, SequenceOptions Options, bool IfNotExists) : Statement;
 internal sealed record AlterSequenceStatement(ObjectName Name, SequenceOptions Options, HashSet<string> Given) : Statement;
 internal sealed record CreateSchemaStatement(string Name, bool IfNotExists) : Statement;
@@ -188,7 +196,8 @@ internal abstract record AlterAction;
 internal sealed record AddColumn(ColumnSpec Column, bool IfNotExists) : AlterAction;
 internal sealed record DropColumn(string Name, bool IfExists, bool Cascade) : AlterAction;
 internal sealed record AddConstraint(ConstraintSpec Constraint) : AlterAction;
-internal sealed record DropConstraint(string Name, bool IfExists, bool Cascade) : AlterAction;
+/// <summary>Without a name, the primary key.</summary>
+internal sealed record DropConstraint(string? Name, bool IfExists, bool Cascade) : AlterAction;
 internal sealed record RenameColumn(string From, string To) : AlterAction;
 internal enum ColumnChange : byte { Type, SetDefault, DropDefault, SetNotNull, DropNotNull, DropIdentity, AddIdentity, RestartIdentity, DropExpression }
 internal sealed record AlterColumn(string Name, ColumnChange Change) : AlterAction

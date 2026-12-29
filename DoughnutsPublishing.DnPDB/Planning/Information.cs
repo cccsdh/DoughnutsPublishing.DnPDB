@@ -6,13 +6,13 @@ internal sealed record Information(string Name, Col[] Cols, Func<Ctx, IEnumerabl
 {
     public static Information? Find(string name) => Array.Find(All, v => v.Name == name);
 
-    private static SqlValue S(string? s) => s == null ? SqlValue.Null : SqlValue.Str(s);
-    private static SqlValue N(long? n) => n is { } v ? SqlValue.Int(v) : SqlValue.Null;
+    public static SqlValue S(string? s) => s == null ? SqlValue.Null : SqlValue.Str(s);
+    public static SqlValue N(long? n) => n is { } v ? SqlValue.Int(v) : SqlValue.Null;
     private static SqlValue YesNo(bool b) => SqlValue.Str(b ? "YES" : "NO");
     private static string Rule(RefAction a) => a switch { RefAction.NoAction => "NO ACTION", RefAction.SetNull => "SET NULL", RefAction.SetDefault => "SET DEFAULT", _ => a.ToString().ToUpperInvariant() };
 
     // Names ending in # are numbers
-    private static Information View(string name, string cols, Func<Ctx, SqlValue, IEnumerable<SqlValue[]>> rows) =>
+    public static Information View(string name, string cols, Func<Ctx, SqlValue, IEnumerable<SqlValue[]>> rows) =>
         new(name, [.. cols.Split(' ').Select(c => c.EndsWith('#') ? new Col(c[..^1], SqlType.BigInt) : new Col(c, SqlType.VarChar))], c => rows(c, S(c.Session.Database.Name)));
 
     private static readonly Information[] All =
@@ -27,7 +27,7 @@ internal sealed record Information(string Name, Col[] Cols, Func<Ctx, IEnumerabl
         View("COLUMNS", "TABLE_CATALOG TABLE_SCHEMA TABLE_NAME COLUMN_NAME ORDINAL_POSITION# COLUMN_DEFAULT IS_NULLABLE DATA_TYPE CHARACTER_MAXIMUM_LENGTH# NUMERIC_PRECISION# NUMERIC_SCALE# DATETIME_PRECISION# INTERVAL_TYPE " +
             "IS_IDENTITY IDENTITY_GENERATION IDENTITY_START# IDENTITY_INCREMENT# IS_GENERATED GENERATION_EXPRESSION COLUMN_TYPE", (c, db) =>
             c.Root.Catalog.Tables.SelectMany(t => t.Columns.Select((x, i) => Column(db, t.Schema, t.Name, x, i)))
-                .Concat(c.Root.Catalog.Views.SelectMany(v => new Binder(c.Root, v.Schema, [], false).Query(v.Query, null, null).Cols.Select((x, i) =>
+                .Concat(c.Root.Catalog.Views.SelectMany(v => new Binder(c.Root, v.Schema, [], false).Query(v.Query(c.Root.Catalog.Dialect), null, null).Cols.Select((x, i) =>
                     Column(db, v.Schema, v.Name, new ColumnDef(v.Columns?[i] ?? x.Name, x.Type) { Nullable = x.Nullable }, i))))),
         View("TABLE_CONSTRAINTS", "CONSTRAINT_CATALOG CONSTRAINT_SCHEMA CONSTRAINT_NAME TABLE_CATALOG TABLE_SCHEMA TABLE_NAME CONSTRAINT_TYPE IS_DEFERRABLE INITIALLY_DEFERRED ENFORCED NULLS_DISTINCT", (c, db) =>
             c.Root.Catalog.Tables.SelectMany(t => t.Indexes.Where(i => i.Constraint).Select(i => (i.Name, Type: i.Primary ? "PRIMARY KEY" : "UNIQUE", Distinct: i.Primary ? null : i.NullsDistinct ? "YES" : "NO"))
@@ -59,7 +59,7 @@ internal sealed record Information(string Name, Col[] Cols, Func<Ctx, IEnumerabl
             }))))
     ];
 
-    private static IndexDef? KeyOf(Ctx c, ForeignDef f) =>
+    public static IndexDef? KeyOf(Ctx c, ForeignDef f) =>
         Array.Find(c.Root.Catalog.Table(f.Target).Indexes, i => i.Unique && i.Columns.Length == f.TargetColumns.Length && i.Columns.All(f.TargetColumns.Contains));
 
     private static SqlValue[] Column(SqlValue db, string schema, string table, ColumnDef x, int i)

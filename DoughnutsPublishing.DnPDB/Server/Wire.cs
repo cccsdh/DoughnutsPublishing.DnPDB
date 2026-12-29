@@ -23,7 +23,7 @@ internal static class Wire
 {
     public const int DefaultPort = 9193;
     /// <summary>Changes whenever the messages do. Client and server must have the same.</summary>
-    public const ushort Version = 1;
+    public const ushort Version = 2;
     /// <summary>Starts every connection, so that anything else, such as a web browser, is turned away at once.</summary>
     public static ReadOnlySpan<byte> Hello => "DnPDB\0"u8;
     public const int HelloLength = 8;
@@ -97,6 +97,9 @@ internal static class Wire
         var n = BinaryPrimitives.ReadInt32LittleEndian(head);
         return n >= 0 && n <= limit ? n : throw new InvalidDataException("The message has no valid length.");
     }
+
+    public static void WriteDialect(BinaryWriter w, DnpDialect? d) => w.Write(d is { } id ? (byte)id : byte.MaxValue);
+    public static DnpDialect? ReadDialect(BinaryReader r) => r.ReadByte() is var b && b == byte.MaxValue ? null : (DnpDialect)b;
 
     public static void Write(this BinaryWriter w, Exception ex)
     {

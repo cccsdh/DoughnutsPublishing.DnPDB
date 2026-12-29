@@ -9,6 +9,7 @@ internal sealed partial class Parser
         var t = Current;
         if (IsSymbol("(") || StartsQuery()) return new QueryStatement(ParseQueryExpression());
         if (t.Kind != TokenKind.Word) throw Unexpected("a statement");
+        if (_dialect.Db2Syntax && Db2Statement() is { } special) return special;
         _i++;
         switch (t.Text)
         {
@@ -22,6 +23,7 @@ internal sealed partial class Parser
                 var target = QualifiedName("a table name");
                 var restart = Try("RESTART", "IDENTITY");
                 if (!restart) Try("CONTINUE", "IDENTITY");
+                if (_dialect.Db2Syntax) restart |= Db2TruncateOptions();
                 return new TruncateStatement(target, restart);
             case "CREATE": _writes = true; return ParseCreate();
             case "ALTER": _writes = true; return ParseAlter();
@@ -73,8 +75,10 @@ internal sealed partial class Parser
 
     private SetStatement ParseSet()
     {
+        if (_dialect.Db2Syntax && IsAt(1, "SCHEMA")) Try("CURRENT");
         if (Try("SCHEMA"))
         {
+            if (_dialect.Db2Syntax) TrySymbol("=");
             if (Current.Kind == TokenKind.String) return new SetStatement("SCHEMA", _tokens[_i++].Text);
             return new SetStatement("SCHEMA", Name());
         }
@@ -116,7 +120,7 @@ internal sealed partial class Parser
         }
         var name = Name("a column name");
         // Some write the table's name in front
-        if (TrySymbol(".")) throw Err.Syntax("Only the column name stands left of =.", position);
+        if (TrySymbol(".")) name = _dialect.Db2Syntax ? Name("a column name") : throw Err.Syntax("Only the column name stands left of =.", position);
         ExpectSymbol("=");
         return new Assignment([name], ParseExprOrDefault(), position);
     });
@@ -129,16 +133,20 @@ internal sealed partial class Parser
         Expect("SET");
         var set = ParseAssignments();
         if (Is("FROM")) throw Err.Syntax("ISO SQL has no UPDATE ... FROM. Use MERGE, or a subquery.", Current.Start);
-        return new UpdateStatement(table, alias, set, Try("WHERE") ? ParseExpr() : null) { Pos = position };
+        var where = Try("WHERE") ? ParseExpr() : null;
+        if (_dialect.Db2Syntax) Db2Isolation();
+        return new UpdateStatement(table, alias, set, where) { Pos = position };
     }
 
     private DeleteStatement ParseDelete()
     {
-        Expect("FROM");
+        if (!Try("FROM") && !(_dialect.Db2Syntax && IsName)) throw Unexpected("FROM");
         var position = Current.Start;
         var table = QualifiedName("a table name");
         var alias = Alias();
-        return new DeleteStatement(table, alias, Try("WHERE") ? ParseExpr() : null) { Pos = position };
+        var where = Try("WHERE") ? ParseExpr() : null;
+        if (_dialect.Db2Syntax) Db2Isolation();
+        return new DeleteStatement(table, alias, where) { Pos = position };
     }
 
     private MergeStatement ParseMerge()
@@ -173,6 +181,7 @@ internal sealed partial class Parser
             clauses.Add(new MergeClause(false, condition, null, columns, values));
         }
         if (clauses.Count == 0) throw Unexpected("WHEN");
+        if (_dialect.Db2Syntax && Try("ELSE")) Expect("IGNORE");
         return new MergeStatement(table, alias, source, on, clauses) { Pos = position };
     }
 
@@ -222,7 +231,7 @@ internal sealed partial class Parser
             return new CreateViewStatement(view, names, query, sql, replace);
         }
         if (replace) throw Unexpected("VIEW");
-        if (Try("SCHEMA")) { var exists = IfNotExists(); return new CreateSchemaStatement(Name("a schema name"), exists); }
+        if (Try("SCHEMA")) { var exists = IfNotExists(); var schema = Name("a schema name"); if (_dialect.Db2Syntax && Try("AUTHORIZATION")) Name(); return new CreateSchemaStatement(schema, exists); }
         if (Try("SEQUENCE"))
         {
             var exists = IfNotExists();
@@ -246,7 +255,15 @@ internal sealed partial class Parser
             });
             ExpectSymbol(")");
             if (Is("WHERE")) throw Err.Unsupported("An index with a filter", Current.Start);
-            return new CreateIndexStatement(name.Name, table, columns, unique, exists);
+            var excludeNulls = false;
+            if (_dialect.Db2Syntax)
+            {
+                Db2StorageOptions();
+                if (Try("EXCLUDE", "NULL")) { Expect("KEYS"); excludeNulls = columns.Count == 1 ? true : throw Err.Unsupported("EXCLUDE NULL KEYS with several columns", Previous.Start); }
+                else if (Try("INCLUDE", "NULL")) Expect("KEYS");
+                Db2StorageOptions();
+            }
+            return new CreateIndexStatement(name.Name, table, columns, unique, exists) { ExcludeNulls = excludeNulls };
         }
         if (unique) throw Unexpected("INDEX");
         if (Is("GLOBAL") || Is("LOCAL") || Is("TEMPORARY")) throw Err.Unsupported("A temporary table", Current.Start);
@@ -276,12 +293,15 @@ internal sealed partial class Parser
                 else columns.Add(ParseColumn());
             } while (TrySymbol(","));
             ExpectSymbol(")");
+            if (_dialect.Db2Syntax) Db2StorageOptions();
             return new CreateTableStatement(name, columns, constraints, exists);
         }
         Expect("AS");
         var query = IsSymbol("(") ? ParenthesizedQuery() : ParseQueryExpression();
         var data = true;
         if (Try("WITH")) { data = !Try("NO"); Expect("DATA"); }
+        else if (_dialect.Db2Syntax && Try("DEFINITION", "ONLY")) data = false;
+        if (_dialect.Db2Syntax) Db2StorageOptions();
         return new CreateTableStatement(name, columns, constraints, exists) { As = query, AsColumns = names, WithData = data };
     }
 
@@ -308,6 +328,7 @@ internal sealed partial class Parser
         var column = new ColumnSpec(name, ParseType());
         while (true)
         {
+            if (_dialect.Db2Syntax && Db2ColumnOption(column) is { } changed) { column = changed; continue; }
             if (Try("DEFAULT")) { column = column with { Default = Source(ParseAdditive) }; continue; }
             if (Try("GENERATED"))
             {
@@ -355,6 +376,7 @@ internal sealed partial class Parser
     {
         while (true)
         {
+            if (_dialect.Db2Syntax && (Try("ENABLE", "QUERY") || Try("DISABLE", "QUERY"))) { Expect("OPTIMIZATION"); continue; }
             if (Try("NOT", "DEFERRABLE") || Try("INITIALLY", "IMMEDIATE") || Try("ENFORCED")) continue;
             if (Is("DEFERRABLE") || Is("INITIALLY") || Is("NOT") && IsAt(1, "ENFORCED")) throw Err.Unsupported("A deferred or unenforced constraint", Current.Start);
             return;
@@ -410,7 +432,7 @@ internal sealed partial class Parser
 
     private SequenceOptions ParseSequenceOptions(bool identity, HashSet<string> given)
     {
-        var o = new SequenceOptions();
+        var o = _dialect.Db2Syntax ? new SequenceOptions { Type = SqlType.Integer } : new SequenceOptions();
         while (true)
         {
             var position = Current.Start;
@@ -432,6 +454,7 @@ internal sealed partial class Parser
             }
             else if (Try("RESTART")) o = o with { Restart = true, RestartWith = Try("WITH") ? Whole() : null };
             else if (!identity && Try("AS")) o = o with { Type = ParseType() };
+            else if (_dialect.Db2Syntax && (Try("NO", "CACHE") || Try("NO", "ORDER") || Try("ORDER") || Try("NOCACHE") || Try("NOORDER"))) { }
             else if (Try("CACHE")) { Extension("CACHE", position); Whole(); }
             else if (identity && TrySymbol(",")) { }
             else return o;
@@ -461,7 +484,7 @@ internal sealed partial class Parser
         var table = QualifiedName("a table name");
         if (Is("RENAME") && IsAt(1, "TO")) { Extension("RENAME", Current.Start); _i += 2; return new RenameStatement("TABLE", table, Name()); }
         if (Try("SET", "SCHEMA")) { Extension("SET SCHEMA", Previous.Start); return new MoveStatement("TABLE", table, Name()); }
-        return new AlterTableStatement(table, Separated(ParseAlterAction));
+        return new AlterTableStatement(table, _dialect.Db2Syntax ? Db2AlterActions() : Separated(ParseAlterAction));
     }
 
     private AlterAction ParseAlterAction()
@@ -475,6 +498,11 @@ internal sealed partial class Parser
         }
         if (Try("DROP"))
         {
+            if (_dialect.Db2Syntax)
+            {
+                if (Try("PRIMARY", "KEY")) return new DropConstraint(null, false, false);
+                if (Try("FOREIGN", "KEY") || Try("UNIQUE") || Try("CHECK")) return new DropConstraint(Name(), false, false);
+            }
             if (Try("CONSTRAINT")) { var missing = IfExists(); return new DropConstraint(Name(), missing, Cascade()); }
             Try("COLUMN");
             var exists = IfExists();

@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DoughnutsPublishing.DnPDB\DoughnutsPublishing.DnPDB.csproj" />
+    <Content Include="Db2Runner.java" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

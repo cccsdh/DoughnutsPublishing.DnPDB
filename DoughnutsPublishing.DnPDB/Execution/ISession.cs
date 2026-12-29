@@ -6,6 +6,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 internal interface ISession : IDisposable
 {
     bool Strict { get; }
+    Dialect Dialect { get; }
     bool InTransaction { get; }
     /// <summary>Whether the way to the database is gone, so that nothing more can be done.</summary>
     bool Broken { get; }

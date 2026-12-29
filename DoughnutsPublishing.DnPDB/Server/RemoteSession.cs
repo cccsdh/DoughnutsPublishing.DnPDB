@@ -239,9 +239,10 @@ internal sealed class RemoteSession : ISession
     private readonly Link _link;
     private StatementResult? _ready;
 
-    private RemoteSession(Target target, Link link, bool strict) => (_target, _link, Strict) = (target, link, strict);
+    private RemoteSession(Target target, Link link, bool strict, Dialect dialect) => (_target, _link, Strict, Dialect) = (target, link, strict, dialect);
 
     public bool Strict { get; }
+    public Dialect Dialect { get; }
     public bool InTransaction => _link.InTransaction;
     public bool Broken => _link.Broken;
 
@@ -256,11 +257,12 @@ internal sealed class RemoteSession : ISession
             w.Write(s.LockTimeout < 0 ? -1 : s.LockTimeout * 1000);
             w.Write(s.Strict);
             w.Write(s.Create);
-        }, "08006", (link, _) => new RemoteSession(Target.Of(s), link, s.Strict), false, cancel);
+            Wire.WriteDialect(w, s.Dialect);
+        }, "08006", (link, r) => new RemoteSession(Target.Of(s), link, s.Strict, Dialect.Of((DnpDialect)r.ReadByte())), false, cancel);
 
     /// <summary>Asks something about a database, without opening it: Exists, Create or Delete.</summary>
     public static bool Ask(DnpDbConnectionStringBuilder s, Request request) =>
-        WithLink(true, s, request, w => w.Write(s.Database), request == Request.Exists ? "08006" : "08007", (_, r) => r.ReadBoolean(), true, default).GetAwaiter().GetResult();
+        WithLink(true, s, request, w => { w.Write(s.Database); if (request == Request.Create) Wire.WriteDialect(w, s.Dialect); }, request == Request.Exists ? "08006" : "08007", (_, r) => r.ReadBoolean(), true, default).GetAwaiter().GetResult();
 
     private static async ValueTask<T> WithLink<T>(bool sync, DnpDbConnectionStringBuilder s, Request request, Action<BinaryWriter> arguments, string lost, Func<Link, BinaryReader, T> use, bool giveBack, CancellationToken cancel)
     {

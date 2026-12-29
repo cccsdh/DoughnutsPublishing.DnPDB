@@ -121,20 +121,20 @@ public sealed class DnpServer : IDisposable
 
     // ---- Databases
 
-    private DnpDbConnectionStringBuilder Settings(string database, bool create)
+    private DnpDbConnectionStringBuilder Settings(string database, bool create, DnpDialect? dialect = null)
     {
-        if (_directory == null) return new DnpDbConnectionStringBuilder { Database = database };
+        if (_directory == null) return new DnpDbConnectionStringBuilder { Database = database, Dialect = dialect };
         // A name must not lead out of the directory, or to a device
         var stem = database.Split('.')[0].TrimEnd().ToUpperInvariant();
         if (database.Length is 0 or > 100 || !database.All(c => char.IsLetterOrDigit(c) || c is '_' or '-' or '.' or ' ') || database[0] is '.' or ' ' || database[^1] is '.' or ' '
             || stem is "CON" or "PRN" or "AUX" or "NUL" || stem.Length == 4 && (stem.StartsWith("COM") || stem.StartsWith("LPT")) && !char.IsAsciiLetter(stem[3]))
             throw new DnpDbException("08004", $"'{database}' cannot be the name of a database on this server. Use letters, digits, '_', '-', '.' and spaces.");
-        return new DnpDbConnectionStringBuilder { File = Path.Combine(_directory, database + ".db"), Create = create, Sync = _options.Sync, CloseDelay = 0 };
+        return new DnpDbConnectionStringBuilder { File = Path.Combine(_directory, database + ".db"), Create = create, Sync = _options.Sync, CloseDelay = 0, Dialect = dialect };
     }
 
-    private Registry.Entry? Acquire(string database, bool create)
+    private Registry.Entry? Acquire(string database, bool create, DnpDialect? dialect)
     {
-        var s = Private(database) ? new DnpDbConnectionStringBuilder() : Settings(database, create);
+        var s = Private(database) ? new DnpDbConnectionStringBuilder() : Settings(database, create, dialect);
         var entry = Registry.Acquire(s);
         if (entry == null) return null;
         Hold(database, s);
@@ -150,12 +150,12 @@ public sealed class DnpServer : IDisposable
 
     private bool Exists(string database) => Private(database) || Registry.Exists(Settings(database, false));
 
-    private bool Create(string database)
+    private bool Create(string database, DnpDialect? dialect)
     {
         if (Private(database)) return false;
         var s = Settings(database, true);
         var isNew = !Registry.Exists(s);
-        Registry.Release(Acquire(database, true)!);
+        Registry.Release(Acquire(database, true, dialect)!);
         return isNew;
     }
 
@@ -304,9 +304,13 @@ public sealed class DnpServer : IDisposable
                 case Request.Open:
                 {
                     var (name, lockTimeout, strict, create) = (r.ReadString(), r.ReadInt32(), r.ReadBoolean(), r.ReadBoolean());
+                    var dialect = Wire.ReadDialect(r);
                     End();
-                    _entry = server.Acquire(name, create);
-                    _session = new Session(_entry?.Database ?? Registry.NewPrivate(), lockTimeout, strict);
+                    _entry = server.Acquire(name, create, dialect);
+                    _session = new Session(_entry?.Database ?? Registry.NewPrivate(dialect), lockTimeout, strict);
+                    if (strict && _session.Dialect != Dialect.Iso) { var other = _session.Dialect; End(); throw Err.Make("08004", $"The database {name} has the dialect {other.Name}, and Strict=true allows only ISO SQL."); }
+                    // The client reads the SQL too
+                    w.Write((byte)_session.Dialect.Id);
                     break;
                 }
                 case Request.End: End(); break;
@@ -319,7 +323,7 @@ public sealed class DnpServer : IDisposable
                 case Request.Lock: Session.Lock(r.ReadString(), cancel); break;
                 case Request.Unlock: Session.Unlock(r.ReadString()); break;
                 case Request.Exists: w.Write(server.Exists(r.ReadString())); break;
-                case Request.Create: w.Write(server.Create(r.ReadString())); break;
+                case Request.Create: w.Write(server.Create(r.ReadString(), Wire.ReadDialect(r))); break;
                 case Request.Delete: w.Write(server.Delete(r.ReadString())); break;
                 case Request.Execute: Execute(r, m, cancel); break;
                 case Request.Drop: if (_cursors.Remove(r.ReadInt32(), out var dropped)) dropped.Dispose(); break;
@@ -341,7 +345,7 @@ public sealed class DnpServer : IDisposable
 
         private void Execute(BinaryReader r, Wire.Message m, CancellationToken cancel)
         {
-            var script = Database.ScriptFor(r.ReadString(), Session.Strict);
+            var script = Database.ScriptFor(r.ReadString(), Session.Strict, Session.Dialect);
             var index = r.ReadInt32();
             var deadline = Deadline(r.ReadInt32());
             var types = new SqlType[r.Read7BitEncodedInt()];

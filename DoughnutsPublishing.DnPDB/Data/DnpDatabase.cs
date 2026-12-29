@@ -18,7 +18,11 @@ public sealed class DnpDatabase : IDisposable
     }
 
     /// <param name="name">A name for connection strings; without one it is unique.</param>
-    public DnpDatabase(string? name = null) : this(name ?? NewName(), Root.Empty) { }
+    public DnpDatabase(string? name = null) : this(name, DnpDialect.Iso) { }
+
+    /// <param name="name">A name for connection strings; without one it is unique.</param>
+    /// <param name="dialect">Whose SQL it understands besides ISO SQL.</param>
+    public DnpDatabase(string? name, DnpDialect dialect) : this(name ?? NewName(), Root.Empty(Dialect.Of(dialect))) { }
 
     private static string NewName() => "db_" + Guid.NewGuid().ToString("N");
 
@@ -85,7 +89,7 @@ internal static class Registry
     private static string KeyOf(DnpDbConnectionStringBuilder s) => s.File is { } file ? "file:" + Path.GetFullPath(file) : "name:" + s.Database;
     public static bool IsPrivate(DnpDbConnectionStringBuilder s) => s.File == null && s.Server == null && s.Database.Equals(DnpDbConnectionStringBuilder.Memory, StringComparison.OrdinalIgnoreCase);
 
-    public static Database NewPrivate() => new("MEMORY", null, Root.Empty);
+    public static Database NewPrivate(DnpDialect? dialect) => new("MEMORY", null, Root.Empty(Dialect.Of(dialect ?? DnpDialect.Iso)));
 
     /// <returns>Null for a database that belongs to the connection.</returns>
     public static Entry? Acquire(DnpDbConnectionStringBuilder s)
@@ -104,13 +108,17 @@ internal static class Registry
     private static Entry Open(DnpDbConnectionStringBuilder s, bool create)
     {
         var key = KeyOf(s);
-        if (Entries.TryGetValue(key, out var e)) return e;
+        if (Entries.TryGetValue(key, out var e))
+        {
+            e.Database.Dialect.Check(s.Dialect, s.Database);
+            return e;
+        }
         if (s.File is { } file)
         {
-            var (store, root) = Store.Open(Path.GetFullPath(file), create, s.Sync);
+            var (store, root) = Store.Open(Path.GetFullPath(file), create, s.Sync, s.Dialect);
             e = new Entry(key, new Database(s.Database, store, root), s.CloseDelay, Path.GetFullPath(file));
         }
-        else e = new Entry(key, new Database(s.Database, null, Root.Empty), 0);
+        else e = new Entry(key, new Database(s.Database, null, Root.Empty(Dialect.Of(s.Dialect ?? DnpDialect.Iso))), 0);
         return Entries[key] = e;
     }
 

@@ -12,7 +12,7 @@ public sealed class DnpHistoryRepository(HistoryRepositoryDependencies dependenc
 
     private string Literal(string s) => Dependencies.TypeMappingSource.GetMapping(typeof(string)).GenerateSqlLiteral(s);
 
-    protected override bool InterpretExistsResult(object? value) => value is long and > 0;
+    protected override bool InterpretExistsResult(object? value) => Convert.ToInt64(value) > 0;
 
     public override string GetCreateIfNotExistsScript() =>
         GetCreateScript().Replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS").Replace("CREATE SCHEMA IF NOT EXISTS IF NOT EXISTS", "CREATE SCHEMA IF NOT EXISTS");

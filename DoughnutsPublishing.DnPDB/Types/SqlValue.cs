@@ -9,7 +9,7 @@ internal enum Kind : byte
 
 /// <summary>
 /// One value. Numbers, dates and times live in the struct itself; strings, bytes, UUIDs and decimals of more than 63 bits are
-/// referenced. Dates are day numbers, times ticks, and <c>_extra</c> is the scale of a decimal or a zone offset in minutes.
+/// referenced. Dates are day numbers, times ticks, and <c>_extra</c> is the scale of a decimal, a zone offset in minutes, or how a string compares.
 /// </summary>
 internal readonly struct SqlValue
 {
@@ -32,6 +32,8 @@ internal readonly struct SqlValue
     public static SqlValue Int(long v) => new(Kind.Integer, v);
     public static SqlValue Dbl(double v) => new(Kind.Double, BitConverter.DoubleToInt64Bits(v));
     public static SqlValue Str(string v) => new(Kind.String, 0, v);
+    /// <summary>The same value, which as a string compares as if the shorter of two had blanks at its end. All strings that meet must be alike in this.</summary>
+    public SqlValue Padded() => Kind == Kind.String && _extra == 0 ? new(Kind.String, 0, _ref, 1) : this;
     public static SqlValue Bytes(byte[] v) => new(Kind.Binary, 0, v);
     public static SqlValue Date(DateOnly v) => new(Kind.Date, v.DayNumber);
     public static SqlValue Time(long ticks) => new(Kind.Time, ticks);
@@ -100,7 +102,7 @@ internal readonly struct SqlValue
         {
             switch (a.Kind)
             {
-                case Kind.String or Kind.Json: return string.CompareOrdinal(a.AsString, b.AsString);
+                case Kind.String or Kind.Json: return (a._extra | b._extra) == 0 ? string.CompareOrdinal(a.AsString, b.AsString) : ComparePadded(a.AsString, b.AsString);
                 case Kind.Decimal:
                     if (a._extra == b._extra && a._ref == null && b._ref == null) return a._bits.CompareTo(b._bits);
                     return a.AsDecimal.CompareTo(b.AsDecimal);
@@ -114,6 +116,16 @@ internal readonly struct SqlValue
         return a.AsDecimal.CompareTo(b.AsDecimal);
     }
 
+    private static int ComparePadded(string a, string b)
+    {
+        var n = Math.Min(a.Length, b.Length);
+        var c = string.CompareOrdinal(a, 0, b, 0, n);
+        if (c != 0) return c;
+        for (var i = n; i < a.Length; i++) if (a[i] != ' ') return a[i] - ' ';
+        for (var i = n; i < b.Length; i++) if (b[i] != ' ') return ' ' - b[i];
+        return 0;
+    }
+
     /// <summary>A total order that includes NULL, which comes first.</summary>
     public static int Order(in SqlValue a, in SqlValue b)
     {
@@ -124,7 +136,7 @@ internal readonly struct SqlValue
 
     public static bool Same(in SqlValue a, in SqlValue b)
     {
-        if (a.Kind == Kind.String && b.Kind == Kind.String) return a.AsString == b.AsString;
+        if (a.Kind == Kind.String && b.Kind == Kind.String && (a._extra | b._extra) == 0) return a.AsString == b.AsString;
         return Order(a, b) == 0;
     }
 
@@ -134,6 +146,7 @@ internal readonly struct SqlValue
         switch (Kind)
         {
             case Kind.Null: return 0;
+            case Kind.String when _extra != 0: return string.GetHashCode(AsString.AsSpan().TrimEnd(' '));
             case Kind.String or Kind.Json: return AsString.GetHashCode();
             case Kind.Integer: return _bits.GetHashCode();
             case Kind.Double or Kind.Decimal:

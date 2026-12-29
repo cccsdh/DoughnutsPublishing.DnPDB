@@ -102,13 +102,18 @@ public class EntityFrameworkTests
     private const string Schema = "App";
 
     // Every test starts with a copy of this
-    private static readonly Lazy<DnpDatabase> Template = new(() =>
+    private static readonly Lazy<DnpDatabase> IsoTemplate = new(() => NewTemplate(DnpDialect.Iso)), Db2Template = new(() => NewTemplate(DnpDialect.Db2));
+
+    private static DnpDatabase NewTemplate(DnpDialect dialect)
     {
-        var database = new DnpDatabase();
+        var database = new DnpDatabase(null, dialect);
         using var db = new TestContext(database.ConnectionString, Schema);
         db.Database.EnsureCreated();
         return database;
-    });
+    }
+
+    /// <summary>Lets the same tests run on databases with another dialect.</summary>
+    protected virtual DnpDialect Dialect => DnpDialect.Iso;
 
     /// <summary>Lets the same tests run through a server.</summary>
     protected virtual string Through(string text) => text;
@@ -122,7 +127,7 @@ public class EntityFrameworkTests
     [TestInitialize]
     public void Create()
     {
-        _database = Template.Value.Clone();
+        _database = (Dialect == DnpDialect.Db2 ? Db2Template : IsoTemplate).Value.Clone();
         _connection = Through(_database.ConnectionString);
     }
 

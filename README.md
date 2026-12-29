@@ -51,6 +51,7 @@ A commit to a file survives the end of the process, however it ends. To survive 
 | `Create` | true | Whether opening may create a file |
 | `Close Delay` | 2 | Seconds that a file stays open after its last connection closes, so that opening it again is fast |
 | `Strict` | false | Reject what is not ISO SQL |
+| `Dialect` | ISO | `DB2` to stand in for [IBM Db2](#other-databases-sql) |
 | `Port`, `Password`, `Connect Timeout` | 9193, none, 15 | For a server |
 
 ## Several processes
@@ -143,9 +144,19 @@ var options = new DbContextOptionsBuilder<LibraryContext>().UseDnPDB(mine.Connec
 
 Joins, `LATERAL`, `WITH RECURSIVE`, window functions, `GROUPING SETS`, `MERGE`, SQL/JSON, sequences, identity and generated columns, foreign keys with actions, `INFORMATION_SCHEMA`, and `SELECT ... FROM FINAL TABLE (INSERT ...)` to get generated values. [docs/conformance.md](docs/conformance.md) lists each ISO feature, what is missing, and the extensions.
 
-Other dialects' syntax is an error that names the ISO form: `FETCH FIRST n ROWS ONLY` rather than `LIMIT` or `TOP`, `LOCALTIMESTAMP` rather than `GETDATE()`. Errors are `DnpDbException`, with the ISO `SqlState` and the line and column.
+Without a dialect, other databases' syntax is an error that names the ISO form: `FETCH FIRST n ROWS ONLY` rather than `LIMIT` or `TOP`, `LOCALTIMESTAMP` rather than `GETDATE()`. Errors are `DnpDbException`, with the ISO `SqlState` and the line and column.
 
 `EXPLAIN SELECT ...` shows how a query runs.
+
+### Other databases' SQL
+
+If your application runs on another database, a dialect lets DnPDB stand in for it in tests. So far there is one, for IBM Db2 (LUW):
+
+```csharp
+using var db = new DnpDbConnection("Database=test;Dialect=DB2");
+```
+
+The database then takes Db2's syntax, functions and schema scripts, such as `CURRENT DATE + 1 MONTH`, `WITH UR` and `NOT NULL WITH DEFAULT`, and does as Db2 does where results depend on it: `NULL` sorts last, `'a' = 'a  '`, and `'2024-12-31'` is a date where one is needed. Your code still opens a `DnpDbConnection`. [docs/dialects.md](docs/dialects.md) has the details and the limits.
 
 ## Limits
 
@@ -174,7 +185,7 @@ Compared with SQLite (`Microsoft.Data.Sqlite` 10.0.16), both in memory, Release 
 The first use in a process is slower than the 50 ms that was the aim. Nearly all of it is .NET compiling the engine's code, so it happens once
 per process. An application published with `PublishReadyToRun` was about a quarter faster at this.
 
-The engine is one assembly of 697 KB.
+The engine is one assembly of 793 KB.
 
 Through a server on the same computer, each command takes about 0.4 ms more, and opening a connection about 0.5 ms.
 

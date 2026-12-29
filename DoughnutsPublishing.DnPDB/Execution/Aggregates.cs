@@ -107,7 +107,7 @@ internal sealed class Sum(SqlType type) : Accumulator
 
     public override SqlValue Result() => !_any ? SqlValue.Null
         : type.Code == SqlTypeCode.IntervalYM ? SqlValue.Months(_n) : type.Code == SqlTypeCode.IntervalDT ? SqlValue.Span(_n)
-        : type.IsInteger ? SqlValue.Int(_n) : type.IsDecimal ? SqlValue.Dec(_d) : SqlValue.Dbl(_f);
+        : type.IsInteger ? type.Code != SqlTypeCode.Integer || _n == (int)_n ? SqlValue.Int(_n) : throw Err.Make("22003", $"The sum {_n} is out of range for {type}.") : type.IsDecimal ? SqlValue.Dec(_d) : SqlValue.Dbl(_f);
 }
 
 internal sealed class Average(SqlType type) : Accumulator
@@ -130,7 +130,7 @@ internal sealed class Average(SqlType type) : Accumulator
 
     public override SqlValue Result() => _n == 0 ? SqlValue.Null
         : type.Code == SqlTypeCode.IntervalYM ? SqlValue.Months((long)(_d / _n)) : type.Code == SqlTypeCode.IntervalDT ? SqlValue.Span((long)(_d / _n))
-        : type.IsFloat ? SqlValue.Dbl(_f / _n) : SqlValue.Dec(_d / _n);
+        : type.IsFloat ? SqlValue.Dbl(_f / _n) : type.IsInteger ? SqlValue.Int((long)(_d / _n)) : SqlValue.Dec(_d / _n);
 }
 
 internal sealed class Extreme(int sign) : Accumulator

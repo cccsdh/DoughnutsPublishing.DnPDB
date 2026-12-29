@@ -15,6 +15,8 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 internal sealed class Store : IDisposable
 {
     private const long SnapshotMark = 0x3130_4244_506E_44; // DnPDB01
+    // The same, with the name of a dialect before the content. ISO databases do without, so that older versions can read them
+    private const long DialectMark = 0x3230_4244_506E_44; // DnPDB02
     private const long LogMark = 0x3130_474F_4C6E_44;
     private const int HeaderSize = 16;
     private const long SmallLog = 4 * 1024 * 1024;
@@ -47,7 +49,7 @@ internal sealed class Store : IDisposable
         catch { log?.Dispose(); shared?.Dispose(); throw; }
     }
 
-    public static (Store, Root) Open(string path, bool create, bool sync)
+    public static (Store, Root) Open(string path, bool create, bool sync, DnpDialect? dialect)
     {
         SharedFile? gate = null;
         Store? store = null;
@@ -66,7 +68,7 @@ internal sealed class Store : IDisposable
                 if (File.Exists(path)) root = store.Recover();
                 else
                 {
-                    root = Root.Empty;
+                    root = Root.Empty(Dialect.Of(dialect ?? DnpDialect.Iso));
                     store.Checkpoint(root, false, true);
                 }
                 store._shared.Unlock();
@@ -76,6 +78,7 @@ internal sealed class Store : IDisposable
                 store.CheckComputer();
                 root = store.Load(store._board.State);
             }
+            root.Catalog.Dialect.Check(dialect, path);
             if (!store._shared.TryLock(true)) throw new IOException("Its lock is not free.");
             store.Settle();
             gate.Unlock();
@@ -431,8 +434,10 @@ internal sealed class Store : IDisposable
                 using (var crc = new Crc(file))
                 using (var w = new BinaryWriter(crc, Encoding.UTF8, true))
                 {
-                    w.Write(SnapshotMark);
+                    var iso = root.Catalog.Dialect == Dialect.Iso;
+                    w.Write(iso ? SnapshotMark : DialectMark);
                     w.Write(_number + 1);
+                    if (!iso) w.Write(root.Catalog.Dialect.Name);
                     WriteRoot(w, root);
                     w.Flush();
                     Span<byte> sum = stackalloc byte[4];
@@ -544,7 +549,7 @@ internal sealed class Store : IDisposable
             if (record.ReadBoolean()) change(table, record.ReadInt64(), null);
             else
             {
-                var row = ReadRow(record);
+                var row = root.Catalog.Dialect.Own(ReadRow(record));
                 change(table, row[^1].Bits, row);
             }
         }
@@ -577,9 +582,11 @@ internal sealed class Store : IDisposable
         if (BinaryPrimitives.ReadUInt32LittleEndian(buffer) != sum) throw new FormatException("The checksum is wrong.");
         file.Position = 0;
         using var r = new BinaryReader(file, Encoding.UTF8, true);
-        if (r.ReadInt64() != SnapshotMark) throw new FormatException("The file has another format.");
+        var mark = r.ReadInt64();
+        if (mark is not (SnapshotMark or DialectMark)) throw new FormatException("The file has another format.");
         _number = r.ReadInt64();
-        return ReadRoot(r);
+        var dialect = mark == SnapshotMark ? Dialect.Iso : r.ReadString() is var name ? Dialect.Find(name) ?? throw new FormatException($"This version of DnPDB does not know the dialect {name}.") : null!;
+        return ReadRoot(r, dialect);
     }
 
     // ---- Content
@@ -646,9 +653,9 @@ internal sealed class Store : IDisposable
         });
     }
 
-    private static Root ReadRoot(BinaryReader r)
+    private static Root ReadRoot(BinaryReader r, Dialect dialect)
     {
-        var root = Root.Empty;
+        var root = Root.Empty(dialect);
         var catalog = root.Catalog;
         foreach (var s in Many(r, r.ReadString)) catalog = catalog.WithSchema(s);
         foreach (var s in Many(r, () => new SequenceDef(r.ReadString(), r.ReadString(), ReadType(r), r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadBoolean(), ReadState(r)))) catalog = catalog.With(s.Schema, s.Name, s);
@@ -670,7 +677,7 @@ internal sealed class Store : IDisposable
             root = root.WithTable(root.Catalog.With(t.Schema, t.Name, t), t, token =>
             {
                 var data = new TableData(t, token, identity);
-                for (var k = r.ReadInt32(); k > 0; k--) data.Load(ReadRow(r));
+                for (var k = r.ReadInt32(); k > 0; k--) data.Load(dialect.Own(ReadRow(r)));
                 return data;
             });
         }

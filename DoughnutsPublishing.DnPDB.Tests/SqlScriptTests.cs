@@ -15,21 +15,25 @@ public class SqlScriptTests
 {
     private static readonly string Folder = Path.Combine(AppContext.BaseDirectory, "Sql");
 
-    public static IEnumerable<object[]> Cases()
+    public static IEnumerable<object[]> Cases() => CasesIn("");
+
+    internal static IEnumerable<object[]> CasesIn(string dialect)
     {
-        foreach (var file in Directory.GetFiles(Folder, "*.sql").Order())
+        foreach (var file in Directory.GetFiles(Path.Combine(Folder, dialect), "*.sql").Order())
             foreach (var line in File.ReadLines(file))
-                if (line.StartsWith("## ")) yield return [Path.GetFileName(file), line[3..].Trim()];
+                if (line.StartsWith("## ")) yield return [Path.Combine(dialect, Path.GetFileName(file)), line[3..].Trim()];
     }
 
     protected virtual string Memory => "Database=:memory:";
 
     [TestMethod]
     [DynamicData(nameof(Cases))]
-    public void Script(string file, string name)
+    public void Script(string file, string name) => RunCase(Memory, file, name);
+
+    internal static void RunCase(string connection, string file, string name)
     {
         var lines = File.ReadAllLines(Path.Combine(Folder, file)).SkipWhile(l => l != "## " + name).Skip(1).TakeWhile(l => !l.StartsWith("## "));
-        using var db = new DnpDbConnection(Memory);
+        using var db = new DnpDbConnection(connection);
         db.Open();
         var failures = new StringBuilder();
         foreach (var block in Blocks(lines))

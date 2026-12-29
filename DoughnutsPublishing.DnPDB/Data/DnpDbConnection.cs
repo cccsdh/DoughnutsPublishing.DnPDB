@@ -48,7 +48,7 @@ public sealed class DnpDbConnection : DbConnection
         if (_settings.Server != null) { Opened(RemoteSession.Open(_settings)); return; }
         _entry = Registry.Acquire(_settings);
         // A private database lives as long as this object, so closing in between does not lose it
-        var database = _entry?.Database ?? (_private ??= Registry.NewPrivate());
+        var database = _entry?.Database ?? (_private ??= Registry.NewPrivate(_settings.Dialect));
         Opened(new Session(database, _settings.LockTimeout < 0 ? -1 : _settings.LockTimeout * 1000, _settings.Strict));
     }
 

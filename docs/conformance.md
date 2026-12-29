@@ -3,7 +3,7 @@
 DnPDB follows SQL:2023 (ISO/IEC 9075:2023). No database implements all of it. This table was made by running a statement for each
 feature, not by a certified test. "Partial" says what is missing. A feature that is not listed has not been checked.
 
-Unsupported syntax fails with an `SQLSTATE` and a message, usually `0A000`; it is never ignored.
+Unsupported syntax fails with an `SQLSTATE` and a message, usually `0A000`; it is never ignored. Databases with another [dialect](dialects.md) are the exception: they skip a list of clauses about storage and rights.
 
 ## Core
 

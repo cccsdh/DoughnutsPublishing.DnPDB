@@ -14,23 +14,25 @@ internal sealed partial class Parser
 
     private readonly string _sql;
     private readonly bool _strict;
+    private readonly Dialect _dialect;
     private readonly List<Token> _tokens;
     private readonly List<string?> _parameters = [];
     private int _i;
     private bool _writes;
 
-    private Parser(string sql, bool strict)
+    private Parser(string sql, Dialect dialect, bool strict)
     {
+        _dialect = dialect;
         _sql = sql;
         _strict = strict;
-        _tokens = Lexer.Read(sql);
+        _tokens = Lexer.Read(sql, dialect);
     }
 
-    public static Script Parse(string sql, bool strict = false)
+    public static Script Parse(string sql, Dialect dialect, bool strict = false)
     {
         try
         {
-            var p = new Parser(sql, strict);
+            var p = new Parser(sql, dialect, strict);
             var statements = new List<Statement>();
             while (true)
             {
@@ -48,16 +50,16 @@ internal sealed partial class Parser
     }
 
     /// <summary>Reads one expression, such as a default out of the catalog.</summary>
-    public static Expr ParseExpression(string sql)
+    public static Expr ParseExpression(string sql, Dialect dialect)
     {
-        var p = new Parser(sql, false);
+        var p = new Parser(sql, dialect, false);
         var e = p.ParseExpr();
         return p.Current.Kind == TokenKind.End ? e : throw p.Unexpected();
     }
 
-    public static Query ParseQuery(string sql)
+    public static Query ParseQuery(string sql, Dialect dialect)
     {
-        var p = new Parser(sql, false);
+        var p = new Parser(sql, dialect, false);
         var q = p.ParseQueryExpression();
         return p.Current.Kind == TokenKind.End ? q : throw p.Unexpected();
     }
@@ -118,7 +120,7 @@ internal sealed partial class Parser
         if (_strict) throw Err.Make("0A000", $"{what} is not ISO SQL, and Strict=true allows nothing else.", position);
     }
 
-    private bool IsName => Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !Reserved.Contains(Current.Text);
+    private bool IsName => Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !Reserved.Contains(Current.Text) && !(_dialect.Db2Syntax && StartsDb2Clause);
 
     private string Name(string what = "a name")
     {
@@ -130,6 +132,8 @@ internal sealed partial class Parser
     {
         var first = Name(what);
         if (!TrySymbol(".")) return new ObjectName(null, first);
+        // After a dot, Db2 has no reserved words: SYSCAT.REFERENCES
+        if (_dialect.Db2Syntax && Current.Kind == TokenKind.Word) return new ObjectName(first, _tokens[_i++].Text);
         return new ObjectName(first, Name(what));
     }
 
@@ -174,6 +178,7 @@ internal sealed partial class Parser
         var position = Current.Start;
         if (Current.Kind != TokenKind.Word) throw Unexpected("a type");
         var word = _tokens[_i++].Text;
+        if (_dialect.Db2Syntax && Db2Type(word, position) is { } special) return special;
         switch (word)
         {
             case "BOOLEAN": return SqlType.Boolean;
@@ -247,7 +252,7 @@ internal sealed partial class Parser
             var n = Size();
             ExpectSymbol(")");
             // .NET stores ticks of 100 ns
-            return n <= 9 ? Math.Min(n, 7) : throw Err.Make("42611", "Seconds have at most 7 decimals.", position);
+            return n <= (_dialect.Db2Syntax ? 12 : 9) ? Math.Min(n, 7) : throw Err.Make("42611", "Seconds have at most 7 decimals.", position);
         }
 
         bool WithZone()
@@ -264,7 +269,7 @@ internal sealed partial class Parser
         var position = Current.Start;
         long n = Size();
         if (Current is { Kind: TokenKind.Word, Text: "K" or "M" or "G" }) n *= _tokens[_i++].Text switch { "K" => 1024L, "M" => 1024 * 1024L, _ => 1024 * 1024 * 1024L };
-        if (!Try("CHARACTERS")) Try("OCTETS");
+        if (!Try("CHARACTERS") && !Try("OCTETS") && _dialect.Db2Syntax && !Try("CODEUNITS32")) Try("CODEUNITS16");
         ExpectSymbol(")");
         if (n < 1) throw Err.Make("42611", "The length must be at least 1.", position);
         return new SqlType(code, (int)Math.Min(n, int.MaxValue));
@@ -317,7 +322,7 @@ internal sealed partial class Parser
         var recursive = false;
         if (Try("WITH"))
         {
-            recursive = Try("RECURSIVE");
+            recursive = Try("RECURSIVE") || _dialect.Db2Syntax;
             with = Separated(() =>
             {
                 var name = Name();
@@ -334,6 +339,15 @@ internal sealed partial class Parser
         var order = Try("ORDER", "BY") ? ParseSortList() : null;
         Expr? offset = null, fetch = null;
         bool percent = false, ties = false;
+        if (_dialect.Db2Syntax && Try("LIMIT"))
+        {
+            fetch = ParseAdditive();
+            // LIMIT offset, count
+            if (TrySymbol(",")) (offset, fetch) = (fetch, ParseAdditive());
+            else if (Try("OFFSET")) offset = ParseAdditive();
+            Db2QueryEnd();
+            return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch };
+        }
         if (Try("OFFSET"))
         {
             offset = ParseAdditive();
@@ -349,13 +363,14 @@ internal sealed partial class Parser
             else Expect("ONLY");
             if (ties && order == null) throw Err.Syntax("WITH TIES needs ORDER BY.", Previous.Start);
         }
+        if (_dialect.Db2Syntax) Db2QueryEnd();
         return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch, FetchPercent = percent, WithTies = ties };
     }
 
     private QueryBody ParseSetOperation()
     {
         var left = ParseIntersect();
-        while (Is("UNION") || Is("EXCEPT"))
+        while (Is("UNION") || Is("EXCEPT") || _dialect.Db2Syntax && Is("MINUS"))
         {
             var kind = _tokens[_i++].Text == "UNION" ? SetKind.Union : SetKind.Except;
             var all = Try("ALL");
@@ -579,7 +594,8 @@ internal sealed partial class Parser
                 return new DeltaTable(kind, change, a, c) { Pos = position };
             }
         }
-        var lateral = Try("LATERAL");
+        // Db2's older way to write LATERAL
+        var lateral = Try("LATERAL") || _dialect.Db2Syntax && IsSymbolAt(1, "(") && Try("TABLE");
         if (IsSymbol("("))
         {
             if (StartsQuery(1) || lateral)

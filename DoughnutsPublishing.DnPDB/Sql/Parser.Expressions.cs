@@ -123,10 +123,14 @@ internal sealed partial class Parser
     private Expr ParseAdditive()
     {
         var left = ParseMultiplicative();
-        while (IsSymbol("+") || IsSymbol("-") || IsSymbol("||"))
+        // 1 DAY + d; without the +, DAY would be a name
+        if (_dialect.Db2Syntax && IsSymbolAt(1, "+") && Db2Duration(left) is { } first) left = first;
+        while (IsSymbol("+") || IsSymbol("-") || IsSymbol("||") || _dialect.Db2Syntax && Is("CONCAT"))
         {
             var t = _tokens[_i++];
-            left = new BinaryExpr(t.Text switch { "+" => BinOp.Add, "-" => BinOp.Sub, _ => BinOp.Concat }, left, ParseMultiplicative()) { Pos = t.Start };
+            var right = ParseMultiplicative();
+            if (_dialect.Db2Syntax && t.Text is "+" or "-" && Db2Duration(right) is { } duration) right = duration;
+            left = new BinaryExpr(t.Text switch { "+" => BinOp.Add, "-" => BinOp.Sub, _ => BinOp.Concat }, left, right) { Pos = t.Start };
         }
         return left;
     }
@@ -200,6 +204,7 @@ internal sealed partial class Parser
             default: throw Unexpected("an expression");
         }
 
+        if (_dialect.Db2Syntax && Db2Primary(t) is { } special) return special;
         switch (t.Text)
         {
             case "NULL": _i++; return new LiteralExpr(SqlValue.Null, SqlType.Null) { Pos = t.Start };
@@ -272,12 +277,13 @@ internal sealed partial class Parser
         var text = _tokens[_i++].Text;
         switch (t.Text)
         {
-            case "DATE" when Convert.TryDate(text, out var date): return new LiteralExpr(date, SqlType.Date) { Pos = t.Start };
-            case "TIME" when Convert.TryTime(text, out var time): return new LiteralExpr(SqlValue.Time(time), new SqlType(SqlTypeCode.Time, -1, Digits())) { Pos = t.Start };
+            case "DATE" when (_dialect.Db2Syntax ? Db2Text.TryDate(text, out var date) : Convert.TryDate(text, out date)): return new LiteralExpr(date, SqlType.Date) { Pos = t.Start };
+            case "TIME" when (_dialect.Db2Syntax ? Db2Text.TryTime(text, out var time) : Convert.TryTime(text, out time)): return new LiteralExpr(SqlValue.Time(time), new SqlType(SqlTypeCode.Time, -1, Digits())) { Pos = t.Start };
             case "TIMESTAMP" when text.Contains(':') && Convert.TryTimestamp(text, out var ticks, out var offset):
                 return offset is { } o
                     ? new LiteralExpr(SqlValue.TimestampTz(ticks - o * TimeSpan.TicksPerMinute, o), new SqlType(SqlTypeCode.TimestampTz, -1, Digits())) { Pos = t.Start }
                     : new LiteralExpr(SqlValue.Timestamp(ticks), new SqlType(SqlTypeCode.Timestamp, -1, Digits())) { Pos = t.Start };
+            case "TIMESTAMP" when _dialect.Db2Syntax && Db2Text.TryTimestamp(text, out var stamp): return new LiteralExpr(SqlValue.Timestamp(stamp), new SqlType(SqlTypeCode.Timestamp, -1, 6)) { Pos = t.Start };
             case "UUID" when Guid.TryParse(text, out var guid):
                 Extension("UUID", t.Start);
                 return new LiteralExpr(SqlValue.Uuid(guid), SqlType.Uuid) { Pos = t.Start };
@@ -342,6 +348,17 @@ internal sealed partial class Parser
             if (Current.Kind is not (TokenKind.Word or TokenKind.Quoted)) throw Unexpected("a column name");
             parts.Add(_tokens[_i++].Text);
         }
+        // SYSIBM.LENGTH(x)
+        if (_dialect.Db2Syntax && parts is ["SYSIBM" or "SYSFUN", _] && IsSymbol("(")) return ParseCall(Previous);
+        if (_dialect.Db2Syntax && parts.Count > 1 && Previous is { Kind: TokenKind.Word, Text: "NEXTVAL" or "CURRVAL" })
+        {
+            var sequence = new ObjectName(parts.Count > 2 ? parts[0] : null, parts[^2]);
+            if (parts[^1] == "CURRVAL") return new PreviousValueExpr(sequence) { Pos = first.Start };
+            _writes = true;
+            return new NextValueExpr(sequence) { Pos = first.Start };
+        }
+        // What LENGTH, LOCATE and others count in
+        if (_dialect.Db2Syntax && parts is ["CODEUNITS16" or "CODEUNITS32" or "OCTETS"] && IsSymbol(")")) return new LiteralExpr(SqlValue.Str(parts[0]), SqlType.VarChar) { Pos = first.Start };
         return new ColumnExpr([.. parts]) { Pos = first.Start };
     }
 
@@ -376,16 +393,16 @@ internal sealed partial class Parser
                 if (Try("FROM") || TrySymbol(",")) args.Add(ParseExpr());
                 if (Try("FOR") || TrySymbol(",")) args.Add(ParseExpr());
                 if (args.Count == 1) throw Unexpected("FROM");
-                if (Try("USING")) Unit();
+                if (Try("USING") || _dialect.Db2Syntax && TrySymbol(",")) Unit();
                 call = new FunctionExpr("SUBSTRING", args) { Pos = position };
                 break;
             }
             case "POSITION":
             {
                 var what = ParseAdditive();
-                Expect("IN");
+                if (!_dialect.Db2Syntax || !TrySymbol(",")) Expect("IN");
                 call = new FunctionExpr("POSITION", [what, ParseExpr()]) { Pos = position };
-                if (Try("USING")) Unit();
+                if (Try("USING") || _dialect.Db2Syntax && TrySymbol(",")) Unit();
                 break;
             }
             case "CHAR_LENGTH" or "CHARACTER_LENGTH":
@@ -420,16 +437,18 @@ internal sealed partial class Parser
                     // LISTAGG(x, ',' ON OVERFLOW ERROR)
                     if (Try("ON")) { Expect("OVERFLOW"); if (Is("TRUNCATE")) throw Err.Unsupported("ON OVERFLOW TRUNCATE", Current.Start); Expect("ERROR"); }
                 }
-                call = new FunctionExpr(name.Text, args) { Pos = position, Star = star, Distinct = distinct, WithinGroup = order };
+                var called = _dialect.Db2Syntax ? Db2Aggregate(name.Text, args.Count, distinct) : name.Text;
+                call = new FunctionExpr(called, args) { Pos = position, Star = star, Distinct = distinct, WithinGroup = order };
                 break;
             }
         }
         ExpectSymbol(")");
-        return ParseTail(call);
+        return _dialect.Db2Syntax ? Db2Tail(call) : ParseTail(call);
 
         void Unit()
         {
             if (Is("OCTETS")) throw Err.Unsupported("USING OCTETS", Current.Start);
+            if (_dialect.Db2Syntax && (Try("CODEUNITS32") || Try("CODEUNITS16"))) return;
             Expect("CHARACTERS");
         }
     }

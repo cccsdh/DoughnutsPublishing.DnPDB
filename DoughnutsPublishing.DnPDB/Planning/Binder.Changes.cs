@@ -29,6 +29,7 @@ internal sealed partial class Binder
 
     private X Assignable(X x, ColumnDef c, int position)
     {
+        x = Assigned(x, c.Type);
         if (!Convert.CanAssign(x.Type, c.Type))
         {
             // For its advice on how to write the value
@@ -67,6 +68,7 @@ internal sealed partial class Binder
             var rows = v.Rows.ConvertAll(r =>
             {
                 if (r.Count != width) throw Err.Make("42826", "The rows of VALUES do not have the same length.", s.Pos);
+                _taken = [];
                 return r.Select((e, i) =>
                 {
                     CheckGiven(t.Columns[columns[i]], e is DefaultExpr, s.OverridingSystem, e.Pos >= 0 ? e.Pos : s.Pos);
@@ -80,10 +82,16 @@ internal sealed partial class Binder
         {
             source = Query(s.Source, null, ctes);
             Width(source.Cols.Length);
+            var values = new X[columns.Length];
             for (var i = 0; i < columns.Length; i++)
             {
                 CheckGiven(t.Columns[columns[i]], false, s.OverridingSystem, s.Pos);
-                Assignable(new XCol(source.Slot, i, source.Cols[i].Type, source.Cols[i].Name), t.Columns[columns[i]], s.Pos);
+                values[i] = Assignable(new XCol(source.Slot, i, source.Cols[i].Type, source.Cols[i].Name), t.Columns[columns[i]], s.Pos);
+            }
+            if (!Array.TrueForAll(values, x => x is XCol))
+            {
+                var slot = NewSlot();
+                source = new Bound_(new Project(source.Op, values, slot), slot, source.Cols);
             }
         }
         return (new InsertPlan(t, source.Op, source.Slot, columns, s.OverridingSystem == false), t);
@@ -97,6 +105,7 @@ internal sealed partial class Binder
     private Assign[] Assignments(TableDef t, List<Assignment> list, Scope scope)
     {
         var result = new List<Assign>();
+        _taken = [];
         foreach (var a in list)
         {
             var columns = a.Columns.ConvertAll(n => ColumnOf(t, n, a.Pos));
@@ -125,7 +134,7 @@ internal sealed partial class Binder
         {
             if (result.Exists(r => r.Column == column)) throw Err.Make("42701", $"Column {t.Columns[column].Name} is set twice.", a.Pos);
             CheckGiven(t.Columns[column], x == null, null, a.Pos);
-            if (x != null) Assignable(x, t.Columns[column], a.Pos);
+            if (x != null) x = Assignable(x, t.Columns[column], a.Pos);
             result.Add(new Assign(column, x));
         }
     }
@@ -177,6 +186,7 @@ internal sealed partial class Binder
             if (c.Values == null) return new MergeAction(c.Matched, condition, c.Set == null ? null : Assignments(t, c.Set, scope), null, null);
             var columns = Targets(t, c.Columns, s.Pos);
             if (columns.Length != c.Values.Count) throw Err.Make("42601", $"INSERT has {columns.Length} column(s) and {c.Values.Count} value(s).", s.Pos);
+            _taken = [];
             var values = c.Values.Select((e, i) =>
             {
                 CheckGiven(t.Columns[columns[i]], e is DefaultExpr, null, s.Pos);

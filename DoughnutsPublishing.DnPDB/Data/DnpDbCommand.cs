@@ -49,7 +49,7 @@ public sealed class DnpDbCommand : DbCommand
     {
         if (string.IsNullOrWhiteSpace(CommandText)) throw new InvalidOperationException("The command has no text.");
         var session = (Connection ?? throw new InvalidOperationException("The command has no connection.")).Require();
-        try { return Database.ScriptFor(CommandText, session.Strict); }
+        try { return Database.ScriptFor(CommandText, session.Strict, session.Dialect); }
         catch (DnpDbException ex) { throw ex.Locate(CommandText); }
     }
 

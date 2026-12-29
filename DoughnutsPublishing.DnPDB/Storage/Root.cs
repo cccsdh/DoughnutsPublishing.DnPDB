@@ -195,7 +195,7 @@ internal sealed class Root
         Log = log;
     }
 
-    public static Root Empty => new(Catalog.Empty, [], null);
+    public static Root Empty(Dialect dialect) => new(Catalog.Empty(dialect), [], null);
 
     /// <summary>A copy that can be changed while others read this one.</summary>
     public Root Fork(List<(int, SqlValue[], bool)>? log) => new(Catalog, (TableData?[])_tables.Clone(), log) { Truncated = Truncated && log != null };

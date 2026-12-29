@@ -12,6 +12,8 @@ internal sealed class Database(string name, Store? store, Root root)
 
     public string Name => name;
     public bool InFile => store != null;
+    /// <summary>Stays the same as long as the database exists.</summary>
+    public Dialect Dialect { get; } = root.Catalog.Dialect;
 
     // Held while the files and the version in use may not agree
     private readonly Lock _following = new();
@@ -158,7 +160,7 @@ internal sealed class Database(string name, Store? store, Root root)
     public void Reset()
     {
         Lock(15_000, default);
-        try { Commit(Root.Empty, []); }
+        try { Commit(Root.Empty(Dialect), []); }
         finally { Unlock(); }
     }
 
@@ -184,16 +186,16 @@ internal sealed class Database(string name, Store? store, Root root)
         return plan;
     }
 
-    private static readonly ConcurrentDictionary<(string, bool), Script> Scripts = new();
+    private static readonly ConcurrentDictionary<(string, bool, Dialect), Script> Scripts = new();
 
-    public static Script ScriptFor(string sql, bool strict)
+    public static Script ScriptFor(string sql, bool strict, Dialect dialect)
     {
-        if (Scripts.TryGetValue((sql, strict), out var script)) return script;
-        script = Parser.Parse(sql, strict);
+        if (Scripts.TryGetValue((sql, strict, dialect), out var script)) return script;
+        script = Parser.Parse(sql, dialect, strict);
         // Scripts with data in them are used once
         if (sql.Length > 100_000) return script;
         if (Scripts.Count > 2000) Scripts.Clear();
-        return Scripts[(sql, strict)] = script;
+        return Scripts[(sql, strict, dialect)] = script;
     }
 }
 
@@ -275,12 +277,16 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
     }
 
     private Tx? _tx;
+    /// <summary>The numbers that this session took last, from an identity column and from sequences, for dialects that ask for them.</summary>
+    public long? LastIdentity;
+    public readonly Dictionary<(string Schema, string Name), long> LastNumbers = [];
     private bool _locked;
     private IsolationLevel _level = IsolationLevel.ReadCommitted;
     private IsolationLevel? _nextLevel;
 
     public Database Database => database;
     public bool Strict => strict;
+    public Dialect Dialect => database.Dialect;
     public string Schema { get; private set; } = Catalog.DefaultSchema;
     public TimeZoneInfo Zone { get; private set; } = TimeZoneInfo.Local;
     public bool InTransaction => _tx != null;
@@ -394,6 +400,7 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
 
     private StatementResult Execute(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
+        if (values.Length > 0) values = Dialect.Own(values);
         switch (s)
         {
             case TransactionStatement t:
@@ -407,6 +414,7 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
                     case TxAction.Release: ReleaseSavepoint(t.Savepoint!); break;
                 }
                 return new StatementResult(-1);
+            case NoStatement: return new StatementResult(-1);
             case SetStatement set: Set(set); return new StatementResult(-1);
             case ExplainStatement e:
             {
@@ -493,7 +501,7 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
         {
             case "SCHEMA":
                 var name = (string)s.Value!;
-                if (!Current.Catalog.Schemas.Contains(name) && name != Catalog.Information) throw Err.Make("3F000", $"There is no schema {name}.");
+                if (!Current.Catalog.Schemas.Contains(name) && name != Catalog.Information && !Dialect.ImplicitSchemas) throw Err.Make("3F000", $"There is no schema {name}.");
                 Schema = name;
                 break;
             case "TIME ZONE":

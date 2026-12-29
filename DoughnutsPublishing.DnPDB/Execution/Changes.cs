@@ -10,15 +10,16 @@ internal sealed class TableRules
 
     public TableRules(TableDef t, Root root)
     {
+        var dialect = root.Catalog.Dialect;
         var b = new Binder(root, t.Schema, [], false);
         var slot = b.NewSlot();
         var row = new Scope(null, null) { Sources = [new Source(t.Name, null, slot, Array.ConvertAll(t.Columns, c => new Col(c.Name, c.Type)))], Place = "a definition" };
         var nothing = new Scope(null, null) { Place = "DEFAULT" };
-        _defaults = Array.ConvertAll(t.Columns, c => c.Default == null ? null : Valued(b.Bind(Parser.ParseExpression(c.Default), nothing), c, "default"));
-        _generated = [.. t.Columns.Select((c, i) => (c, i)).Where(p => p.c.Generated != null).Select(p => (p.i, Valued(b.Bind(Parser.ParseExpression(p.c.Generated!), row), p.c, "expression")))];
+        _defaults = Array.ConvertAll(t.Columns, c => c.Default == null ? null : Valued(b.Bind(Parser.ParseExpression(c.Default, dialect), nothing), c, "default"));
+        _generated = [.. t.Columns.Select((c, i) => (c, i)).Where(p => p.c.Generated != null).Select(p => (p.i, Valued(b.Bind(Parser.ParseExpression(p.c.Generated!, dialect), row), p.c, "expression")))];
         _checks = Array.ConvertAll(t.Checks, k =>
         {
-            var x = b.Bind(Parser.ParseExpression(k.Sql), row);
+            var x = b.Bind(Parser.ParseExpression(k.Sql, dialect), row);
             if (x.Type.Code is not (SqlTypeCode.Boolean or SqlTypeCode.Null)) throw Err.Make("42804", $"The check {k.Name} must be a condition, not {x.Type}.");
             return (k.Name, Plain(x));
         });
@@ -26,6 +27,7 @@ internal sealed class TableRules
 
         X Valued(X x, ColumnDef c, string what)
         {
+            x = b.Assigned(x, c.Type);
             if (!Convert.CanAssign(x.Type, c.Type)) throw Err.Make("42804", $"The {what} of column {c.Name} is {x.Type}, but the column is {c.Type}.");
             return Plain(x);
         }
@@ -46,6 +48,8 @@ internal sealed class TableRules
     {
         rules.Rows[0] = row;
         foreach (var (column, x) in _generated) row[column] = Convert.Store(x.Eval(rules), t.Columns[column].Type, t.Columns[column].Name, rules.Zone);
+        // Everything that is written comes by here, so that all strings in tables are marked alike
+        rules.Root.Catalog.Dialect.Own(row);
         for (var i = 0; i < t.Columns.Length; i++)
             if (!t.Columns[i].Nullable && row[i].IsNull) throw Err.Make("23502", $"Column \"{t.Columns[i].Name}\" of table \"{t.Name}\" cannot be NULL.");
         foreach (var (name, x) in _checks)
@@ -258,6 +262,9 @@ internal sealed class InsertPlan(TableDef table, Op source, int slot, int[] colu
         var w = new Writer(c);
         w.Insert(Table, rows);
         w.Finish();
+        // A query as the source, or several rows, leave it as it was
+        if (rows.Count == 1 && source is ValuesOp or OneRowInto && c.Root.Catalog.Dialect.RemembersNumbers && Array.FindIndex(Table.Columns, x => x.Identity != null) is var identity and >= 0)
+            c.Session.LastIdentity = rows[0][identity].Bits;
         return new ChangeResult(rows.Count, None, rows);
     }
 }
@@ -288,7 +295,7 @@ internal sealed class RowMaker
             if (column.Identity != null && overrideUser || column.Generated != null) continue;
             row[k] = Convert.Store(values[i], column.Type, column.Name, _c.Zone);
             given[k] = true;
-            if (column.Identity is { } identity && !row[k].IsNull) _data.Identity!.Pass(row[k].Bits, identity.Increment);
+            if (column.Identity is { } identity && !row[k].IsNull && !_c.Root.Catalog.Dialect.IdentityStays) _data.Identity!.Pass(row[k].Bits, identity.Increment);
         }
         for (var k = 0; k < given.Length; k++)
             if (!given[k]) row[k] = TableRules.Default(_c, _data, k);

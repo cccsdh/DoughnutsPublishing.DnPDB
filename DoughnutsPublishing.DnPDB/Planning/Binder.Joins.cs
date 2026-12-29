@@ -208,8 +208,8 @@ internal sealed partial class Binder
                     if (low == null && high == null && i >= 0 && terms.Find(k => k.Column == next && k.Prefix != null) is { Prefix: { } p })
                     {
                         // The filter stays, because the pattern may ask for more than its start
-                        low = new Bound(new XConst(SqlValue.Str(p), SqlType.VarChar), true);
-                        high = new Bound(new XConst(SqlValue.Str(p + '\uffff'), SqlType.VarChar), true);
+                        low = new Bound(new XConst(_dialect.String(_dialect.PadsStrings ? p + '\0' : p), SqlType.VarChar), true);
+                        high = new Bound(new XConst(_dialect.String(p + '\uffff'), SqlType.VarChar), true);
                     }
                 }
             }

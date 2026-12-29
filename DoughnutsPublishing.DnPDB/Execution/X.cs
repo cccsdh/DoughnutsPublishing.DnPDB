@@ -268,6 +268,15 @@ internal sealed class XCase : X
     public override string ToString() => $"CASE {string.Join(' ', _branches.Select(b => $"WHEN {b.When} THEN {b.Then}"))}{(_else == null ? "" : $" ELSE {_else}")} END";
 }
 
+/// <summary>A string that compares as if the shorter of two had blanks at its end. Its text is that of the string, since the two are the same.</summary>
+internal sealed class XPadded : X
+{
+    private readonly X _e;
+    public XPadded(X e) => (_e, Type, Slots, Volatile, HasSubquery) = (e, e.Type, e.Slots, e.Volatile, e.HasSubquery);
+    public override SqlValue Eval(Ctx c) => _e.Eval(c).Padded();
+    public override string ToString() => _e.ToString();
+}
+
 /// <summary>CASE with an operand, which is evaluated once and compared with each WHEN; also COALESCE's way of stopping early.</summary>
 internal sealed class XCoalesce : X
 {
@@ -342,18 +351,20 @@ internal sealed class XLike : X
 
     private static Func<string, bool> Regex(string pattern, string? flags)
     {
+        var r = Expression(pattern, flags);
+        return s =>
+        {
+            try { return r.IsMatch(s); }
+            catch (RegexMatchTimeoutException) { throw Err.Make("2201B", "The regular expression takes too long."); }
+        };
+    }
+
+    public static Regex Expression(string pattern, string? flags)
+    {
         var options = RegexOptions.CultureInvariant;
         foreach (var f in flags ?? "")
             options |= f switch { 'i' => RegexOptions.IgnoreCase, 's' => RegexOptions.Singleline, 'm' => RegexOptions.Multiline, 'x' => RegexOptions.IgnorePatternWhitespace, _ => throw Err.Make("2201S", $"Unknown regular expression flag '{f}'.") };
-        try
-        {
-            var r = new Regex(pattern, options, TimeSpan.FromSeconds(5));
-            return s =>
-            {
-                try { return r.IsMatch(s); }
-                catch (RegexMatchTimeoutException) { throw Err.Make("2201B", "The regular expression takes too long."); }
-            };
-        }
+        try { return new Regex(pattern, options, TimeSpan.FromSeconds(5)); }
         catch (ArgumentException ex) { throw Err.Make("2201B", $"Invalid regular expression: {ex.Message}"); }
     }
 

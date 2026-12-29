@@ -12,16 +12,25 @@ internal static class Lexer
 {
     private static readonly string[] Symbols2 = ["<>", "<=", ">=", "||", "=>", "->"];
 
-    public static List<Token> Read(string sql)
+    public static List<Token> Read(string sql, Dialect dialect)
     {
         var tokens = new List<Token>(sql.Length / 4 + 4);
         var i = 0;
+        char? terminator = null;
         while (true)
         {
+            var before = i;
             i = SkipBlank(sql, i);
+            if (dialect.Db2Syntax && i > before) terminator = Terminator(sql[before..i]) ?? terminator;
             if (i >= sql.Length) break;
             var c = sql[i];
             var start = i;
+            // db2 -td@, with or without --#SET TERMINATOR @
+            if (dialect.Db2Syntax && (c == terminator || c == '@' && terminator == null && (i + 1 == sql.Length || char.IsWhiteSpace(sql[i + 1]))))
+            {
+                tokens.Add(new(TokenKind.Symbol, ";", start, ++i));
+                continue;
+            }
             if (char.IsLetter(c) || c == '_')
             {
                 if (i + 1 < sql.Length && sql[i + 1] == '\'' && c is 'N' or 'n' or 'X' or 'x' && i + 1 < sql.Length && sql[i + 1] == '\'')
@@ -46,7 +55,7 @@ internal static class Lexer
             }
             else if (char.IsAsciiDigit(c) || c == '.' && i + 1 < sql.Length && char.IsAsciiDigit(sql[i + 1]))
             {
-                tokens.Add(Number(sql, ref i));
+                tokens.Add(Number(sql, ref i, dialect.Db2Syntax));
             }
             else if (c == '\'')
             {
@@ -65,7 +74,8 @@ internal static class Lexer
             {
                 var text = Quoted(sql, ref i, '"');
                 if (text.Length == 0) throw Err.Syntax("A quoted name cannot be empty.", start);
-                tokens.Add(new(TokenKind.Quoted, text, start, i));
+                // db2look fills names up with blanks, which do not count
+                tokens.Add(new(TokenKind.Quoted, dialect.Db2Syntax && text.TrimEnd(' ') is { Length: > 0 } name ? name : text, start, i));
             }
             else if (c is '@' or ':' && i + 1 < sql.Length && (char.IsLetterOrDigit(sql[i + 1]) || sql[i + 1] == '_'))
             {
@@ -89,6 +99,12 @@ internal static class Lexer
                     '!' => "ISO SQL writes 'not equal' as <>.",
                     _ => two is "::" ? "ISO SQL converts with CAST(value AS type) instead of ::." : null
                 };
+                if (dialect.Db2Syntax && two is "!=" or "^=")
+                {
+                    i += 2;
+                    tokens.Add(new(TokenKind.Symbol, "<>", start, i));
+                    continue;
+                }
                 if (hint != null) throw Err.Syntax(hint, start);
                 string? symbol = null;
                 foreach (var s in Symbols2)
@@ -100,6 +116,14 @@ internal static class Lexer
         }
         tokens.Add(new(TokenKind.End, "end of statement", sql.Length, sql.Length));
         return tokens;
+    }
+
+    // The last --#SET TERMINATOR in what stands between two tokens
+    private static char? Terminator(string blank)
+    {
+        var at = blank.LastIndexOf("--#SET TERMINATOR", StringComparison.OrdinalIgnoreCase);
+        var rest = at < 0 ? [] : blank.AsSpan(at + 17).TrimStart(' ');
+        return rest.Length == 0 || char.IsWhiteSpace(rest[0]) ? null : rest[0];
     }
 
     private static int SkipBlank(string sql, int i)
@@ -167,7 +191,7 @@ internal static class Lexer
         return sb.ToString();
     }
 
-    private static Token Number(string sql, ref int i)
+    private static Token Number(string sql, ref int i, bool units)
     {
         var start = i;
         if (sql[i] == '0' && i + 1 < sql.Length && char.ToLowerInvariant(sql[i + 1]) is 'x' or 'o' or 'b')
@@ -196,7 +220,9 @@ internal static class Lexer
             }
             else break;
         }
-        if (i < sql.Length && (char.IsLetter(sql[i]) || sql[i] == '_')) throw Err.Syntax($"Invalid number '{sql[start..(i + 1)]}'.", start);
+        // CLOB(1M)
+        if (units && i + 1 < sql.Length && char.ToUpperInvariant(sql[i]) is 'K' or 'M' or 'G' && sql[i + 1] is ')' or ' ') units = false;
+        else if (i < sql.Length && (char.IsLetter(sql[i]) || sql[i] == '_')) throw Err.Syntax($"Invalid number '{sql[start..(i + 1)]}'.", start);
         var text = sql[start..i].Replace("_", "");
         SqlValue v;
         if (exponent) v = SqlValue.Dbl(double.Parse(text, CultureInfo.InvariantCulture));

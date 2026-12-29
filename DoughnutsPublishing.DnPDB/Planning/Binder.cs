@@ -67,10 +67,14 @@ internal sealed record Cte_(string Name, Op? Plan, Col[] Cols, int Cache, int Ma
 /// <summary>Resolves names and types of one statement, and makes the plan.</summary>
 internal sealed partial class Binder(Root root, string schema, SqlType[] parameters, bool strict)
 {
+    private readonly Dialect _dialect = root.Catalog.Dialect;
+    // The sequences that the row being bound has taken a number from already
+    private HashSet<(string, string)> _taken = [];
     private int _slots, _caches;
     private readonly List<string> _views = [];
 
     public bool Strict => strict;
+    public Dialect Dialect => _dialect;
     public int Slots => _slots;
     public int Caches => _caches;
     /// <summary>The sizes that join orders were chosen for.</summary>
@@ -127,11 +131,11 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         }
     }
 
-    private static SortKey Key(SortItem item, X x)
+    private SortKey Key(SortItem item, X x)
     {
         if (x.Type.Code == SqlTypeCode.Json) throw Err.Make("42883", "JSON values have no order.", item.E.Pos);
-        // NULL counts as the smallest value
-        return new SortKey(x, item.Descending, item.NullsFirst ?? !item.Descending);
+        // In ISO databases, NULL counts as the smallest value
+        return new SortKey(x, item.Descending, item.NullsFirst ?? item.Descending == _dialect.NullsHigh);
     }
 
     private static int? Ordinal(Expr e, int count)
@@ -158,7 +162,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         if (op is Filter f) return InOrder(f.Child, keys, limited) is { } child ? f.Over(child) : null;
         if (op is not Scan scan) return null;
         var descending = keys[0].Descending;
-        if (keys.Exists(k => k.E is not XCol c || c.Slot != scan.Out[0] || k.Descending != descending || k.NullsFirst == descending)) return null;
+        if (keys.Exists(k => k.E is not XCol c || c.Slot != scan.Out[0] || k.Descending != descending || k.NullsFirst == descending && scan.Table.Columns[c.Ordinal].Nullable)) return null;
         var columns = keys.Select(k => ((XCol)k.E).Ordinal).ToArray();
         if (columns[0] == scan.Table.RowIdColumn) return scan.Ordered(-1, descending);
         if (!limited) return null;
@@ -180,7 +184,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             case SetBody set:
                 var (l, r) = (Body(set.L, outer, ctes), Body(set.R, outer, ctes));
                 if (l.Cols.Length != r.Cols.Length) throw Err.Make("42826", $"{set.Kind.ToString().ToUpperInvariant()} needs the same number of columns on both sides, not {l.Cols.Length} and {r.Cols.Length}.");
-                var cols = l.Cols.Zip(r.Cols, (a, b) => new Col(a.Name, SqlType.Common(a.Type, b.Type)
+                var cols = l.Cols.Zip(r.Cols, (a, b) => new Col(a.Name, Common(a.Type, b.Type)
                     ?? throw Err.Make("42804", $"Column {a.Name} is {a.Type} on one side of {set.Kind.ToString().ToUpperInvariant()} and {b.Type} on the other."), a.Nullable || b.Nullable)).ToArray();
                 var slot = NewSlot();
                 return new Bound_(new SetOp(set.Kind, set.All, Shape(l, cols).Op, Shape(r, cols).Op, slot), slot, cols);
@@ -204,11 +208,11 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         var width = rows[0].Count;
         if (rows.Exists(r => r.Count != width)) throw Err.Make("42826", "The rows of VALUES do not have the same length.");
         var scope = new Scope(outer, ctes) { Place = "VALUES" };
-        var bound = rows.ConvertAll(r => r.Select(e => Bind(e, scope)).ToArray());
+        var bound = rows.ConvertAll(r => { _taken = []; return r.Select(e => Bind(e, scope)).ToArray(); });
         var cols = new Col[width];
         for (var i = 0; i < width; i++)
         {
-            var type = targets?[i] ?? bound.Aggregate(SqlType.Null, (t, r) => SqlType.Common(t, r[i].Type)
+            var type = targets?[i] ?? bound.Aggregate(SqlType.Null, (t, r) => Common(t, r[i].Type)
                 ?? throw Err.Make("42804", $"Column {i + 1} of VALUES mixes {t} and {r[i].Type}.", rows[0][i].Pos));
             cols[i] = new Col($"C{i + 1}", type);
             if (targets == null) foreach (var r in bound) r[i] = Coerce(r[i], type);
@@ -354,6 +358,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     private (List<X>, Col[]) Items(SelectBody s, Scope scope)
     {
         var (items, cols) = (new List<X>(), new List<Col>());
+        _taken = [];
         foreach (var item in s.Items)
         {
             if (!item.Star)
@@ -496,15 +501,19 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (_views.Contains(name)) throw Err.Make("42P19", $"The view {name} refers to itself.", n.Pos);
             _views.Add(name);
             // A view does not depend on the schema of the session
-            var b = new Binder(root, v.Schema, [], false) { _slots = _slots, _caches = _caches }.Inline(this, v.Query);
+            var b = new Binder(root, v.Schema, [], false) { _slots = _slots, _caches = _caches }.Inline(this, v.Query(_dialect));
             _views.RemoveAt(_views.Count - 1);
             var cols = Rename(Rename(b.Cols, v.Columns, v.Name), n.Columns, alias);
             return new From(new LeafRel(b.Slot, null, b.Op), [new Source(alias, n.Alias == null ? v.Schema : null, b.Slot, cols)], []);
         }
         if ((n.Name.Schema ?? schema) == Catalog.Information && Information.Find(n.Name.Name) is { } view)
-            return new From(new LeafRel(slot, null, new Computed(slot, view.Name, view.Rows)), [new Source(alias, n.Alias == null ? Catalog.Information : null, slot, Rename(view.Cols, n.Columns, alias))], []);
+            return new From(new LeafRel(slot, null, new Computed(slot, view.Name, RowsOf(view))), [new Source(alias, n.Alias == null ? Catalog.Information : null, slot, Rename(view.Cols, n.Columns, alias))], []);
+        if (_dialect.Views?.Invoke(n.Name.Schema ?? schema, n.Name.Name) is { } own)
+            return new From(new LeafRel(slot, null, new Computed(slot, own.Name, RowsOf(own))), [new Source(alias, n.Alias == null ? n.Name.Schema : null, slot, Rename(own.Cols, n.Columns, alias))], []);
         throw NoTable(root.Catalog, n.Name, n.Pos);
     }
+
+    private Func<Ctx, IEnumerable<SqlValue[]>> RowsOf(Information view) => _dialect.PadsStrings ? c => view.Rows(c).Select(_dialect.Own) : view.Rows;
 
     // Binds with this binder's settings, and hands the numbers used back to the caller
     private Bound_ Inline(Binder caller, Query q)

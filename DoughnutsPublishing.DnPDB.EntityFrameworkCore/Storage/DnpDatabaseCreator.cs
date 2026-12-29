@@ -18,7 +18,7 @@ public sealed class DnpDatabaseCreator(RelationalDatabaseCreatorDependencies dep
         {
             using var command = Connection.CreateCommand();
             command.CommandText = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA <> 'INFORMATION_SCHEMA'";
-            return (long)command.ExecuteScalar()! > 0;
+            return Convert.ToInt64(command.ExecuteScalar()) > 0;
         }
         finally { Dependencies.Connection.Close(); }
     }

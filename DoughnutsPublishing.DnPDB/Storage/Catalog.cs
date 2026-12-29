@@ -51,7 +51,7 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
 internal sealed record ViewDef(string Schema, string Name, string[]? Columns, string Sql)
 {
     private Query? _query;
-    public Query Query => _query ??= Parser.ParseQuery(Sql);
+    public Query Query(Dialect dialect) => _query ??= Parser.ParseQuery(Sql, dialect);
 }
 
 internal sealed record SequenceDef(string Schema, string Name, SqlType Type, long Start, long Increment, long Min, long Max, bool Cycle, SequenceState State)
@@ -114,15 +114,17 @@ internal sealed class Catalog
     private readonly Dictionary<(string, string), object> _objects;
     public IReadOnlyCollection<string> Schemas { get; }
     public int NextTableId { get; }
+    public Dialect Dialect { get; }
 
-    private Catalog(Dictionary<(string, string), object> objects, IReadOnlyCollection<string> schemas, int nextTableId)
+    private Catalog(Dialect dialect, Dictionary<(string, string), object> objects, IReadOnlyCollection<string> schemas, int nextTableId)
     {
+        Dialect = dialect;
         _objects = objects;
         Schemas = schemas;
         NextTableId = nextTableId;
     }
 
-    public static readonly Catalog Empty = new([], [DefaultSchema], 0);
+    public static Catalog Empty(Dialect dialect) => new(dialect, [], [DefaultSchema], 0);
 
     public bool IsEmpty => _objects.Count == 0 && Schemas.Count == 1;
     public object? Find(string schema, string name) => _objects.GetValueOrDefault((schema, name));
@@ -152,15 +154,15 @@ internal sealed class Catalog
     }
 
     public Catalog With(string schema, string name, object definition) =>
-        new(new(_objects) { [(schema, name)] = definition }, Schemas, definition is TableDef t ? Math.Max(NextTableId, t.Id + 1) : NextTableId);
+        new(Dialect, new(_objects) { [(schema, name)] = definition }, Schemas, definition is TableDef t ? Math.Max(NextTableId, t.Id + 1) : NextTableId);
 
     public Catalog Without(string schema, string name)
     {
         var objects = new Dictionary<(string, string), object>(_objects);
         objects.Remove((schema, name));
-        return new(objects, Schemas, NextTableId);
+        return new(Dialect, objects, Schemas, NextTableId);
     }
 
-    public Catalog WithSchema(string name) => new(_objects, [.. Schemas, name], NextTableId);
-    public Catalog WithoutSchema(string name) => new(_objects, [.. Schemas.Where(s => s != name)], NextTableId);
+    public Catalog WithSchema(string name) => new(Dialect, _objects, [.. Schemas, name], NextTableId);
+    public Catalog WithoutSchema(string name) => new(Dialect, _objects, [.. Schemas.Where(s => s != name)], NextTableId);
 }
