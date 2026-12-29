@@ -186,6 +186,23 @@ public class ProcessTests
         CollectionAssert.AreEqual(followed, Content.Select(q => SqlScriptTests.Run(db, q)).ToList());
     }
 
+    /// <summary>A virus scanner does this, and Windows itself, for a moment after a process was killed while it replaced the file.</summary>
+    [TestMethod]
+    public void ReadingWaits_WhileSomethingElseHasTheFile()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var db = Here();
+        db.Execute("CREATE TABLE T(A INT)");
+        // A definition writes a new file, which this process then has to read
+        Open().Is("ok", "CREATE TABLE U(A INT); INSERT INTO U VALUES (7)");
+        var held = new FileStream(File_, FileMode.Open, FileAccess.Read, FileShare.None);
+        // Not from the thread pool, which other tests keep busy for longer than the reading waits
+        var release = new Thread(() => { Thread.Sleep(300); held.Dispose(); });
+        release.Start();
+        Assert.AreEqual("7", SqlScriptTests.Run(db, "SELECT A FROM U"));
+        release.Join();
+    }
+
     [TestMethod]
     public async Task KilledWriters_LoseNothingCommitted()
     {

@@ -121,14 +121,17 @@ internal sealed class Store : IDisposable
         else Thread.Sleep(1);
     }
 
-    /// <summary>Tries for a while, because on Windows a virus scanner or an indexer that looks at a file keeps others from replacing it.</summary>
+    /// <summary>
+    /// Tries for a while, because on Windows a virus scanner or an indexer that looks at a file keeps others from it. So does a process
+    /// that was killed while it replaced the file: its locks can be free before its hold on the file ends.
+    /// </summary>
     private static T Insist<T>(Func<T> action)
     {
         var start = Environment.TickCount64;
         while (true)
         {
             try { return action(); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && OperatingSystem.IsWindows() && Environment.TickCount64 - start < 2000) { Thread.Sleep(5); }
+            catch (Exception ex) when (ex is IOException and not FileNotFoundException or UnauthorizedAccessException && OperatingSystem.IsWindows() && Environment.TickCount64 - start < 2000) { Thread.Sleep(5); }
         }
     }
 
@@ -266,7 +269,7 @@ internal sealed class Store : IDisposable
     {
         EnterGate();
         try { return Follow(root); }
-        catch (Exception ex) when (ex is IOException or FormatException or ArgumentException or OverflowException) { throw Damaged(ex); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException or ArgumentException or OverflowException) { throw Damaged(ex); }
         finally { _gate.Unlock(); }
     }
 
@@ -276,7 +279,7 @@ internal sealed class Store : IDisposable
         if (!_board.Busy) return IsCurrent ? root : CatchUp(root);
         EnterGate();
         try { return Recover(); }
-        catch (Exception ex) when (ex is IOException or FormatException or ArgumentException or OverflowException) { throw Damaged(ex); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException or ArgumentException or OverflowException) { throw Damaged(ex); }
         finally { _gate.Unlock(); }
     }
 
@@ -559,7 +562,7 @@ internal sealed class Store : IDisposable
 
     private Root ReadSnapshot()
     {
-        using var file = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16);
+        using var file = Insist(() => new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 1 << 16));
         _snapshotSize = file.Length;
         if (file.Length < 20) throw new FormatException("The file is too short.");
         // The checksum first, so that nothing below has to expect nonsense

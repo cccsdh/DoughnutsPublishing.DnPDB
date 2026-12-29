@@ -29,7 +29,8 @@ public class EntityFrameworkThroughServerTests : EntityFrameworkTests { protecte
 [TestClass]
 public class ServerTests
 {
-    [TestMethod]
+    // Alone, because all tests share the thread pool that it blocks
+    [TestMethod, DoNotParallelize]
     public void BlockedThreadPool_DoesNotStopTheServer()
     {
         using var server = DnpServer.Start(new() { Port = 0, Password = "x" });
