@@ -13,6 +13,6 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/cccsdh/DoughnutsPublishing.DnPDB</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageProjectUrl>https://github.com/cccsdh/DoughnutsPublishing.DnPDB</PackageProjectUrl>
+    <PackageProjectUrl>https://cccsdh.github.io/DoughnutsPublishing.DnPDB/</PackageProjectUrl>
   </PropertyGroup>
 </Project>
