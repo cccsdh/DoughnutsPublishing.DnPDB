@@ -4,11 +4,15 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
 
-    <Version>0.1.0</Version>
+    <!-- Releases get theirs from the workflow, in the environment -->
+    <Version Condition="'$(Version)' == ''">0.1.0</Version>
     <Authors>S. Doug Hunt</Authors>
     <Company>Doughnuts Publishing</Company>
     <Copyright>© 2026 Doughnuts Publishing</Copyright>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryUrl>https://github.com/cccsdh/DoughnutsPublishing.DnPDB</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageProjectUrl>https://github.com/cccsdh/DoughnutsPublishing.DnPDB</PackageProjectUrl>
   </PropertyGroup>
 </Project>
