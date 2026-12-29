@@ -194,17 +194,17 @@ public class ProcessTests
         var random = new Random(5);
         var reported = new ConcurrentDictionary<int, int>();
         var values = new ConcurrentBag<string>();
-        var stop = Stopwatch.StartNew();
         var who = 0;
         async Task Keep(int seed)
         {
             var r = new Random(seed);
-            while (stop.ElapsedMilliseconds < 9000)
+            // A number and not a time, so that a slow computer tests as much
+            for (var turn = 0; turn < 5; turn++)
             {
                 var me = Interlocked.Increment(ref who);
                 Process p;
                 lock (_started) p = Start(me.ToString(), "1000000");
-                var target = 5 + r.Next(60);
+                var target = 2 + r.Next(30);
                 while (await p.StandardOutput.ReadLineAsync() is { } line)
                 {
                     Assert.IsFalse(line.StartsWith("WRONG"), line);
@@ -221,7 +221,7 @@ public class ProcessTests
         var all = Task.WhenAll(Enumerable.Range(1, 4).Select(i => Task.Run(() => Keep(i))));
         while (!all.IsCompleted) Assert.AreEqual("1000", SqlScriptTests.Run(db, "SELECT SUM(BALANCE) FROM ACCOUNT"));
         await all;
-        Assert.IsGreaterThan(8, who);
+        Assert.AreEqual(20, reported.Count);
         foreach (var (me, round) in reported)
         {
             var found = int.Parse(SqlScriptTests.Run(db, $"SELECT COUNT(*) FROM ENTRY WHERE WHO = {me}"));

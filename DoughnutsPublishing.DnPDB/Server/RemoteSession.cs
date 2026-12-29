@@ -38,18 +38,24 @@ internal sealed class Link : IDisposable
     private static readonly Dictionary<Target, Stack<Link>> Idle = [];
     private const int MaxIdle = 32, MaxIdleSeconds = 60;
 
-    /// <summary>Makes a connection and logs in.</summary>
-    public static async Task<Link> ConnectAsync(Target target, int seconds, CancellationToken cancel)
+    /// <summary>
+    /// Makes a connection and logs in. With <paramref name="sync"/> it blocks, and needs no thread of the pool, all of which may be
+    /// blocked in the same way.
+    /// </summary>
+    public static async ValueTask<Link> ConnectAsync(bool sync, Target target, int seconds, CancellationToken cancel)
     {
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        if (seconds > 0) limit.CancelAfter(TimeSpan.FromSeconds(seconds));
+        if (seconds > 0 && !sync) limit.CancelAfter(TimeSpan.FromSeconds(seconds));
         try
         {
-            await socket.ConnectAsync(Address(target.Host), target.Port, limit.Token).ConfigureAwait(false);
+            if (sync) Connect(socket, target, seconds);
+            else await socket.ConnectAsync(Address(target.Host), target.Port, limit.Token).ConfigureAwait(false);
             socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
             var link = new Link(socket);
-            await link.LoginAsync(target.Password, limit.Token).ConfigureAwait(false);
+            if (sync && seconds > 0) link._stream.ReadTimeout = link._stream.WriteTimeout = (int)Math.Min(seconds * 1000L, int.MaxValue);
+            await link.LoginAsync(sync, target.Password, limit.Token).ConfigureAwait(false);
+            if (sync) link._stream.ReadTimeout = link._stream.WriteTimeout = Timeout.Infinite;
             return link;
         }
         catch (Exception ex)
@@ -58,7 +64,7 @@ internal sealed class Link : IDisposable
             cancel.ThrowIfCancellationRequested();
             throw ex switch
             {
-                OperationCanceledException => new DnpDbException("08001", $"The server at {target} did not answer within {seconds} s.", -1, ex),
+                OperationCanceledException or TimeoutException or IOException { InnerException: SocketException { SocketErrorCode: SocketError.TimedOut or SocketError.WouldBlock } } => new DnpDbException("08001", $"The server at {target} did not answer within {seconds} s.", -1, ex),
                 SocketException => new DnpDbException("08001", $"There is no DnPDB server at {target}. Start one with: dnpdb --port {target.Port} ({ex.Message})", -1, ex),
                 IOException or InvalidDataException => new DnpDbException("08001", $"What answers at {target} is not a DnPDB server, or it closed the connection. ({ex.Message})", -1, ex),
                 _ => ex
@@ -66,17 +72,39 @@ internal sealed class Link : IDisposable
         }
     }
 
+    private static void Connect(Socket socket, Target target, int seconds)
+    {
+        // Connecting without a limit is the only way to block, so another thread does it
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try { socket.Connect(Address(target.Host), target.Port); }
+            catch (Exception ex) { failure = ex; }
+        }) { IsBackground = true, Name = "DnPDB connect" };
+        thread.Start();
+        if (!thread.Join(seconds > 0 ? (int)Math.Min(seconds * 1000L, int.MaxValue) : Timeout.Infinite)) throw new TimeoutException();
+        if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+    }
+
     // "localhost" can mean ::1 too, and Windows takes two seconds to find that nothing listens there
     private static string Address(string host) => host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ? "127.0.0.1" : host;
 
-    private async Task LoginAsync(string password, CancellationToken cancel)
+    private async ValueTask LoginAsync(bool sync, string password, CancellationToken cancel)
     {
+        ValueTask Send(ReadOnlyMemory<byte> bytes)
+        {
+            if (!sync) return _stream.WriteAsync(bytes, cancel);
+            _stream.Write(bytes.Span);
+            return default;
+        }
+        ValueTask<BinaryReader> Receive() => sync ? new(Wire.Read(_stream, Wire.Short)) : new(Wire.ReadAsync(_stream, Wire.Short, cancel));
+
         var hello = new byte[Wire.HelloLength];
         Wire.Hello.CopyTo(hello);
         BitConverter.TryWriteBytes(hello.AsSpan(Wire.HelloLength - 2), Wire.Version);
-        await _stream.WriteAsync(hello, cancel).ConfigureAwait(false);
+        await Send(hello).ConfigureAwait(false);
 
-        var r = await Wire.ReadAsync(_stream, Wire.Short, cancel).ConfigureAwait(false);
+        var r = await Receive().ConfigureAwait(false);
         var version = r.ReadUInt16();
         if (version != Wire.Version)
             throw new DnpDbException("08004", $"The server speaks version {version} of the protocol, and this client version {Wire.Version}. Use the same version of DnPDB on both sides.");
@@ -90,8 +118,8 @@ internal sealed class Link : IDisposable
         var m = new Wire.Message();
         m.Writer.Write(ours);
         m.Writer.Write(Wire.Proof(key, "client", theirs, ours));
-        await _stream.WriteAsync(m.Finish(), cancel).ConfigureAwait(false);
-        r = await Wire.ReadAsync(_stream, Wire.Short, cancel).ConfigureAwait(false);
+        await Send(m.Finish()).ConfigureAwait(false);
+        r = await Receive().ConfigureAwait(false);
         if (!r.ReadBoolean()) throw new DnpDbException("28000", "The password is wrong.");
         if (!CryptographicOperations.FixedTimeEquals(r.ReadBytes(32), Wire.Proof(key, "server", theirs, ours)))
             throw new DnpDbException("28000", "The server does not know the password, so it is not the right one.");
@@ -217,35 +245,35 @@ internal sealed class RemoteSession : ISession
     public bool InTransaction => _link.InTransaction;
     public bool Broken => _link.Broken;
 
-    public static Task<RemoteSession> OpenAsync(DnpDbConnectionStringBuilder s, CancellationToken cancel) =>
-        WithLink(s, async link =>
+    // When it blocks, the task has always ended already
+    public static RemoteSession Open(DnpDbConnectionStringBuilder s) => OpenAsync(true, s, default).GetAwaiter().GetResult();
+    public static Task<RemoteSession> OpenAsync(DnpDbConnectionStringBuilder s, CancellationToken cancel) => OpenAsync(false, s, cancel).AsTask();
+
+    private static ValueTask<RemoteSession> OpenAsync(bool sync, DnpDbConnectionStringBuilder s, CancellationToken cancel) =>
+        WithLink(sync, s, Request.Open, w =>
         {
-            await link.CallAsync(Request.Open, w =>
-            {
-                w.Write(s.Database);
-                w.Write(s.LockTimeout < 0 ? -1 : s.LockTimeout * 1000);
-                w.Write(s.Strict);
-                w.Write(s.Create);
-            }, cancel).ConfigureAwait(false);
-            return new RemoteSession(Target.Of(s), link, s.Strict);
-        }, false, cancel);
+            w.Write(s.Database);
+            w.Write(s.LockTimeout < 0 ? -1 : s.LockTimeout * 1000);
+            w.Write(s.Strict);
+            w.Write(s.Create);
+        }, "08006", (link, _) => new RemoteSession(Target.Of(s), link, s.Strict), false, cancel);
 
     /// <summary>Asks something about a database, without opening it: Exists, Create or Delete.</summary>
     public static bool Ask(DnpDbConnectionStringBuilder s, Request request) =>
-        WithLink(s, async link => (await link.CallAsync(request, w => w.Write(s.Database), default, request == Request.Exists ? "08006" : "08007").ConfigureAwait(false)).ReadBoolean(), true, default)
-            .GetAwaiter().GetResult();
+        WithLink(true, s, request, w => w.Write(s.Database), request == Request.Exists ? "08006" : "08007", (_, r) => r.ReadBoolean(), true, default).GetAwaiter().GetResult();
 
-    private static async Task<T> WithLink<T>(DnpDbConnectionStringBuilder s, Func<Link, Task<T>> use, bool giveBack, CancellationToken cancel)
+    private static async ValueTask<T> WithLink<T>(bool sync, DnpDbConnectionStringBuilder s, Request request, Action<BinaryWriter> arguments, string lost, Func<Link, BinaryReader, T> use, bool giveBack, CancellationToken cancel)
     {
         var target = Target.Of(s);
         while (true)
         {
             var old = Link.Take(target);
-            var link = old ?? await Link.ConnectAsync(target, s.ConnectTimeout, cancel).ConfigureAwait(false);
+            var link = old ?? await Link.ConnectAsync(sync, target, s.ConnectTimeout, cancel).ConfigureAwait(false);
             var kept = false;
             try
             {
-                var result = await use(link).ConfigureAwait(false);
+                var answer = sync ? link.Call(request, arguments, cancel, lost) : await link.CallAsync(request, arguments, cancel, lost).ConfigureAwait(false);
+                var result = use(link, answer);
                 kept = !giveBack;
                 return result;
             }
@@ -264,6 +292,8 @@ internal sealed class RemoteSession : ISession
     public void Save(string name) => _link.Call(Request.Save, w => w.Write(name));
     public void RollbackTo(string name) => _link.Call(Request.RollbackTo, w => w.Write(name));
     public void ReleaseSavepoint(string name) => _link.Call(Request.Release, w => w.Write(name));
+
+    public void Lock(string name, CancellationToken cancel) => _link.Call(Request.Lock, w => w.Write(name), cancel);
 
     public async Task LockAsync(string name, CancellationToken cancel)
     {

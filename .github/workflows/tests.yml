@@ -1,0 +1,52 @@
+name: Tests
+
+# Linux and macOS. The Windows workflow runs the tests on Windows before it publishes.
+
+on:
+  push:
+    branches: [ main, master ]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET (10)
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Build
+        run: dotnet build --configuration Release
+
+      - name: DnPDB's own tests
+        run: dotnet test DoughnutsPublishing.DnPDB.Tests --no-build --configuration Release --verbosity normal
+
+      - name: Microsoft's EF Core provider tests
+        if: success() || failure()
+        run: dotnet test DoughnutsPublishing.DnPDB.EFSpecTests --no-build --configuration Release
+
+      - name: Microsoft's EF Core provider tests, through a server
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          DNPDB_THROUGH_SERVER: 1
+        run: dotnet test DoughnutsPublishing.DnPDB.EFSpecTests --no-build --configuration Release

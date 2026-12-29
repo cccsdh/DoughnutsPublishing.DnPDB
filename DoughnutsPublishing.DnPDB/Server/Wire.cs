@@ -75,11 +75,11 @@ internal static class Wire
         return Reader(data);
     }
 
-    public static BinaryReader Read(Stream s)
+    public static BinaryReader Read(Stream s, int limit = int.MaxValue)
     {
         Span<byte> head = stackalloc byte[4];
         s.ReadExactly(head);
-        var length = Length(head, int.MaxValue);
+        var length = Length(head, limit);
         var data = new byte[Math.Min(length, Step)];
         for (var at = 0; at < length;)
         {

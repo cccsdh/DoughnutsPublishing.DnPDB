@@ -45,7 +45,7 @@ public sealed class DnpDbConnection : DbConnection
     public override void Open()
     {
         if (Session != null) throw new InvalidOperationException("The connection is open already.");
-        if (_settings.Server != null) { Opened(RemoteSession.OpenAsync(_settings, default).GetAwaiter().GetResult()); return; }
+        if (_settings.Server != null) { Opened(RemoteSession.Open(_settings)); return; }
         _entry = Registry.Acquire(_settings);
         // A private database lives as long as this object, so closing in between does not lose it
         var database = _entry?.Database ?? (_private ??= Registry.NewPrivate());
@@ -143,7 +143,12 @@ public sealed class DnpDbConnection : DbConnection
     /// Waits for a lock with a name, for work that only one connection to this database may do at a time, whichever process it is in. It has
     /// nothing to do with the data or with transactions, and ends when it is disposed or the connection closes.
     /// </summary>
-    public IDisposable AcquireLock(string name) => AcquireLockAsync(name).GetAwaiter().GetResult();
+    public IDisposable AcquireLock(string name)
+    {
+        var session = Require();
+        session.Lock(name, default);
+        return new Held(this, session, name);
+    }
 
     /// <inheritdoc cref="AcquireLock"/>
     public async Task<IDisposable> AcquireLockAsync(string name, CancellationToken cancellationToken = default)

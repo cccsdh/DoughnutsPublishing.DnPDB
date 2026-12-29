@@ -1,0 +1,180 @@
+name: Windows Build and Release
+
+on:
+  push:
+    branches: [ main, master ]
+    # A push that changes only docs (Markdown, LICENSE) does not build or create a release; those changes ship with
+    # the next release that changes code.
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  actions: read
+  packages: write
+  id-token: write   # OIDC token for nuget.org Trusted Publishing
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET (10)
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+
+      # Before the build, so that the assemblies get the version too: a DnPDB client and server compare theirs.
+      # The version is year.month.day.build, such as 2026.12.29.7: the day (UTC) and number of this workflow run, so that
+      # running it again gives the same version. NuGet takes everything after a dash for the name of a prerelease, and
+      # drops leading zeros, so the date has dots and no zeros.
+      - name: Determine release version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at[0:10]')
+          IFS=- read -r year month day <<< "$created"
+          version="$((10#$year)).$((10#$month)).$((10#$day)).$GITHUB_RUN_NUMBER"
+          [[ "$version" =~ ^20[0-9]{2}\.[0-9]{1,2}\.[0-9]{1,2}\.[1-9][0-9]*$ ]] || { echo "::error::Unexpected version '$version'"; exit 1; }
+          # MSBuild also reads VERSION from the environment, so every step below builds with it
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Build
+        run: dotnet build --configuration Release --no-restore
+
+      - name: Test
+        run: dotnet test --no-build --configuration Release --verbosity normal
+
+      # Packs what was just tested. Also for pull requests, to find problems before the merge.
+      - name: Pack NuGet packages
+        shell: bash
+        run: |
+          for project in DoughnutsPublishing.DnPDB DoughnutsPublishing.DnPDB.EntityFrameworkCore DoughnutsPublishing.DnPDB.Server; do
+            dotnet pack "$project" --configuration Release --no-build -o ./artifacts/nupkg
+          done
+          ls -l ./artifacts/nupkg
+
+      - name: Publish server (win-x64)
+        run: dotnet publish DoughnutsPublishing.DnPDB.Server --configuration Release -r win-x64 --self-contained false -o ./artifacts/publish-win-x64
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: packages-and-server-win-x64
+          path: |
+            ./artifacts/nupkg
+            ./artifacts/publish-win-x64
+
+      - name: Zip publish output
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path ./artifacts/publish-win-x64/* -DestinationPath "./artifacts/dnpdb-server-win-x64-$env:VERSION.zip"
+
+      # Also publish the packages to this repository's GitHub Packages feed, so consumers can add it as a NuGet source.
+      # The engine goes first, because the provider depends on it.
+      - name: Push packages to GitHub Packages
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          for id in DoughnutsPublishing.DnPDB DoughnutsPublishing.DnPDB.EntityFrameworkCore DoughnutsPublishing.DnPDB.Server; do
+            dotnet nuget push "./artifacts/nupkg/$id.$VERSION.nupkg" \
+              --source "https://nuget.pkg.github.com/${{ github.repository_owner }}/index.json" \
+              --api-key "${{ secrets.GITHUB_TOKEN }}" \
+              --skip-duplicate --no-symbols
+          done
+
+      # Publish to nuget.org (package + .snupkg symbols) with Trusted Publishing: no long-lived API key. NuGet/login
+      # trades this run's GitHub OIDC token for a temporary API key (valid 1 hour, one use). Needs:
+      #   - a Trusted Publishing policy on nuget.org: owner cccsdh, repository DoughnutsPublishing.DnPDB,
+      #     workflow file build-windows.yml, covering the DoughnutsPublishing.DnPDB* package IDs
+      #   - a NUGET_USER repository secret holding the nuget.org profile name (not the email address)
+      # Without NUGET_USER the publish is skipped.
+      - name: Check nuget.org publishing is configured
+        id: nuget-check
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          NUGET_USER: ${{ secrets.NUGET_USER }}
+        run: |
+          if [ -z "$NUGET_USER" ]; then
+            echo "::notice::NUGET_USER secret not set; skipping the nuget.org publish."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to nuget.org (Trusted Publishing)
+        id: nuget-login
+        if: steps.nuget-check.outputs.enabled == 'true'
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: Push packages to nuget.org
+        if: steps.nuget-check.outputs.enabled == 'true'
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+        # No --skip-duplicate: nuget.org answers 409 for several rejections (not only an existing version), and that
+        # flag would hide all of them as "already exists". Skip a version that is already public instead, and let any
+        # other rejection fail the step with nuget.org's own message. A .snupkg is pushed with its package.
+        # Order: the engine first, because the provider depends on it.
+        run: |
+          push() {
+            local file="$1" id="$2"
+            local lower
+            lower=$(echo "$id" | tr '[:upper:]' '[:lower:]')
+            if curl -sfI "https://api.nuget.org/v3-flatcontainer/$lower/$VERSION/$lower.$VERSION.nupkg" > /dev/null; then
+              echo "::notice::$id $VERSION is already on nuget.org; skipping."
+              return 0
+            fi
+            dotnet nuget push "$file" --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY"
+          }
+          for id in DoughnutsPublishing.DnPDB DoughnutsPublishing.DnPDB.EntityFrameworkCore DoughnutsPublishing.DnPDB.Server; do
+            push "./artifacts/nupkg/$id.$VERSION.nupkg" "$id"
+          done
+
+      - name: Create or update GitHub release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="v$VERSION"
+          # Creation fails harmlessly if an earlier run for this commit created the release.
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Release $VERSION" \
+            --notes "Automated release created by CI for version $VERSION." \
+            || gh release view "$tag" > /dev/null
+          gh release upload "$tag" "./artifacts/dnpdb-server-win-x64-$VERSION.zip" ./artifacts/nupkg/*.nupkg --clobber
+
+      - name: Prune old releases (keep last 5)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Keeps the five highest version numbers (created_at is the commit date, so it can sort out of order)
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' \
+            | grep -E '^v[0-9]+(\.[0-9]+){3}$' | sort -t. -k1.2,1n -k2,2n -k3,3n -k4,4n | head -n -5 \
+            | while read -r tag; do
+                gh release delete "$tag" --cleanup-tag --yes || true
+              done

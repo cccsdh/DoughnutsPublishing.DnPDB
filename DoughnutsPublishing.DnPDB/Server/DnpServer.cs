@@ -33,12 +33,12 @@ public sealed class DnpServer : IDisposable
     private readonly byte[] _salt = RandomNumberGenerator.GetBytes(Wire.SaltLength);
     private readonly byte[]? _key;
     private readonly TcpListener _listener;
-    private readonly CancellationTokenSource _stop = new();
-    private readonly ConcurrentDictionary<Client, Task> _clients = new();
+    // Threads of its own, because those of the pool may all be blocked by clients in this process that wait for an answer
+    private readonly ConcurrentDictionary<Client, Thread> _clients = new();
     // Keeps databases open between clients
     private readonly Dictionary<string, Registry.Entry> _held = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-    private readonly Task _accepting;
-    private bool _disposed;
+    private readonly Thread _accepting;
+    private volatile bool _disposed;
 
     private DnpServer(DnpServerOptions options)
     {
@@ -53,7 +53,8 @@ public sealed class DnpServer : IDisposable
         if (OperatingSystem.IsWindows()) _listener.ExclusiveAddressUse = true;
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-        _accepting = AcceptAsync();
+        _accepting = new Thread(Accept) { IsBackground = true, Name = "DnPDB server" };
+        _accepting.Start();
     }
 
     /// <summary>Starts a server. It runs until it is disposed.</summary>
@@ -72,26 +73,25 @@ public sealed class DnpServer : IDisposable
         return s.ConnectionString;
     }
 
-    private async Task AcceptAsync()
+    private void Accept()
     {
-        while (!_stop.IsCancellationRequested)
+        while (!_disposed)
         {
             Socket socket;
-            try { socket = await _listener.AcceptSocketAsync(_stop.Token).ConfigureAwait(false); }
-            catch (SocketException) when (!_stop.IsCancellationRequested) { await Task.Delay(50).ConfigureAwait(false); continue; }
-            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException) { return; }
+            try { socket = _listener.AcceptSocket(); }
+            catch (SocketException) when (!_disposed) { Thread.Sleep(50); continue; }
+            catch (Exception ex) when (ex is ObjectDisposedException or SocketException or InvalidOperationException) { return; }
             var client = new Client(this, socket);
-            var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _clients[client] = RunAsync(client, go.Task);
-            go.SetResult();
+            var thread = new Thread(() => Serve(client)) { IsBackground = true, Name = "DnPDB client" };
+            _clients[client] = thread;
+            thread.Start();
         }
     }
 
-    private async Task RunAsync(Client client, Task listed)
+    private void Serve(Client client)
     {
-        await listed.ConfigureAwait(false);
         // Whatever a client sends, only its own connection ends
-        try { await client.RunAsync(_stop.Token).ConfigureAwait(false); }
+        try { client.Run(); }
         catch (Exception) { }
         finally
         {
@@ -105,16 +105,18 @@ public sealed class DnpServer : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _stop.Cancel();
         _listener.Stop();
-        _accepting.Wait();
-        Task.WhenAll(_clients.Values).Wait();
+        _accepting.Join();
+        foreach (var (client, thread) in _clients.ToArray())
+        {
+            client.Dispose();
+            thread.Join();
+        }
         lock (_held)
         {
             foreach (var e in _held.Values) Registry.Release(e);
             _held.Clear();
         }
-        _stop.Dispose();
     }
 
     // ---- Databases
@@ -180,23 +182,27 @@ public sealed class DnpServer : IDisposable
         // A portion of rows ends with whichever comes first
         private const int PortionBytes = 128 * 1024, PortionMilliseconds = 100;
 
-        public async Task RunAsync(CancellationToken stop)
+        // One thread reads, so that it notices a request to cancel, and another one does the work
+        private readonly SemaphoreSlim _free = new(1, 1), _given = new(0, 1);
+        private (Request Request, BinaryReader Arguments, CancellationToken Cancel)? _work;
+
+        public void Run()
         {
             socket.NoDelay = true;
             socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-            using (var limit = CancellationTokenSource.CreateLinkedTokenSource(stop))
-            {
-                limit.CancelAfter(TimeSpan.FromSeconds(10));
-                if (!await LoginAsync(limit.Token).ConfigureAwait(false)) return;
-            }
-            var running = Task.CompletedTask;
+            _stream.ReadTimeout = _stream.WriteTimeout = 10_000;
+            if (!Login()) return;
+            _stream.ReadTimeout = _stream.WriteTimeout = Timeout.Infinite;
+
+            var worker = new Thread(Work) { IsBackground = true, Name = "DnPDB client work" };
+            worker.Start();
             CancellationTokenSource? current = null;
             var id = 0;
             try
             {
                 while (true)
                 {
-                    var r = await Wire.ReadAsync(_stream, int.MaxValue, stop).ConfigureAwait(false);
+                    var r = Wire.Read(_stream);
                     var number = r.ReadInt32();
                     var request = (Request)r.ReadByte();
                     if (request == Request.Cancel)
@@ -205,27 +211,44 @@ public sealed class DnpServer : IDisposable
                         continue;
                     }
                     // Its answer is on the way at least, or the client would not ask for more
-                    await running.ConfigureAwait(false);
+                    _free.Wait();
                     current?.Dispose();
-                    var source = current = new CancellationTokenSource();
+                    current = new CancellationTokenSource();
                     id = number;
-                    running = Task.Run(() => AnswerAsync(request, r, source.Token), CancellationToken.None);
+                    _work = (request, r, current.Token);
+                    _given.Release();
                 }
             }
             finally
             {
                 // The client is gone, so nobody waits for what still runs
                 current?.Cancel();
-                try { await running.ConfigureAwait(false); } catch (Exception) { }
+                _free.Wait();
+                _work = null;
+                _given.Release();
+                worker.Join();
                 current?.Dispose();
                 End();
             }
         }
 
-        private async Task<bool> LoginAsync(CancellationToken cancel)
+        private void Work()
+        {
+            while (true)
+            {
+                _given.Wait();
+                if (_work is not var (request, arguments, cancel)) return;
+                try { Answer(request, arguments, cancel); }
+                // The reader notices that the connection is gone
+                catch (Exception) { Dispose(); }
+                finally { _free.Release(); }
+            }
+        }
+
+        private bool Login()
         {
             var hello = new byte[Wire.HelloLength];
-            await _stream.ReadExactlyAsync(hello, cancel).ConfigureAwait(false);
+            _stream.ReadExactly(hello);
             if (!hello.AsSpan(0, Wire.Hello.Length).SequenceEqual(Wire.Hello)) return false;
             var nonce = RandomNumberGenerator.GetBytes(Wire.NonceLength);
             var m = new Wire.Message();
@@ -233,30 +256,30 @@ public sealed class DnpServer : IDisposable
             m.Writer.Write(server._key != null);
             m.Writer.Write(server._salt);
             m.Writer.Write(nonce);
-            await _stream.WriteAsync(m.Finish(), cancel).ConfigureAwait(false);
+            _stream.Write(m.Finish().Span);
             if (BitConverter.ToUInt16(hello, Wire.HelloLength - 2) != Wire.Version) return false;
             if (server._key == null) return true;
 
-            var r = await Wire.ReadAsync(_stream, Wire.Short, cancel).ConfigureAwait(false);
+            var r = Wire.Read(_stream, Wire.Short);
             var theirs = r.ReadBytes(Wire.NonceLength);
             var known = theirs.Length == Wire.NonceLength && CryptographicOperations.FixedTimeEquals(r.ReadBytes(32), Wire.Proof(server._key, "client", nonce, theirs));
             // Slows down guessing
-            if (!known) await Task.Delay(500, cancel).ConfigureAwait(false);
+            if (!known) Thread.Sleep(500);
             m = new Wire.Message();
             m.Writer.Write(known);
             if (known) m.Writer.Write(Wire.Proof(server._key, "server", nonce, theirs));
-            await _stream.WriteAsync(m.Finish(), cancel).ConfigureAwait(false);
+            _stream.Write(m.Finish().Span);
             return known;
         }
 
-        private async Task AnswerAsync(Request request, BinaryReader r, CancellationToken cancel)
+        private void Answer(Request request, BinaryReader r, CancellationToken cancel)
         {
             var m = new Wire.Message();
             m.Writer.Write(false);
             try
             {
                 m.Writer.Write(true);
-                await DoAsync(request, r, m, cancel).ConfigureAwait(false);
+                Do(request, r, m, cancel);
             }
             catch (Exception ex)
             {
@@ -268,12 +291,12 @@ public sealed class DnpServer : IDisposable
             // Known only now
             m.Writer.Flush();
             m.First(_session?.InTransaction == true);
-            await _stream.WriteAsync(m.Finish(), CancellationToken.None).ConfigureAwait(false);
+            _stream.Write(m.Finish().Span);
         }
 
         private Session Session => _session ?? throw new DnpDbException("08003", "No database is open.");
 
-        private async Task DoAsync(Request request, BinaryReader r, Wire.Message m, CancellationToken cancel)
+        private void Do(Request request, BinaryReader r, Wire.Message m, CancellationToken cancel)
         {
             var w = m.Writer;
             switch (request)
@@ -293,12 +316,12 @@ public sealed class DnpServer : IDisposable
                 case Request.Save: Session.Save(r.ReadString()); break;
                 case Request.RollbackTo: Session.RollbackTo(r.ReadString()); break;
                 case Request.Release: Session.ReleaseSavepoint(r.ReadString()); break;
-                case Request.Lock: await Session.LockAsync(r.ReadString(), cancel).ConfigureAwait(false); break;
+                case Request.Lock: Session.Lock(r.ReadString(), cancel); break;
                 case Request.Unlock: Session.Unlock(r.ReadString()); break;
                 case Request.Exists: w.Write(server.Exists(r.ReadString())); break;
                 case Request.Create: w.Write(server.Create(r.ReadString())); break;
                 case Request.Delete: w.Write(server.Delete(r.ReadString())); break;
-                case Request.Execute: await ExecuteAsync(r, m, cancel).ConfigureAwait(false); break;
+                case Request.Execute: Execute(r, m, cancel); break;
                 case Request.Drop: if (_cursors.Remove(r.ReadInt32(), out var dropped)) dropped.Dispose(); break;
                 case Request.Fetch:
                 {
@@ -316,7 +339,7 @@ public sealed class DnpServer : IDisposable
 
         private static long Deadline(int milliseconds) => milliseconds == 0 ? 0 : Environment.TickCount64 + milliseconds;
 
-        private async Task ExecuteAsync(BinaryReader r, Wire.Message m, CancellationToken cancel)
+        private void Execute(BinaryReader r, Wire.Message m, CancellationToken cancel)
         {
             var script = Database.ScriptFor(r.ReadString(), Session.Strict);
             var index = r.ReadInt32();
@@ -324,7 +347,6 @@ public sealed class DnpServer : IDisposable
             var types = new SqlType[r.Read7BitEncodedInt()];
             for (var i = 0; i < types.Length; i++) types[i] = Store.ReadType(r);
             var values = Store.ReadRow(r);
-            await Session.PrepareAsync(script, index, values, types, deadline, cancel).ConfigureAwait(false);
             var result = Session.Execute(script, index, values, types, deadline, cancel);
 
             var w = m.Writer;
@@ -380,6 +402,12 @@ public sealed class DnpServer : IDisposable
             _entry = null;
         }
 
-        public void Dispose() => _stream.Dispose();
+        public void Dispose()
+        {
+            // Ends a read that another thread is waiting in
+            try { socket.Shutdown(SocketShutdown.Both); }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
+            _stream.Dispose();
+        }
     }
 }
