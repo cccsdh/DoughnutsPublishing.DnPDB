@@ -204,14 +204,33 @@ internal sealed class Store : IDisposable
     public void Leave() => _log.Unlock();
 
     /// <summary>A lock with a name, among processes.</summary>
-    public async Task<IDisposable> LockNameAsync(string name, CancellationToken cancel)
+    public IDisposable LockName(string name, CancellationToken cancel)
     {
-        var path = $"{_path}.{Crc.Of(Encoding.UTF8.GetBytes(name)):x8}.lock";
         for (var failures = 0; ; )
         {
-            try { if (SharedFile.TryTake(path) is { } file) return new Named(path, file); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && failures++ < 50) { }
+            if (TryLockName(name, ref failures) is { } held) return held;
+            cancel.WaitHandle.WaitOne(20);
+            cancel.ThrowIfCancellationRequested();
+        }
+    }
+
+    public async Task<IDisposable> LockNameAsync(string name, CancellationToken cancel)
+    {
+        for (var failures = 0; ; )
+        {
+            if (TryLockName(name, ref failures) is { } held) return held;
             await Task.Delay(20, cancel).ConfigureAwait(false);
+        }
+    }
+
+    private Named? TryLockName(string name, ref int failures)
+    {
+        var path = $"{_path}.{Crc.Of(Encoding.UTF8.GetBytes(name)):x8}.lock";
+        try { return SharedFile.TryTake(path) is { } file ? new Named(path, file) : null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (failures++ < 50) return null;
+            throw;
         }
     }
 

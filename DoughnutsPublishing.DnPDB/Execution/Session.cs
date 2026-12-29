@@ -105,6 +105,15 @@ internal sealed class Database(string name, Store? store, Root root)
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _names = new();
     private readonly ConcurrentDictionary<string, IDisposable> _shared = new();
 
+    public void LockName(string name, CancellationToken cancel)
+    {
+        var here = _names.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+        here.Wait(cancel);
+        if (store == null) return;
+        try { _shared[name] = store.LockName(name, cancel); }
+        catch { here.Release(); throw; }
+    }
+
     public async Task LockNameAsync(string name, CancellationToken cancel)
     {
         var here = _names.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
@@ -351,6 +360,13 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
     // ---- Locks by name
 
     private readonly HashSet<string> _names = [];
+
+    public void Lock(string name, CancellationToken cancel)
+    {
+        if (_names.Contains(name)) throw new InvalidOperationException($"The connection has the lock '{name}' already.");
+        database.LockName(name, cancel);
+        _names.Add(name);
+    }
 
     public async Task LockAsync(string name, CancellationToken cancel)
     {

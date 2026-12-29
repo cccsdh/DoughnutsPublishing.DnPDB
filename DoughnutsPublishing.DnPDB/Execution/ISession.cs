@@ -23,6 +23,7 @@ internal interface ISession : IDisposable
     StatementResult Execute(Script script, int index, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel);
 
     /// <summary>Waits for a lock that has nothing to do with the data; see <see cref="DnpDbConnection.AcquireLock"/>.</summary>
+    void Lock(string name, CancellationToken cancel);
     Task LockAsync(string name, CancellationToken cancel);
     void Unlock(string name);
 }

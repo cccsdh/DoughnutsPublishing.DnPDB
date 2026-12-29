@@ -29,6 +29,30 @@ public class EntityFrameworkThroughServerTests : EntityFrameworkTests { protecte
 [TestClass]
 public class ServerTests
 {
+    [TestMethod]
+    public void BlockedThreadPool_DoesNotStopTheServer()
+    {
+        using var server = DnpServer.Start(new() { Port = 0, Password = "x" });
+        var text = server.ConnectionString("blocked");
+        using var first = Open(text);
+        first.Execute("CREATE TABLE T(N INT); INSERT INTO T VALUES (0)");
+        // Far more clients than the pool has threads at first, all blocking theirs
+        var clients = Enumerable.Range(0, Environment.ProcessorCount * 8).Select(_ => Task.Run(() =>
+        {
+            for (var i = 0; i < 5; i++)
+            {
+                Assert.IsTrue(DnpDatabase.Exists(text));
+                using var db = Open(text);
+                using (db.AcquireLock("x")) { }
+                using var tx = db.BeginTransaction();
+                db.Execute("UPDATE T SET N = N + 1");
+                tx.Commit();
+            }
+        })).ToArray();
+        Assert.IsTrue(Task.WaitAll(clients, 60_000));
+        Assert.AreEqual(clients.Length * 5, Scalar(first, "SELECT N FROM T"));
+    }
+
     private static DnpDbConnection Open(string text)
     {
         var c = new DnpDbConnection(text);
