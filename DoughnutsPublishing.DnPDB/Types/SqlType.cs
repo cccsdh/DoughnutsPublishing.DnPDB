@@ -3,7 +3,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 internal enum SqlTypeCode : byte
 {
     Null, Boolean, TinyInt, SmallInt, Integer, BigInt, Numeric, DecFloat, Real, Double, Char, VarChar, Clob, Binary, VarBinary, Blob,
-    Date, Time, Timestamp, TimestampTz, IntervalYM, IntervalDT, Uuid, Json
+    Date, Time, Timestamp, TimestampTz, IntervalYM, IntervalDT, Uuid, Json, Interval, Array
 }
 
 internal enum IntervalField : byte { Year, Month, Day, Hour, Minute, Second }
@@ -25,7 +25,16 @@ internal enum Variant : byte
     SmallDateTime,
     RowVersion,
     /// <summary>Text that a query made with FOR JSON, and that another takes in as it is.</summary>
-    Json
+    Json,
+    /// <summary>A string literal that nothing has given a type yet.</summary>
+    Unknown,
+    /// <summary>JSON in a normal form, which can be compared.</summary>
+    Jsonb,
+    /// <summary>Text without regard to case.</summary>
+    Citext,
+    Inet,
+    /// <summary>An array whose values are the fields of a row.</summary>
+    Row
 }
 
 /// <summary>
@@ -37,6 +46,11 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
     public const int MaxPrecision = 28;
 
     public Variant Variant { get; init; }
+    /// <summary>The type of the values in an array.</summary>
+    public SqlType? Element { get; init; }
+    /// <summary>The columns of a row.</summary>
+    public Col[]? Fields { get; init; }
+    public static SqlType ArrayOf(SqlType element) => new(SqlTypeCode.Array) { Element = element };
 
     public static readonly SqlType
         Null = new(SqlTypeCode.Null), Boolean = new(SqlTypeCode.Boolean), TinyInt = new(SqlTypeCode.TinyInt), SmallInt = new(SqlTypeCode.SmallInt),
@@ -46,7 +60,7 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
         Timestamp = new(SqlTypeCode.Timestamp, -1, 7), TimestampTz = new(SqlTypeCode.TimestampTz, -1, 7),
         YearToMonth = new(SqlTypeCode.IntervalYM, 9, 0, IntervalField.Year, IntervalField.Month),
         DayToSecond = new(SqlTypeCode.IntervalDT, 8, 7, IntervalField.Day, IntervalField.Second),
-        Uuid = new(SqlTypeCode.Uuid), Json = new(SqlTypeCode.Json);
+        Uuid = new(SqlTypeCode.Uuid), Json = new(SqlTypeCode.Json), Interval = new(SqlTypeCode.Interval, -1, 6), Unknown = VarChar with { Variant = Variant.Unknown }, Jsonb = Json with { Variant = Variant.Jsonb };
 
     public bool IsInteger => Code is >= SqlTypeCode.TinyInt and <= SqlTypeCode.BigInt;
     public bool IsDecimal => Code is SqlTypeCode.Numeric or SqlTypeCode.DecFloat;
@@ -74,6 +88,8 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
         SqlTypeCode.IntervalYM => Kind.IntervalYM,
         SqlTypeCode.IntervalDT => Kind.IntervalDT,
         SqlTypeCode.Uuid => Kind.Uuid,
+        SqlTypeCode.Interval => Kind.Interval,
+        SqlTypeCode.Array => Kind.Array,
         _ => Kind.Json
     };
 
@@ -89,10 +105,11 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
         SqlTypeCode.Blob => "BINARY LARGE OBJECT",
         SqlTypeCode.TimestampTz => "TIMESTAMP WITH TIME ZONE",
         SqlTypeCode.IntervalYM or SqlTypeCode.IntervalDT => "INTERVAL",
+        SqlTypeCode.Array => Element == null ? "RECORD" : Element.Name + " ARRAY",
         _ => Code.ToString().ToUpperInvariant()
     };
 
-    public override string ToString() => Variant is not (Variant.None or Variant.National or Variant.Json) ? Variant switch { Variant.Byte => "TINYINT", _ => Variant.ToString().ToUpperInvariant() } : (Variant == Variant.None ? "" : "N") + Plain;
+    public override string ToString() => Variant is not (Variant.None or Variant.National or Variant.Json or Variant.Unknown) ? Variant switch { Variant.Byte => "TINYINT", _ => Variant.ToString().ToUpperInvariant() } : (Variant is Variant.None or Variant.Unknown ? "" : "N") + Plain;
 
     private string Plain => Code switch
     {
@@ -107,6 +124,7 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
         SqlTypeCode.Timestamp => $"TIMESTAMP({Scale})",
         SqlTypeCode.TimestampTz => $"TIMESTAMP({Scale}) WITH TIME ZONE",
         SqlTypeCode.IntervalYM or SqlTypeCode.IntervalDT => "INTERVAL " + Qualifier,
+        SqlTypeCode.Array => $"{Element} ARRAY",
         _ => Name
     };
 

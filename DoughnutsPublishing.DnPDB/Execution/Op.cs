@@ -114,7 +114,7 @@ internal sealed class Scan : Op
 
     public override IEnumerable<bool> Run(Ctx c)
     {
-        var data = c.Root.Table(Table.Id);
+        var data = c.Seen.Table(Table.Id);
         if (_index >= 0)
         {
             var k = _reverse ? data.Indexes[_index]!.Last() : data.Indexes[_index]!.First();
@@ -189,7 +189,7 @@ internal sealed class Seek : Op
 
     private IEnumerable<bool> ById(Ctx c, SqlValue[] prefix, SqlValue low, SqlValue high)
     {
-        var rows = c.Root.Table(_table.Id).Rows;
+        var rows = c.Seen.Table(_table.Id).Rows;
         if (prefix.Length == 1)
         {
             if (Whole(prefix[0], out var id) && rows.TryGet(id, out var row))
@@ -242,7 +242,7 @@ internal sealed class Seek : Op
 
     private IEnumerable<bool> ByIndex(Ctx c, SqlValue[] prefix, SqlValue low, SqlValue high)
     {
-        var data = c.Root.Table(_table.Id);
+        var data = c.Seen.Table(_table.Id);
         var n = prefix.Length;
         var ranged = _low != null || _high != null;
         // NULL sorts first and is in no range
@@ -689,6 +689,7 @@ internal sealed record Limit(X? Offset, X? Fetch, bool Percent, bool Ties)
     {
         if (x == null) return normal;
         var v = x.Eval(c);
+        if (v.IsNull && c.Session.Dialect.Postgres) return normal;
         if (v.IsNull) throw Err.Make("22004", $"The number of rows for {what} cannot be NULL.");
         var n = Convert.Cast(v, SqlType.BigInt).Bits;
         return n >= 0 ? n : throw Err.Make(state, $"The number of rows for {what} cannot be negative.");
@@ -898,9 +899,9 @@ internal sealed class Generator : Op
     private readonly int _slot;
     private readonly string _name;
     private readonly X[] _args;
-    private readonly Func<SqlValue[], IEnumerable<SqlValue[]>> _rows;
+    private readonly RowsOf _rows;
 
-    public Generator(int slot, string name, X[] args, Func<SqlValue[], IEnumerable<SqlValue[]>> rows)
+    public Generator(int slot, string name, X[] args, RowsOf rows)
     {
         (_slot, _name, _args, _rows) = (slot, name, args, rows);
         Out = [slot];
@@ -911,7 +912,7 @@ internal sealed class Generator : Op
 
     public override IEnumerable<bool> Run(Ctx c)
     {
-        foreach (var row in _rows(Values(c, _args)))
+        foreach (var row in _rows(c, Values(c, _args)))
         {
             c.Tick();
             c.Rows[_slot] = row;

@@ -17,6 +17,8 @@ internal sealed class Source(string? alias, string? schema, int slot, Col[] cols
     public int Slot => slot;
     public Col[] Cols => cols;
     public TableDef? Table { get; init; }
+    /// <summary>Whether it is a function that gives one value per row, whose name is that value.</summary>
+    public bool Scalar { get; init; }
     /// <summary>Columns that USING or NATURAL merged; only a qualified name reaches them.</summary>
     public HashSet<string> Hidden { get; } = [];
     public XCol Column(int i) => new(slot, i, cols[i].Type, cols[i].Name);
@@ -45,6 +47,9 @@ internal sealed class Scope(Scope? parent, Cte_? ctes)
     public int WindowSlot = -1;
     public List<WinCall>? Windows;
     public Dictionary<string, WindowSpec>? NamedWindows;
+    /// <summary>The functions in SELECT that give rows, each with a slot for the row it is at.</summary>
+    public List<(int Slot, X[] Args, RowsOf Rows, string Text)> Sets { get; } = [];
+    public bool AllowsSets;
     /// <summary>Why aggregates are not allowed here, such as "WHERE".</summary>
     public string? Place;
 
@@ -120,6 +125,19 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     public Bound_ Query(Query q, Scope? outer, Cte_? ctes)
     {
         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
+        if (_dialect.Postgres && !_keepsUnknown)
+        {
+            _keepsUnknown = true;
+            _depth++;
+            try
+            {
+                var bound = Settled(Query(q, outer, ctes));
+                // A whole row reaches the client as text
+                return _depth == 1 && Array.Exists(bound.Cols, c => c.Type.Variant == Variant.Row) ? Shape(bound, Array.ConvertAll(bound.Cols, c => c.Type.Variant == Variant.Row ? c with { Type = SqlType.Clob } : c)) : bound;
+            }
+            finally { _keepsUnknown = false; _depth--; }
+        }
+        _keepsUnknown = false;
         foreach (var w in q.With ?? []) ctes = With(w, q.Recursive, outer, ctes);
         if (q.For != null) return ForText(Query(q with { With = null, For = null }, outer, ctes), q);
         if (q.Body is SelectBody select) return Select(select, q, outer, ctes);
@@ -141,13 +159,14 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         {
             if (e == null) return null;
             var x = Bind(e, scope);
+            if (_dialect.Postgres) return AssignedPg(x, SqlType.BigInt) is { } n && !x.Type.IsString | PostgreSqlText.IsUnknown(x.Type) ? n : throw Err.Make("42804", "OFFSET and LIMIT take a number.", e.Pos);
             return x.Type.IsNumber || x.Type.IsNull ? x : throw Err.Make("42804", "OFFSET and FETCH take a number.", e.Pos);
         }
     }
 
     private SortKey Key(SortItem item, X x)
     {
-        if (x.Type.Code == SqlTypeCode.Json) throw Err.Make("42883", "JSON values have no order.", item.E.Pos);
+        if (x.Type.Code == SqlTypeCode.Json && x.Type.Variant != Variant.Jsonb) throw Err.Make("42883", "JSON values have no order.", item.E.Pos);
         // In ISO databases, NULL counts as the smallest value
         return new SortKey(x, item.Descending, item.NullsFirst ?? item.Descending == _dialect.NullsHigh);
     }
@@ -200,6 +219,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 if (l.Cols.Length != r.Cols.Length) throw Err.Make("42826", $"{set.Kind.ToString().ToUpperInvariant()} needs the same number of columns on both sides, not {l.Cols.Length} and {r.Cols.Length}.");
                 var cols = l.Cols.Zip(r.Cols, (a, b) => new Col(a.Name, Common(a.Type, b.Type)
                     ?? throw Err.Make("42804", $"Column {a.Name} is {a.Type} on one side of {set.Kind.ToString().ToUpperInvariant()} and {b.Type} on the other."), a.Nullable || b.Nullable)).ToArray();
+                // Here literals become text, unlike those of a single SELECT
+                if (_dialect.Postgres) cols = Array.ConvertAll(cols, c => c.Type.IsNull || PostgreSqlText.IsUnknown(c.Type) ? c with { Type = SqlType.Clob } : c);
                 var slot = NewSlot();
                 return new Bound_(new SetOp(set.Kind, set.All, Shape(l, cols).Op, Shape(r, cols).Op, slot), slot, cols);
             default: throw Err.Internal(body.GetType().Name);
@@ -228,7 +249,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         {
             var type = targets?[i] ?? bound.Aggregate(SqlType.Null, (t, r) => Common(t, r[i].Type)
                 ?? throw Err.Make("42804", $"Column {i + 1} of VALUES mixes {t} and {r[i].Type}.", rows[0][i].Pos));
-            cols[i] = new Col($"C{i + 1}", type);
+            cols[i] = new Col(_dialect.Postgres ? $"column{i + 1}" : $"C{i + 1}", type);
             if (targets == null) foreach (var r in bound) r[i] = Coerce(r[i], type);
         }
         var slot = NewSlot();
@@ -237,6 +258,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     private Cte_ With(Cte w, bool recursive, Scope? outer, Cte_? ctes)
     {
+        if (w.Change != null) return WithChange(w, outer, ctes);
         if (recursive && w.Query is { With: null, OrderBy: null, Offset: null, Fetch: null, Body: SetBody { Kind: SetKind.Union } union } && Mentions(union, w.Name))
         {
             var seed = Body(union.L, outer, ctes);
@@ -313,8 +335,10 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             scope.Place = "GROUP BY";
             var members = (s.GroupBy ?? [[]]).ConvertAll(set => set.ConvertAll(e =>
             {
+                if (_dialect.Postgres) e = Selected(e, s, scope);
                 var x = Bind(e, scope);
-                if (x.Type.Code == SqlTypeCode.Json) throw Err.Make("42883", "JSON values cannot be grouped.", e.Pos);
+                if (_dialect.Postgres) x = Settled(x);
+                if (x.Type.Code == SqlTypeCode.Json && x.Type.Variant != Variant.Jsonb) throw Err.Make("42883", "JSON values cannot be grouped.", e.Pos);
                 var at = texts.IndexOf(x.ToString());
                 if (at >= 0) return at;
                 texts.Add(x.ToString());
@@ -332,6 +356,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
         // Items and sort keys; these may add aggregates and window functions
         scope.Windows = [];
+        scope.AllowsSets = true;
         scope.WindowSlot = NewSlot();
         var (items, cols) = Items(s.Items, scope);
         if (identify) cols = Identified(s, grouped, scope, items, cols);
@@ -361,8 +386,14 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (having.Count > 0) op = new Filter(op, having);
         }
         if (scope.Windows.Count > 0) op = new WindowOp(op, [.. scope.Windows], scope.WindowSlot);
+        if (scope.Sets.Count > 0) op = new Repeat(op, [.. scope.Sets.Select(x => (x.Slot, x.Args, x.Rows))]);
         var limit = q == null ? null : Limits(q, outer, ctes);
-        if (s.Distinct) op = OrderAndLimit(new Distinct(new Project(op, [.. items], slot)), keys, limit);
+        if (s.DistinctOn is { } first)
+        {
+            var on = first.ConvertAll(e => Ordinal(e, items.Count) is { } n ? items[n] : Bind(Selected(e, s, scope), scope));
+            op = new Project(FirstOfEach(op, on, keys, limit), [.. items], slot);
+        }
+        else if (s.Distinct) op = OrderAndLimit(new Distinct(new Project(op, [.. items], slot)), keys, limit);
         else op = new Project(OrderAndLimit(op, keys, limit), [.. items], slot);
         return new Bound_(op, slot, cols);
     }
@@ -385,7 +416,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 var x = Bind(item.E!, scope);
                 var origin = x is XCol c && scope.Group == null ? scope.Sources.Find(f => f.Slot == c.Slot)?.Cols[c.Ordinal] : null;
                 items.Add(x);
-                cols.Add(new Col(item.Alias ?? (item.E is ColumnExpr named ? named.Name : _dialect.TSql ? "" : $"C{cols.Count + 1}"), x.Type, origin?.Nullable ?? x is not XConst { Value.IsNull: false }) { Origin = origin?.Origin });
+                cols.Add(new Col(item.Alias ?? (item.E is ColumnExpr named ? named.Name : _dialect.TSql ? "" : _dialect.Postgres ? NameOfPg(item.E!) : $"C{cols.Count + 1}"), x.Type, origin?.Nullable ?? x is not XConst { Value.IsNull: false }) { Origin = origin?.Origin });
                 continue;
             }
             if (scope.Sources.Count == 0) throw Err.Make("42601", "* needs a FROM.", item.Pos);
@@ -410,6 +441,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     {
         scope.Place = place;
         var x = Bind(e, scope);
+        if (_dialect.Postgres && PostgreSqlText.IsUnknown(x.Type)) x = ToPg(x, SqlType.Boolean);
         return x.Type.Code is SqlTypeCode.Boolean or SqlTypeCode.Null ? x : throw Err.Make("42804", $"A condition must be BOOLEAN, not {x.Type}.", e.Pos);
     }
 
@@ -509,6 +541,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             for (var w = ctes; w != null; w = w.Next)
             {
                 if (!Same(w.Name, n.Name.Name)) continue;
+                if (w is { Plan: OutputScan, Cols.Length: 0 }) throw Err.Make("0A000", $"The change {w.Name} has no RETURNING, and gives no rows.", n.Pos);
                 Op op = w.Plan == null ? new WorkScan(slot, w.Cache, w.Marker) : new CteScan(w.Name, w.Plan, slot, w.Cache);
                 return new From(new LeafRel(slot, null, op), [new Source(alias, null, slot, Rename(w.Cols, n.Columns, alias))], []);
             }
@@ -536,7 +569,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         throw NoTable(root.Catalog, n.Name, n.Pos);
     }
 
-    private Func<Ctx, IEnumerable<SqlValue[]>> RowsOf(Information view) => _dialect.PadsStrings ? c => view.Rows(c).Select(_dialect.Own) : view.Rows;
+    private Func<Ctx, IEnumerable<SqlValue[]>> RowsOf(Information view) => _dialect.MarksStrings ? c => view.Rows(c).Select(_dialect.Own) : view.Rows;
 
     // Binds with this binder's settings, and hands the numbers used back to the caller
     private Bound_ Inline(Binder caller, Query q)

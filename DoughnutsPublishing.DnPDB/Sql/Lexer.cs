@@ -8,7 +8,7 @@ internal enum TokenKind : byte { End, Word, Quoted, Number, String, Binary, Para
 /// <summary>Words are in upper case, quoted names and strings are unescaped, and parameters are without their mark.</summary>
 internal readonly record struct Token(TokenKind Kind, string Text, int Start, int End, SqlValue Value = default);
 
-internal static class Lexer
+internal static partial class Lexer
 {
     private static readonly string[] Symbols2 = ["<>", "<=", ">=", "||", "=>", "->"];
 
@@ -34,6 +34,7 @@ internal static class Lexer
                 continue;
             }
             if (dialect.TSql && TSql(sql, ref i, tokens)) continue;
+            if (dialect.Postgres && Postgres(sql, ref i, tokens)) continue;
             if (char.IsLetter(c) || c == '_')
             {
                 if (i + 1 < sql.Length && sql[i + 1] == '\'' && c is 'N' or 'n' or 'X' or 'x' && i + 1 < sql.Length && sql[i + 1] == '\'')

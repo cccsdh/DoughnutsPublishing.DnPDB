@@ -30,6 +30,7 @@ internal sealed partial class Parser
 
     private Expr ParsePredicate()
     {
+        if (_dialect.Postgres) return PgPredicate();
         var left = ParseAdditive();
         while (true)
         {
@@ -122,6 +123,7 @@ internal sealed partial class Parser
 
     private Expr ParseAdditive()
     {
+        if (_dialect.Postgres) return PgOther();
         var left = ParseMultiplicative();
         // 1 DAY + d; without the +, DAY would be a name
         if (_dialect.Db2Syntax && IsSymbolAt(1, "+") && Db2Duration(left) is { } first) left = first;
@@ -192,6 +194,7 @@ internal sealed partial class Parser
 
     private Expr ParsePrimary()
     {
+        if (_dialect.Postgres) return PgPostfix();
         var t = Current;
         switch (t.Kind)
         {
@@ -332,7 +335,7 @@ internal sealed partial class Parser
         var items = Separated(ParseExpr);
         ExpectSymbol(")");
         if (items.Count > 1) return new RowExpr(items) { Pos = position };
-        return IsIntervalField() ? new IntervalOfExpr(items[0], IntervalQualifier()) { Pos = position } : items[0];
+        return IsIntervalField() && !_dialect.Postgres ? new IntervalOfExpr(items[0], IntervalQualifier()) { Pos = position } : items[0];
     }
 
     private CaseExpr ParseCase()

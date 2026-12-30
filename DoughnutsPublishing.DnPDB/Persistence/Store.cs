@@ -736,12 +736,14 @@ internal sealed class Store : IDisposable
         w.Write((byte)t.Scale);
         w.Write(t.IsInterval ? (byte)t.From : (byte)t.Variant);
         w.Write((byte)t.To);
+        if (t.Code == SqlTypeCode.Array) WriteType(w, t.Element!);
     }
 
     internal static SqlType ReadType(BinaryReader r)
     {
         var t = new SqlType((SqlTypeCode)r.ReadByte(), r.ReadInt32(), r.ReadByte());
         byte from = r.ReadByte(), to = r.ReadByte();
+        if (t.Code == SqlTypeCode.Array) return t with { Element = ReadType(r) };
         return t.IsInterval ? t with { From = (IntervalField)from, To = (IntervalField)to } : from == 0 ? t : t with { Variant = (Variant)from };
     }
 
@@ -759,6 +761,8 @@ internal sealed class Store : IDisposable
                 case Kind.Uuid: w.Write(v.AsGuid.ToByteArray()); break;
                 case Kind.Decimal: w.Write(v.AsDecimal); break;
                 case Kind.TimestampTz: w.Write(v.Bits); w.Write((short)v.OffsetMinutes); break;
+                case Kind.Interval: w.Write(v.IntervalMonths); w.Write(v.IntervalDays); w.Write(v.Bits); break;
+                case Kind.Array: WriteRow(w, v.AsArray); break;
                 default: w.Write7BitEncodedInt64(v.Bits); break;
             }
         }
@@ -787,6 +791,8 @@ internal sealed class Store : IDisposable
                 Kind.Timestamp => SqlValue.Timestamp(r.Read7BitEncodedInt64()),
                 Kind.IntervalYM => SqlValue.Months(r.Read7BitEncodedInt64()),
                 Kind.IntervalDT => SqlValue.Span(r.Read7BitEncodedInt64()),
+                Kind.Interval => SqlValue.Interval(r.ReadInt32(), r.ReadInt32(), r.ReadInt64()),
+                Kind.Array => SqlValue.Array(ReadRow(r)),
                 _ => throw new FormatException("Unknown kind of value.")
             };
         }

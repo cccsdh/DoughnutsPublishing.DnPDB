@@ -11,10 +11,10 @@ internal sealed partial class Binder
     private static readonly HashSet<string> WindowNames =
         ["ROW_NUMBER", "RANK", "DENSE_RANK", "PERCENT_RANK", "CUME_DIST", "NTILE", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE"];
 
-    private static bool HasAggregate(Expr e) => e is FunctionExpr { Over: null } f && (AggregateNames.Contains(f.Name) || f.Name == "GROUPING") || e.Kids.Any(HasAggregate);
+    private bool HasAggregate(Expr e) => e is FunctionExpr { Over: null } f && (IsAggregate(f.Name) || f.Name == "GROUPING") || e.Kids.Any(HasAggregate);
 
     private bool Aggregates(Expr e, Scope scope) =>
-        e is FunctionExpr { Over: null } f && (f.Name == "GROUPING" || AggregateNames.Contains(f.Name) && Owner(f, scope) == scope) || e.Kids.Any(k => Aggregates(k, scope));
+        e is FunctionExpr { Over: null } f && (f.Name == "GROUPING" || IsAggregate(f.Name) && Owner(f, scope) == scope) || e.Kids.Any(k => Aggregates(k, scope));
 
     /// <summary>The query an aggregate belongs to: the innermost one that has a column in its arguments, or else the one it stands in.</summary>
     private Scope Owner(FunctionExpr f, Scope scope)
@@ -57,7 +57,7 @@ internal sealed partial class Binder
         try
         {
             var x = BindCore(e, scope);
-            return _dialect.PadsStrings ? Marked(x, e is FunctionExpr { Name: "LISTAGG" }) : x;
+            return _dialect.MarksStrings ? Marked(x, e is FunctionExpr { Name: "LISTAGG" }) : x;
         }
         catch (DnpDbException ex) when (ex.Position < 0 && e.Pos >= 0) { throw Err.Make(ex.SqlState, ex.Message, e.Pos); }
     }
@@ -94,6 +94,8 @@ internal sealed partial class Binder
             if (s.Group is not { Below: false }) return found;
             return found is XCol c ? Grouped(c, s, e.Pos) : throw Err.Unsupported("A merged column with GROUP BY", e.Pos);
         }
+        if (_dialect.Postgres && e.Parts.Length == 1 && WholeRow(e.Name, scope) is { } row) return row;
+        if (_dialect.Postgres && e.Parts.Length > 1 && !InView(e.Parts[^2])) throw Err.Make("42P01", $"There is no {e.Parts[^2]} in FROM.", e.Pos);
         var known = new List<string>();
         for (var s = scope; s != null; s = s.Parent) known.AddRange(s.Sources.SelectMany(f => f.Cols.Select(c => c.Name)));
         var name = string.Join('.', e.Parts);
@@ -101,6 +103,7 @@ internal sealed partial class Binder
         var hint = similar != null ? $" There is one named \"{similar}\"; quote the name to keep its case." : "";
         throw Err.Make("42703", $"There is no column {name}.{hint}", e.Pos);
 
+        bool InView(string alias) { for (var s = scope; s != null; s = s.Parent) if (s.Sources.Exists(f => Same(f.Alias, alias))) return true; return false; }
         DnpDbException Ambiguous() => Err.Make("42702", $"More than one table has a column {e.Name}. Put the table's name in front.", e.Pos);
     }
 
@@ -140,9 +143,14 @@ internal sealed partial class Binder
             }
             case ParamExpr p: return new XParam(p.Index, p.Index < parameters.Length ? parameters[p.Index] : throw Err.Make("07001", $"Parameter {p.Index + 1} has no value.", p.Pos));
             case DefaultExpr: throw Err.Syntax("DEFAULT can only stand alone, as a value of INSERT or UPDATE.", e.Pos);
+            case ArrayExpr a: return ArrayOf(a, scope);
+            case ArrayQueryExpr a: return ArrayOfQuery(a, scope);
+            case AnyArrayExpr a: return AnyArray(a, scope);
+            case IndexExpr i: return Part(i, scope);
             case NegateExpr n:
             {
                 var x = Bind(n.E, scope);
+                if (_dialect.Postgres) return NegatedPg(x, n.Pos);
                 if (x.Type.IsInterval) return Arithmetic(BinOp.Mul, x, new XConst(SqlValue.Int(-1), SqlType.Integer), n.Pos);
                 return Arithmetic(BinOp.Sub, new XConst(SqlValue.Int(0), SqlType.Integer), x, n.Pos);
             }
@@ -157,6 +165,11 @@ internal sealed partial class Binder
             {
                 var (truth, not) = (t.Truth, t.Not);
                 return new XUnary($"IS {(not ? "NOT " : "")}{truth?.ToString() ?? "UNKNOWN"}", SqlType.Boolean, Truth(t.E, scope), v => SqlValue.Bool((truth == null ? v.IsNull : !v.IsNull && v.IsTrue == truth) != not));
+            }
+            case IsDistinctExpr { L: RowExpr a, R: RowExpr b } d when _dialect.Postgres && a.Items.Count == b.Items.Count:
+            {
+                var differs = a.Items.Zip(b.Items, (x, y) => Bind(new IsDistinctExpr(x, y, false) { Pos = d.Pos }, scope)).Aggregate((x, y) => new XLogic(false, x, y));
+                return d.Not ? XUnary.Not(differs) : differs;
             }
             case IsDistinctExpr d:
             {
@@ -224,10 +237,13 @@ internal sealed partial class Binder
             case CaseExpr c: return Perhaps(() => Case(c, scope));
             case CollateExpr c:
             {
-                var x = Assigned(Bind(c.E, scope), SqlType.VarChar);
+                var x = _dialect.Postgres ? Settled(Bind(c.E, scope)) : Assigned(Bind(c.E, scope), SqlType.VarChar);
                 if (!x.Type.IsString && !x.Type.IsNull) throw Err.Make("42804", $"COLLATE takes a string, not {x.Type}.", c.Pos);
                 return c.Exact ? Exactly(x) : new XMarked(x, _dialect.Strings);
             }
+            // The type of the elements goes into the array
+            case CastExpr { E: ArrayExpr a, Type.Element: { } element } c:
+                return Cast(a.Items.Count == 0 ? new XConst(SqlValue.Array([]), c.Type) : ArrayOf(a with { Items = [.. a.Items.Select(i => new CastExpr(i, element) { Pos = i.Pos })] }, scope), c.Type, c.Pos);
             case CastExpr c: return Cast(Bind(c.E, scope), c.Type, c.Pos);
             case ConvertExpr c: return CastTSql(Bind(c.E, scope), c.Type, c.Style == null ? null : Bind(c.Style, scope), c.Try, c.Pos);
             case ExtractExpr x:
@@ -275,7 +291,7 @@ internal sealed partial class Binder
                 {
                     X a = Bind(row.Items[0], scope), b = Bind(row.Items[1], scope);
                     values.Add(a);
-                    values.Add(b.Type.IsInterval ? Arithmetic(BinOp.Add, a, b, o.Pos) : b);
+                    values.Add(b.Type.IsInterval || b.Type.Code == SqlTypeCode.Interval ? Arithmetic(BinOp.Add, a, b, o.Pos) : b);
                 }
                 return new XCall("OVERLAPS", SqlType.Boolean, Unify([.. values], o.Pos, out _), (_, v) =>
                 {
@@ -309,6 +325,7 @@ internal sealed partial class Binder
     private X Truth(Expr e, Scope scope)
     {
         var x = Bind(e, scope);
+        if (_dialect.Postgres && PostgreSqlText.IsUnknown(x.Type)) x = ToPg(x, SqlType.Boolean);
         return x.Type.Code is SqlTypeCode.Boolean or SqlTypeCode.Null ? x : throw Err.Make("42804", $"Expected a BOOLEAN, not {x.Type}.", e.Pos);
     }
 
@@ -321,7 +338,7 @@ internal sealed partial class Binder
     // ---- Types
 
     /// <summary>The type that holds values of both; strings give way to other types where they convert by themselves.</summary>
-    private SqlType? Common(SqlType a, SqlType b) => _dialect.TSql ? SqlServerTypes.Common(a, b) : SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
+    private SqlType? Common(SqlType a, SqlType b) => _dialect.Postgres ? PostgreSqlText.Common(a, b) : _dialect.TSql ? SqlServerTypes.Common(a, b) : SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
 
     // What a string becomes when it meets a value of another type
     private static SqlType? Other(SqlType t) => t.IsNumber ? SqlType.DecFloat : t.IsDateTime || t.Code is SqlTypeCode.Boolean or SqlTypeCode.Uuid || t.IsBinary ? t : null;
@@ -332,6 +349,7 @@ internal sealed partial class Binder
         var from = x.Type;
         if (from.IsNull || to.IsNull) return x;
         if (_dialect.TSql) return AssignedTSql(x, to);
+        if (_dialect.Postgres) return AssignedPg(x, to) ?? x;
         if (_dialect.ConvertsImplicitly)
         {
             if (from.IsString && Other(to) != null) return FromText(x, to);
@@ -374,23 +392,26 @@ internal sealed partial class Binder
     /// <summary>Gives an expression another type. Values that are stored alike need no conversion.</summary>
     public X Coerce(X x, SqlType type)
     {
+        if (_dialect.Postgres) return ToPg(x, type);
         if (_dialect.TSql && !x.Type.IsNull && !type.IsNull && type.Code != SqlTypeCode.Json) return To(x, type.IsBinary || type.IsString && x.Type.IsString ? type with { Length = -1, Code = type.IsBinary ? SqlTypeCode.VarBinary : SqlTypeCode.VarChar } : type);
         if (_dialect.ConvertsImplicitly && x.Type.IsString != type.IsString && x is not XConst { Value.IsNull: true } && !x.Type.IsNull && !type.IsNull) return Assigned(x, type);
         if (x is XConst { Value.IsNull: true }) return new XConst(SqlValue.Null, type);
         if (x.Type.IsNull || type.IsNull || x.Type.Kind == type.Kind && x.Type.Code != SqlTypeCode.Char == (type.Code != SqlTypeCode.Char)) return x;
-        return _dialect.PadsStrings ? Marked(new XCast(x, type)) : new XCast(x, type);
+        return _dialect.MarksStrings ? Marked(new XCast(x, type)) : new XCast(x, type);
     }
 
     public X[] Unify(X[] xs, int position, out SqlType type)
     {
         type = SqlType.Null;
         foreach (var x in xs) type = Common(type, x.Type) ?? throw Err.Make("42804", $"{type} and {x.Type} do not go together. Add a CAST.", position);
+        if (_dialect.Postgres && PostgreSqlText.IsUnknown(type)) type = SqlType.Clob;
         var t = type;
         return Array.ConvertAll(xs, x => Coerce(x, t));
     }
 
     public X Cast(X x, SqlType type, int position)
     {
+        if (_dialect.Postgres) return CastPg(x, type, position);
         if (_dialect.TSql) return CastTSql(x, type, null, false, position);
         if (_dialect.ConvertsImplicitly && !x.Type.IsNull)
         {
@@ -417,6 +438,7 @@ internal sealed partial class Binder
     /// <summary>Makes two sides comparable. The side that is a column stays as it is when possible, so that an index can serve it.</summary>
     private (X, X) Match(X l, X r, int position)
     {
+        if (_dialect.Postgres) return MatchPg(l, r, position);
         if (_dialect.TSql) (l, r) = MatchTSql(l, r, position);
         if (_dialect is { ConvertsImplicitly: true, TSql: false } && !SqlType.Comparable(l.Type, r.Type))
         {
@@ -466,7 +488,7 @@ internal sealed partial class Binder
     }
 
     /// <summary>Compares with regard to case, whatever the dialect does.</summary>
-    public static X Exactly(X x) => x is XMarked { Exact: true } ? x : new XMarked(x, SqlValue.Padded | SqlValue.Exact);
+    public X Exactly(X x) => x is XMarked { Exact: true } ? x : new XMarked(x, _dialect.Postgres ? SqlValue.Exact : (short)(SqlValue.Padded | SqlValue.Exact));
 
     /// <summary>Equal, or both NULL.</summary>
     public X Same(X l, X r, int position)
@@ -502,7 +524,7 @@ internal sealed partial class Binder
         {
             var e = Bind(i.E, scope);
             var items = i.Items.Select(x => Bind(x, scope)).ToArray();
-            var plain = e.Type.Code != SqlTypeCode.Char || _dialect.PadsStrings;
+            var plain = e.Type.Code != SqlTypeCode.Char || _dialect.PadsStrings || _dialect.Postgres;
             for (var k = 0; k < items.Length; k++)
             {
                 var (l, r) = Match(e, items[k], i.Pos);
@@ -536,6 +558,7 @@ internal sealed partial class Binder
 
     private X Arithmetic(BinOp op, X l, X r, int position)
     {
+        if (_dialect.Postgres) return ArithmeticPg(op, l, r, position);
         if (_dialect.TSql && op != BinOp.Concat && ArithmeticTSql(XArith.Symbol(op), l, r, position) is { } own) return own;
         if (_dialect.ConvertsImplicitly) (l, r) = Operands(op, l, r);
         SqlType a = l.Type, b = r.Type;
@@ -657,8 +680,9 @@ internal sealed partial class Binder
         return new XCast(x, type);
     }
 
-    private XCall AtZone(AtZoneExpr z, Scope scope)
+    private X AtZone(AtZoneExpr z, Scope scope)
     {
+        if (_dialect.Postgres) return AtZonePg(z, scope);
         var x = Bind(z.E, scope);
         if (x.Type.Code is not (SqlTypeCode.Timestamp or SqlTypeCode.TimestampTz or SqlTypeCode.Null)) throw Err.Make("42804", $"AT TIME ZONE takes a timestamp, not {x.Type}.", z.Pos);
         var type = new SqlType(SqlTypeCode.TimestampTz, -1, x.Type.Scale);
@@ -684,8 +708,10 @@ internal sealed partial class Binder
         if (f.Name == "GROUPING") return GroupingOf(f, scope);
         if (f.Over != null) return Window(f, scope);
         if (WindowNames.Contains(f.Name)) throw Err.Make("42P20", $"{f.Name} needs OVER (...).", f.Pos);
-        if (!AggregateNames.Contains(f.Name))
+        if (_dialect.Postgres && PostgreSqlRows.Is(f.Name)) return SetOf(f, scope);
+        if (!IsAggregate(f.Name))
         {
+            if (_dialect.Postgres) return FunctionPg(f, [.. f.Args.Select(a => f.Name is "COALESCE" ? Perhaps(() => Bind(a, scope)) : Bind(a, scope))]);
             var args = f.Name is "COALESCE" or "VALUE" or "NVL" or "IFNULL" or "NVL2" or "DECODE" ? f.Args.Select(a => Perhaps(() => Bind(a, scope))) : f.Args.Select(a => Bind(a, scope));
             return Functions.Bind(this, f, [.. args]);
         }
@@ -720,6 +746,7 @@ internal sealed partial class Binder
 
     private AggCall Aggregate(FunctionExpr f, Scope scope)
     {
+        if (_dialect.Postgres) return AggregatePg(f, scope);
         var args = f.Args.Select(a => Bind(a, scope)).ToArray();
         var order = (f.WithinGroup ?? []).Select(o => Key(o, Bind(o.E, scope))).ToArray();
         var type = SqlType.Null;
@@ -800,7 +827,7 @@ internal sealed partial class Binder
             if (spec.Unit == FrameUnit.Range && (frame.StartOffset ?? frame.EndOffset) != null && order.Length != 1) throw Err.Make("42P20", "RANGE with a distance needs exactly one ORDER BY value.", f.Pos);
             if (spec.Unit == FrameUnit.Groups && order.Length == 0) throw Err.Make("42P20", "GROUPS needs ORDER BY.", f.Pos);
             WinCall call;
-            if (AggregateNames.Contains(f.Name))
+            if (IsAggregate(f.Name))
             {
                 var agg = Aggregate(f, scope);
                 call = new WinCall(f.Name, agg.Args, agg.Type, partition, order, frame) { Agg = agg };
@@ -812,7 +839,7 @@ internal sealed partial class Binder
                 var args = f.Args.Select(a => Bind(a, scope)).ToArray();
                 var (min, max) = f.Name switch { "NTILE" or "FIRST_VALUE" or "LAST_VALUE" => (1, 1), "LAG" or "LEAD" => (1, 3), "NTH_VALUE" => (2, 2), _ => (0, 0) };
                 if (args.Length < min || args.Length > max) throw Err.Make("42883", $"{f.Name} takes {(min == max ? $"{min}" : $"{min} to {max}")} argument(s).", f.Pos);
-                var type = f.Name switch { "PERCENT_RANK" or "CUME_DIST" => SqlType.Double, _ when min == 0 || f.Name == "NTILE" => SqlType.BigInt, _ => args[0].Type };
+                var type = f.Name switch { "PERCENT_RANK" or "CUME_DIST" => SqlType.Double, "NTILE" when _dialect.Postgres => SqlType.Integer, _ when min == 0 || f.Name == "NTILE" => SqlType.BigInt, _ => args[0].Type };
                 if (args.Length == 3)
                 {
                     var both = Unify([args[0], args[2]], f.Pos, out type);

@@ -26,6 +26,8 @@ internal static class Clr
         SqlTypeCode.IntervalDT => typeof(TimeSpan),
         SqlTypeCode.IntervalYM => typeof(int), // months
         SqlTypeCode.Uuid => typeof(Guid),
+        SqlTypeCode.Interval => typeof(TimeSpan),
+        SqlTypeCode.Array => TypeOf(t.Element!).MakeArrayType(),
         _ => typeof(object)
     };
 
@@ -52,8 +54,26 @@ internal static class Clr
         Kind.TimestampTz => v.AsDateTimeOffset,
         Kind.IntervalDT => new TimeSpan(v.Bits),
         Kind.IntervalYM => (int)v.Bits,
+        Kind.Interval => Span(v),
+        // With NULL in it, the elements must allow it
+        Kind.Array => Items(TypeOf(t.Element!) is { IsValueType: true } e && Array.Exists(v.AsArray, i => i.IsNull) ? typeof(Nullable<>).MakeGenericType(e) : TypeOf(t.Element!), v, t),
         _ => v.AsGuid
     };
+
+    private static TimeSpan Span(in SqlValue v) => v.IntervalMonths == 0 ? new TimeSpan(v.IntervalDays * TimeSpan.TicksPerDay + v.Bits)
+        : throw new InvalidCastException("An interval with months is no TimeSpan. Read it as a DnpDbInterval.");
+
+    private static Array Items(Type element, in SqlValue v, SqlType t)
+    {
+        var items = v.AsArray;
+        var a = Array.CreateInstance(element, items.Length);
+        for (var i = 0; i < items.Length; i++)
+        {
+            if (!items[i].IsNull) a.SetValue(To(element, items[i], t.Element!), i);
+            else if (element.IsValueType && Nullable.GetUnderlyingType(element) == null) throw new InvalidCastException($"The array has a NULL. Read it as {element.Name}?[].");
+        }
+        return a;
+    }
 
     /// <summary>Converts to the type that is asked for when nothing gets lost.</summary>
     public static object To(Type type, in SqlValue v, SqlType t)
@@ -108,6 +128,15 @@ internal static class Clr
                 if (type == typeof(DateTime)) return v.AsDateTimeOffset.UtcDateTime;
                 break;
             case Kind.IntervalDT when type == typeof(TimeSpan): return new TimeSpan(v.Bits);
+            case Kind.Interval:
+                if (type == typeof(TimeSpan)) return Span(v);
+                if (type == typeof(DnpDbInterval)) return new DnpDbInterval(v.IntervalMonths, v.IntervalDays, new TimeSpan(v.Bits));
+                break;
+            case Kind.Array:
+                if (type == typeof(Array)) return ToObject(v, t);
+                if (type.IsArray) return Items(type.GetElementType()!, v, t);
+                if (type.IsGenericType && type.GenericTypeArguments is [var item] && type.IsAssignableFrom(typeof(List<>).MakeGenericType(item))) return Activator.CreateInstance(typeof(List<>).MakeGenericType(item), Items(item, v, t))!;
+                break;
             case Kind.IntervalYM when code is TypeCode.Int32 or TypeCode.Int64: return System.Convert.ChangeType(v.Bits, code, CultureInfo.InvariantCulture);
             case Kind.Uuid:
                 if (type == typeof(Guid)) return v.AsGuid;
@@ -150,12 +179,33 @@ internal static class Clr
             JsonElement j => (SqlValue.Json(j.GetRawText()), SqlType.Json),
             System.Text.Json.Nodes.JsonNode j => (SqlValue.Json(j.ToJsonString()), SqlType.Json),
             Stream s => (SqlValue.Bytes(All(s)), SqlType.VarBinary),
+            DnpDbInterval i => (SqlValue.Interval(i.Months, i.Days, i.Time.Ticks), SqlType.Interval),
+            System.Collections.IList l when ElementOf(l.GetType()) is { } element => List(l, element),
             Enum e => From(System.Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType()), CultureInfo.InvariantCulture), null),
             _ => throw new NotSupportedException($"A parameter cannot be a {value.GetType()}.")
         };
         if (declared is not { } wanted || SqlTypeOf(wanted) is not { } to || to.Code == type.Code) return (v, type);
         return v.IsNull ? (v, to) : (Engine.Convert.Cast(v, to, type), to);
     }
+
+    private static Type? ElementOf(Type list) => list.IsArray ? list.GetElementType() : Array.Find(list.GetInterfaces(), i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IEnumerable<>))?.GenericTypeArguments[0];
+
+    private static (SqlValue, SqlType) List(System.Collections.IList l, Type element)
+    {
+        var items = new SqlValue[l.Count];
+        SqlType? type = null;
+        for (var i = 0; i < items.Length; i++)
+        {
+            (items[i], var one) = From(l[i], null);
+            if (items[i].IsNull) continue;
+            if (type != null && one.Code != type.Code) throw new NotSupportedException("The elements of an array must have the same type.");
+            type = one;
+        }
+        return (SqlValue.Array(items), SqlType.ArrayOf(type ?? Empty(Nullable.GetUnderlyingType(element) ?? element)));
+    }
+
+    // The type of a list without values
+    private static SqlType Empty(Type t) => t == typeof(string) ? SqlType.VarChar : t.IsValueType && t != typeof(JsonElement) ? From(Activator.CreateInstance(t), null).Type : t == typeof(byte[]) ? SqlType.VarBinary : SqlType.VarChar;
 
     private static byte[] All(Stream s)
     {

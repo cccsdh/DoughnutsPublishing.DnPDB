@@ -16,11 +16,14 @@ internal sealed class AggCall(string name, X[] args, SqlType type)
     public IEnumerable<X> All => [.. Args, .. Filter == null ? [] : new[] { Filter }, .. Order.Select(o => o.E)];
     public override string ToString() => $"{Name}({(Distinct ? "DISTINCT " : "")}{string.Join(", ", (object[])Args)}){(Order.Length == 0 ? "" : $" ORDER BY {string.Join(", ", (object[])Order)}")}{(Filter == null ? "" : $" FILTER {Filter}")}";
 
+    /// <summary>Makes the accumulator, for functions that only one dialect has.</summary>
+    public Func<Accumulator>? Own { get; init; }
+
     public Accumulator Start()
     {
-        Accumulator a = Name switch
+        var a = Own?.Invoke() ?? Name switch
         {
-            "COUNT" => new Count(),
+            "COUNT" => (Accumulator)new Count(),
             "SUM" => new Sum(Type),
             "AVG" => new Average(Type),
             "MIN" => new Extreme(-1),
@@ -32,8 +35,8 @@ internal sealed class AggCall(string name, X[] args, SqlType type)
             "COVAR_POP" or "COVAR_SAMP" or "CORR" => new Covariance(Name),
             "LISTAGG" => new Joined(),
             "PERCENTILE_CONT" or "PERCENTILE_DISC" => new Percentile(Name == "PERCENTILE_CONT", Type),
-            "JSON_ARRAYAGG" => new JsonArray(AbsentNulls),
-            "JSON_OBJECTAGG" => new JsonObject(AbsentNulls),
+            "JSON_ARRAYAGG" => new JsonArrayOf(AbsentNulls),
+            "JSON_OBJECTAGG" => new JsonObjectOf(AbsentNulls),
             _ => throw Err.Internal(Name)
         };
         if (Order.Length > 0) a = new Sorted(this, a);
@@ -242,7 +245,7 @@ internal sealed class Percentile(bool interpolate, SqlType type) : Accumulator
     }
 }
 
-internal sealed class JsonArray(bool absent) : Accumulator
+internal sealed class JsonArrayOf(bool absent) : Accumulator
 {
     private StringBuilder? _sb;
     public override void Add(SqlValue[] v)
@@ -254,7 +257,7 @@ internal sealed class JsonArray(bool absent) : Accumulator
     public override SqlValue Result() => _sb == null ? SqlValue.Null : SqlValue.Json(_sb + "]");
 }
 
-internal sealed class JsonObject(bool absent) : Accumulator
+internal sealed class JsonObjectOf(bool absent) : Accumulator
 {
     private StringBuilder? _sb;
     public override void Add(SqlValue[] v)

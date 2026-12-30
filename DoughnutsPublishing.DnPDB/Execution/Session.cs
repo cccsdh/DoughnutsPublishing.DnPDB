@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using System.Data;
 
 namespace DoughnutsPublishing.DnPDB.Engine;
@@ -178,7 +179,7 @@ internal sealed class Database(string name, Store? store, Root root)
 
     public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict)
     {
-        var key = new PlanKey(s, schema + "\0" + string.Create(types.Length, types, (span, t) => { for (var i = 0; i < span.Length; i++) span[i] = (char)('A' + (int)t[i].Code + ((int)t[i].Variant << 8)); }));
+        var key = new PlanKey(s, schema + "\0" + string.Create(types.Length, types, (span, t) => { for (var i = 0; i < span.Length; i++) span[i] = (char)('A' + (int)(t[i].Element ?? t[i]).Code + (t[i].Element == null ? 0 : 64) + ((int)t[i].Variant << 8)); }));
         if (_plans.TryGetValue(key, out var known) && known.Fits(root)) return known;
         var plan = Plan.Make(s, root, schema, types, strict);
         if (_plans.Count > 2000) _plans.Clear();
@@ -220,6 +221,8 @@ internal sealed class Plan
     public int Slot { get; private init; }
     public Col[] Cols { get; private init; } = [];
     public ChangePlan? Change { get; private init; }
+    /// <summary>Changes in WITH, to be made first.</summary>
+    public Op[] First { get; private init; } = [];
     public int Slots { get; private init; }
     public int Caches { get; private init; }
     private Catalog _catalog = null!;
@@ -235,15 +238,15 @@ internal sealed class Plan
             if (s is QueryStatement q)
             {
                 var bound = b.Query(q.Query, null, null);
-                return new Plan { Query = bound.Op, Slot = bound.Slot, Cols = bound.Cols, Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes] };
+                return new Plan { Query = bound.Op, Slot = bound.Slot, Cols = bound.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes] };
             }
             var (change, _) = b.Change(s);
             if (change.Output is { Cols.Length: > 0 })
             {
                 var shown = b.Shown(change);
-                return new Plan { Query = shown.Op, Slot = shown.Slot, Cols = shown.Cols, Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes] };
+                return new Plan { Query = shown.Op, Slot = shown.Slot, Cols = shown.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes] };
             }
-            return new Plan { Change = change, Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes] };
+            return new Plan { Change = change, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes] };
         }
         catch (InsufficientExecutionStackException) { throw Err.Make("54001", "The statement is nested too deeply."); }
     }
@@ -304,6 +307,10 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         public List<(int, SqlValue[], bool)>? Log;
         public Root? Temporary;
         public readonly List<(string Name, Root? Work, int Log, Root? Temporary)> Savepoints = [];
+        public bool ReadOnly;
+        /// <summary>The settings to go back to with ROLLBACK, and with COMMIT.</summary>
+        public ImmutableDictionary<string, string> Before = Defaults, After = Defaults;
+        public DateTimeOffset? Now;
     }
 
     private Tx? _tx;
@@ -322,8 +329,8 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     public bool Strict => strict;
     public Dialect Dialect => database.Dialect;
     public string Schema { get; private set; } = database.Dialect.DefaultSchema;
-    public TimeZoneInfo Zone { get; private set; } = TimeZoneInfo.Local;
-    public bool InTransaction => _tx != null;
+    public TimeZoneInfo Zone { get; private set; } = database.Dialect.Postgres ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
+    public bool InTransaction => _tx != null && !_implicit;
     public bool Broken => false;
 
     // ---- Transactions
@@ -332,8 +339,10 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     public void Begin(IsolationLevel? level)
     {
+        if (_implicit) Commit();
         if (_tx != null) throw Err.Make("25001", "A transaction is active already.");
         _tx = new Tx { Level = level ?? _nextLevel ?? _level, Temporary = _temporary };
+        if (Dialect.Postgres) (_tx.Now, _tx.Before, _tx.After) = (DateTimeOffset.UtcNow, _settings, _settings);
         TransactionCount = 1;
         _nextLevel = null;
     }
@@ -341,6 +350,8 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     public void Commit()
     {
         if (_tx == null) return;
+        if (Doomed && Dialect.Postgres) { Rollback(); return; }
+        if (!ReferenceEquals(_settings, _tx.After) && Dialect.Postgres) { _settings = _tx.After; Apply(); }
         try { if (_tx.Work != null) database.Commit(_tx.Work, _tx.Log); }
         finally { End(); }
     }
@@ -348,13 +359,15 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     public void Rollback()
     {
         if (_tx != null) _temporary = Restored(_tx.Temporary);
+        var before = _tx?.Before;
         End();
+        if (before != null && !ReferenceEquals(before, _settings) && Dialect.Postgres) { _settings = before; Apply(); }
     }
 
     private void End()
     {
         TransactionCount = 0;
-        Doomed = false;
+        Doomed = _implicit = false;
         _tx = null;
         Release();
     }
@@ -369,7 +382,8 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     public void Save(string name)
     {
         if (_tx == null) throw Err.Make("25P01", "A savepoint needs a transaction.");
-        _tx.Savepoints.RemoveAll(s => s.Name == name);
+        // In PostgreSQL, the one before is only hidden
+        if (!Dialect.Postgres) _tx.Savepoints.RemoveAll(s => s.Name == name);
         _tx.Savepoints.Add((name, _tx.Work, _tx.Log?.Count ?? 0, _temporary));
     }
 
@@ -377,6 +391,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     {
         var i = Savepoint(name);
         var s = _tx!.Savepoints[i];
+        if (Dialect.Postgres) Doomed = false;
         _tx.Savepoints.RemoveRange(i + 1, _tx.Savepoints.Count - i - 1);
         _tx.Work = s.Work;
         _temporary = Restored(s.Temporary);
@@ -391,7 +406,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     private int Savepoint(string name)
     {
-        var i = _tx?.Savepoints.FindIndex(s => s.Name == name) ?? -1;
+        var i = _tx?.Savepoints.FindLastIndex(s => s.Name == name) ?? -1;
         return i >= 0 ? i : throw Err.Make("3B001", $"There is no savepoint {name}.");
     }
 
@@ -438,7 +453,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     }
 
     public StatementResult Execute(Script script, int index, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel) =>
-        Dialect.TSql ? ExecuteTSql(script.Statements[index], values, types, deadline, cancel) : Execute(script.Statements[index], values, types, deadline, cancel);
+        Dialect.Postgres ? ExecutePg(script, index, values, types, deadline, cancel) : Dialect.TSql ? ExecuteTSql(script.Statements[index], values, types, deadline, cancel) : Execute(script.Statements[index], values, types, deadline, cancel);
 
     public StatementResult Execute(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
@@ -474,20 +489,27 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         return new StatementResult(-1, plan.Cols, Rows(plan, context), d => context.Deadline = d, t => context.Cancel = t);
     }
 
-    private StatementResult Changed(Statement s, Root root, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
+    private StatementResult Changed(Statement s, Root root, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel, Root? before = null)
     {
         var plan = database.PlanFor(s, root, Schema, types, strict);
         var c = Context(root, plan, values, deadline, cancel);
-        if (plan.Change != null) return new StatementResult(plan.Change.Execute(c).Count);
+        if (plan.First.Length > 0)
+        {
+            (c.Before, c.Late) = (before, []);
+            foreach (var op in plan.First) foreach (var _ in op.Run(c)) { }
+        }
+        var count = plan.Change?.Execute(c).Count;
         var rows = new List<SqlValue[]>();
-        using (var e = Rows(plan, c)) while (e.MoveNext()) rows.Add(e.Current);
+        if (count == null) using (var e = Rows(plan, c)) while (e.MoveNext()) rows.Add(e.Current);
+        foreach (var check in c.Late ?? []) check();
+        if (count is { } n) return new StatementResult(n);
         return new StatementResult(s is ChangeStatement ? rows.Count : -1, plan.Cols, rows.GetEnumerator());
     }
 
     private Ctx Context(Root root, Plan? plan, SqlValue[] values, long deadline, CancellationToken cancel, SqlType[]? types = null) => new()
     {
         Types = types ?? [],
-        Root = root, Session = this, Params = values, Rows = new SqlValue[]?[plan?.Slots ?? 0], Cache = new object?[plan?.Caches ?? 0], Now = DateTimeOffset.UtcNow, Cancel = cancel, Deadline = deadline
+        Root = root, Session = this, Params = values, Rows = new SqlValue[]?[plan?.Slots ?? 0], Cache = new object?[plan?.Caches ?? 0], Now = _tx?.Now ?? DateTimeOffset.UtcNow, Cancel = cancel, Deadline = deadline
     };
 
     private static IEnumerator<SqlValue[]> Rows(Plan plan, Ctx c)
@@ -514,7 +536,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
             // The statement can fill a table variable too
             if (_temporary != null) root = root.With(_temporary.Fork(null));
             StatementResult result;
-            if (s is QueryStatement or ChangeStatement) result = Changed(s, root, values, types, deadline, cancel);
+            if (s is QueryStatement or ChangeStatement) result = Changed(s, root, values, types, deadline, cancel, _tx?.Work ?? database.Committed);
             else
             {
                 var (changed, count) = new Ddl(Context(root, null, values, deadline, cancel, types)).Run(s);

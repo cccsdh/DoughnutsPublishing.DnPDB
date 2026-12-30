@@ -564,7 +564,7 @@ internal sealed class ValueSet
     }
 }
 
-internal enum SubqueryUse : byte { Scalar, Exists, In, Any, All }
+internal enum SubqueryUse : byte { Scalar, Exists, In, Any, All, Rows }
 
 /// <summary>A subquery inside an expression. When it looks at nothing outside, its answer is kept.</summary>
 internal sealed class XSubquery : X
@@ -595,6 +595,11 @@ internal sealed class XSubquery : X
                 var v = Scalar(c);
                 if (_keep) c.Cache[_cache] = v;
                 return v;
+            case SubqueryUse.Rows:
+                if (_keep && c.Cache[_cache] is SqlValue made) return made;
+                var array = SqlValue.Array([.. Materialize(c).Select(r => r[0])]);
+                if (_keep) c.Cache[_cache] = array;
+                return array;
             case SubqueryUse.Exists:
                 if (_keep && c.Cache[_cache] is bool b) return SqlValue.Bool(b);
                 var any = false;

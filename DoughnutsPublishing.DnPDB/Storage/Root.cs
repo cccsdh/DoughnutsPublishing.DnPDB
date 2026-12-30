@@ -70,6 +70,30 @@ internal sealed class TableData
         Rows.Set(id, row);
     }
 
+    /// <summary>A row that has the same key in one of the unique indexes given, or in any.</summary>
+    public SqlValue[]? Conflict(SqlValue[] row, int[]? indexes)
+    {
+        for (var n = 0; n < (indexes?.Length ?? Indexes.Length); n++)
+        {
+            var i = indexes?[n] ?? n;
+            var index = Def.Indexes[i];
+            if (!index.Unique) continue;
+            SqlValue[]? other;
+            if (Indexes[i] is not { } tree)
+            {
+                if (Rows.TryGet(row[Def.RowIdColumn].Bits, out other)) return other;
+                continue;
+            }
+            var key = KeyOf(index, row);
+            var filter = index.Filter == null ? null : Def.Filter(i);
+            if (index.NullsDistinct && HasNull(key) || filter != null && !filter(row)) continue;
+            var c = tree.Seek(key[..^1]);
+            while (c.Next() && StartsWith(c.Key, key, key.Length - 1))
+                if (Rows.TryGet(c.Value, out other) && (filter == null || filter(other))) return other;
+        }
+        return null;
+    }
+
     private void CheckUnique(CowTree<SqlValue[], long, KeyComparer> tree, int i, SqlValue[] key, SqlValue[] row)
     {
         var filter = Def.Indexes[i].Filter == null ? null : Def.Filter(i);

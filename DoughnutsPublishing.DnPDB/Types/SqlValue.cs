@@ -4,7 +4,11 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 
 internal enum Kind : byte
 {
-    Null, Boolean, Integer, Decimal, Double, String, Binary, Date, Time, Timestamp, TimestampTz, IntervalYM, IntervalDT, Uuid, Json
+    Null, Boolean, Integer, Decimal, Double, String, Binary, Date, Time, Timestamp, TimestampTz, IntervalYM, IntervalDT, Uuid, Json,
+    /// <summary>An interval of PostgreSQL, which keeps months, days and time apart.</summary>
+    Interval,
+    /// <summary>A list of values of one type.</summary>
+    Array
 }
 
 /// <summary>
@@ -36,6 +40,8 @@ internal readonly struct SqlValue
     public const short Padded = 1, NoCase = 2, Exact = 4;
     /// <summary>UUIDs in the order of SQL Server, which looks at the last six bytes first.</summary>
     public const short Guids = 8;
+    /// <summary>Strings are equal only if all characters are, but come in the order of a language: a, B, c.</summary>
+    public const short Linguistic = 16;
     /// <summary>The same value, which as a string compares in another way. All strings that meet must be alike in this, except for <see cref="Exact"/>.</summary>
     public SqlValue Marked(short how) => Kind == Kind.String && _extra != how ? new(Kind.String, 0, _ref, how) : Kind == Kind.Uuid && (how & Guids) != 0 ? new(Kind.Uuid, 0, _ref, Guids) : this;
     public static SqlValue Bytes(byte[] v) => new(Kind.Binary, 0, v);
@@ -45,6 +51,9 @@ internal readonly struct SqlValue
     public static SqlValue TimestampTz(long utcTicks, int offsetMinutes) => new(Kind.TimestampTz, utcTicks, null, (short)offsetMinutes);
     public static SqlValue Months(long v) => new(Kind.IntervalYM, v);
     public static SqlValue Span(long ticks) => new(Kind.IntervalDT, ticks);
+    /// <summary>The time is in the struct, and months and days are referenced if there are any.</summary>
+    public static SqlValue Interval(int months, int days, long ticks) => new(Kind.Interval, ticks, months == 0 && days == 0 ? null : new Calendar(months, days));
+    public static SqlValue Array(SqlValue[] items) => new(Kind.Array, 0, items);
     public static SqlValue Uuid(Guid v) => new(Kind.Uuid, 0, v);
     public static SqlValue Json(string v) => new(Kind.Json, 0, v);
 
@@ -71,6 +80,13 @@ internal readonly struct SqlValue
     public DateTimeOffset AsDateTimeOffset => new DateTimeOffset(_bits, TimeSpan.Zero).ToOffset(TimeSpan.FromMinutes(_extra));
     /// <summary>The date and time shown for a value with time zone.</summary>
     public long LocalTicks => _bits + _extra * TimeSpan.TicksPerMinute;
+
+    public SqlValue[] AsArray => Unsafe.As<SqlValue[]>(_ref)!;
+    private sealed record Calendar(int Months, int Days);
+    public int IntervalMonths => _ref is Calendar c ? c.Months : 0;
+    public int IntervalDays => _ref is Calendar c ? c.Days : 0;
+    // A month counts as 30 days
+    private Int128 Length => ((Int128)IntervalMonths * 30 + IntervalDays) * TimeSpan.TicksPerDay + _bits;
 
     public decimal AsDecimal => Kind switch
     {
@@ -113,6 +129,8 @@ internal readonly struct SqlValue
                 case Kind.Double: return a.AsDouble.CompareTo(b.AsDouble);
                 case Kind.Binary: return a.AsBytes.AsSpan().SequenceCompareTo(b.AsBytes);
                 case Kind.Uuid: return (a._extra | b._extra) == 0 ? a.AsGuid.CompareTo(b.AsGuid) : new System.Data.SqlTypes.SqlGuid(a.AsGuid).CompareTo(new System.Data.SqlTypes.SqlGuid(b.AsGuid));
+                case Kind.Interval: return a.Length.CompareTo(b.Length);
+                case Kind.Array: return CompareArrays(a.AsArray, b.AsArray);
                 default: return a._bits.CompareTo(b._bits);
             }
         }
@@ -120,12 +138,32 @@ internal readonly struct SqlValue
         return a.AsDecimal.CompareTo(b.AsDecimal);
     }
 
+    private static int CompareArrays(SqlValue[] a, SqlValue[] b)
+    {
+        for (var i = 0; i < a.Length && i < b.Length; i++)
+        {
+            // Here NULL is above everything
+            var c = a[i].IsNull ? b[i].IsNull ? 0 : 1 : b[i].IsNull ? -1 : Compare(a[i], b[i]);
+            if (c != 0) return c;
+        }
+        return a.Length.CompareTo(b.Length);
+    }
+
     private static readonly System.Globalization.CompareInfo Culture = System.Globalization.CultureInfo.InvariantCulture.CompareInfo;
     private const System.Globalization.CompareOptions WithoutCase = System.Globalization.CompareOptions.IgnoreCase | System.Globalization.CompareOptions.IgnoreKanaType | System.Globalization.CompareOptions.IgnoreWidth;
 
     // Apart, so that comparing without marks stays short
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private static int CompareMarked(string a, string b, int how) => (how & (NoCase | Exact)) == NoCase ? Culture.Compare(a.AsSpan().TrimEnd(' '), b.AsSpan().TrimEnd(' '), WithoutCase) : ComparePadded(a, b);
+    private static int CompareMarked(string a, string b, int how)
+    {
+        if ((how & Padded) == 0)
+        {
+            if ((how & NoCase) != 0) (a, b) = (a.ToLowerInvariant(), b.ToLowerInvariant());
+            if (a == b) return 0;
+            return (how & Exact) == 0 && Culture.Compare(a, b) is not 0 and var c ? c : string.CompareOrdinal(a, b);
+        }
+        return (how & (NoCase | Exact)) == NoCase ? Culture.Compare(a.AsSpan().TrimEnd(' '), b.AsSpan().TrimEnd(' '), WithoutCase) : ComparePadded(a, b);
+    }
 
     private static int ComparePadded(string a, string b)
     {
@@ -147,7 +185,7 @@ internal readonly struct SqlValue
 
     public static bool Same(in SqlValue a, in SqlValue b)
     {
-        if (a.Kind == Kind.String && b.Kind == Kind.String && (a._extra | b._extra) == 0) return a.AsString == b.AsString;
+        if (a.Kind == Kind.String && b.Kind == Kind.String && ((a._extra | b._extra) & (Padded | NoCase)) == 0) return a.AsString == b.AsString;
         return Order(a, b) == 0;
     }
 
@@ -157,6 +195,8 @@ internal readonly struct SqlValue
         switch (Kind)
         {
             case Kind.Null: return 0;
+            case Kind.String when (_extra & (Padded | NoCase)) == 0: return AsString.GetHashCode();
+            case Kind.String when (_extra & Padded) == 0: return AsString.ToLowerInvariant().GetHashCode();
             case Kind.String when (_extra & (NoCase | Exact)) == NoCase: return Culture.GetHashCode(AsString.AsSpan().TrimEnd(' '), WithoutCase);
             case Kind.String when _extra != 0: return string.GetHashCode(AsString.AsSpan().TrimEnd(' '));
             case Kind.String or Kind.Json: return AsString.GetHashCode();
@@ -169,6 +209,11 @@ internal readonly struct SqlValue
                 h.AddBytes(AsBytes);
                 return h.ToHashCode();
             case Kind.Uuid: return AsGuid.GetHashCode();
+            case Kind.Interval: return Length.GetHashCode();
+            case Kind.Array:
+                var all = 7;
+                foreach (var v in AsArray) all = unchecked(all * 31 + v.Hash());
+                return all;
             default: return _bits.GetHashCode();
         }
     }

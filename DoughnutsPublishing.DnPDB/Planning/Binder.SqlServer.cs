@@ -148,11 +148,12 @@ internal sealed partial class Binder
 
     private From OfFunction(FunctionTable f, Scope? outer, Cte_? ctes, List<From> before)
     {
+        if (_dialect.Postgres) return OfFunctionPg(f, outer, ctes, before);
         var scope = new Scope(outer, ctes) { Sources = [.. before.SelectMany(b => b.Sources)], Merged = [.. before.SelectMany(b => b.Merged)], Place = "FROM" };
         var args = f.Args.Select(a => Bind(a, scope)).ToArray();
         var (cols, rows) = SqlServerRows.Of(this, f, args);
         var slot = NewSlot();
-        var op = new Generator(slot, f.Name, args, _dialect.PadsStrings ? v => rows(v).Select(_dialect.Own) : rows);
+        var op = new Generator(slot, f.Name, args, (_, v) => _dialect.MarksStrings ? rows(v).Select(_dialect.Own) : rows(v));
         return new From(new LeafRel(slot, null, op), [new Source(f.Alias ?? f.Name, null, slot, Rename(cols, f.Columns, f.Alias ?? f.Name))], []);
     }
 

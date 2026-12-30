@@ -27,6 +27,7 @@ internal sealed class TableRules
 
         X Valued(X x, ColumnDef c, string what)
         {
+            if (dialect.Postgres) return Plain(b.AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"The {what} of column {c.Name} is {PostgreSqlText.NameOf(x.Type)}, but the column is {PostgreSqlText.NameOf(c.Type)}."));
             x = b.Assigned(x, c.Type);
             if (!Convert.CanAssign(x.Type, c.Type)) throw Err.Make("42804", $"The {what} of column {c.Name} is {x.Type}, but the column is {c.Type}.");
             return Plain(x);
@@ -109,7 +110,10 @@ internal sealed class Writer(Ctx c)
     public void Update(TableDef t, List<(SqlValue[] Old, SqlValue[] New)> changes)
     {
         if (changes.Count == 0) return;
-        c.Root.TableForWrite(t.Id).Update(changes);
+        var data = c.Root.TableForWrite(t.Id);
+        // PostgreSQL looks at each row by itself, so that id = id + 1 can fail
+        if (c.Session.Dialect.Postgres && changes.Count > 1 && Array.Exists(t.Indexes, i => i.Unique && changes.Exists(p => Differs(p.Old, p.New, i.Columns)))) foreach (var one in changes) data.Update([one]);
+        else data.Update(changes);
         if (c.Root.Log != null)
         {
             foreach (var (old, row) in changes) if (old[^1].Bits != row[^1].Bits) Log(t, old, true);
@@ -132,7 +136,8 @@ internal sealed class Writer(Ctx c)
     /// <summary>Runs the checks that wait for the end of the statement.</summary>
     public void Finish()
     {
-        foreach (var check in _checks) check();
+        if (c.Late != null) c.Late.AddRange(_checks);
+        else foreach (var check in _checks) check();
         _checks.Clear();
     }
 
@@ -419,6 +424,7 @@ internal sealed record MergeAction(bool Matched, X? Condition, Assign[]? Set, in
 {
     /// <summary>For rows of the target that no source row matches.</summary>
     public bool BySource { get; init; }
+    public bool Nothing { get; init; }
 }
 
 internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction[] actions, int[] sources) : ChangePlan(table)
@@ -457,6 +463,7 @@ internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction
             foreach (var a in actions)
             {
                 if (a.BySource != bySource || a.Matched != (old != null) || a.Condition != null && !a.Condition.Eval(c).IsTrue) continue;
+                if (a.Nothing) break;
                 if (old != null && !touched.Add(old[^1].Bits)) throw Err.Make("21000", $"MERGE would change a row of \"{Table.Name}\" twice.");
                 SqlValue[]? made = null;
                 if (old == null) inserts.Add(made = maker.Make(a.Columns!, Array.ConvertAll(a.Values!, x => x.Eval(c)), false));
@@ -514,6 +521,7 @@ internal sealed class RowsPlan(TableDef table, Op source, int slot, bool byId, A
     {
         var (old, made) = (new List<SqlValue[]>(), new List<SqlValue[]>());
         var known = new Dictionary<long, int>();
+        var dialect = c.Session.Dialect;
         var maker = new RowMaker(c, Table);
         var output = Output?.Begin(c);
         var data = c.Root.Table(Table.Id);
@@ -523,7 +531,10 @@ internal sealed class RowsPlan(TableDef table, Op source, int slot, bool byId, A
             if (row == null || row[^1].IsNull || byId && !data.Rows.TryGet(row[^1].Bits, out row)) continue;
             // A row that the join gives several times is changed once, as the last of them says
             var again = known.TryGetValue(row[^1].Bits, out var at);
-            if (again && set == null) continue;
+            // In PostgreSQL, the first
+            if (again && (set == null || dialect.Postgres)) continue;
+            // Another change of the same statement was first
+            if (c.Before != null && !(data.Rows.TryGet(row[^1].Bits, out var now) && ReferenceEquals(now, row))) continue;
             if (!again) { known[row[^1].Bits] = at = old.Count; old.Add(row); }
             SqlValue[]? changed = null;
             if (set != null)
@@ -546,6 +557,8 @@ internal sealed class RowsPlan(TableDef table, Op source, int slot, bool byId, A
 internal sealed class OutputPlan(int inserted, int deleted, int action, X[]? shown, Col[] cols, X[]? kept, TableDef? into, int[] columns)
 {
     public Col[] Cols => cols;
+    /// <summary>The slot for the new row or, if there is none, the old one.</summary>
+    public int Current { get; init; } = -1;
     public Running Begin(Ctx c) => new(this, c);
 
     public sealed class Running(OutputPlan plan, Ctx c)
@@ -557,6 +570,7 @@ internal sealed class OutputPlan(int inserted, int deleted, int action, X[]? sho
         public void Add(int at, SqlValue[]? old, SqlValue[]? made, string what)
         {
             (c.Rows[_inserted], c.Rows[plan.Deleted]) = (made, old);
+            if (plan.Current >= 0) c.Rows[plan.Current] = made ?? old;
             c.Rows[plan.Action] = [c.Session.Dialect.String(what)];
             Put(_shown, plan.Shown);
             Put(_kept, plan.Kept);

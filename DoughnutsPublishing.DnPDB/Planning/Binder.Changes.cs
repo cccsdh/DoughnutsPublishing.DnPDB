@@ -2,7 +2,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 
 internal sealed partial class Binder
 {
-    public (ChangePlan, TableDef) Change(Statement s, Cte_? ctes = null) => _dialect.TSql ? ChangeTSql((ChangeStatement)s, ctes) : s switch
+    public (ChangePlan, TableDef) Change(Statement s, Cte_? ctes = null) => _dialect.TSql ? ChangeTSql((ChangeStatement)s, ctes) : _dialect.Postgres ? ChangePg((ChangeStatement)s, ctes) : s switch
     {
         InsertStatement i => Insert(i, ctes),
         UpdateStatement u => Update(u, ctes),
@@ -30,6 +30,7 @@ internal sealed partial class Binder
     private X Assignable(X x, ColumnDef c, int position)
     {
         if (c.Type.Variant == Variant.RowVersion && x.Type.Code != SqlTypeCode.Null) throw Err.Make("428C9", $"Column {c.Name} is a ROWVERSION, which fills itself.", position);
+        if (_dialect.Postgres) return AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"Column {c.Name} is {PostgreSqlText.NameOf(c.Type)}, but the value is {PostgreSqlText.NameOf(x.Type)}. Add a cast.", position);
         x = Assigned(x, c.Type);
         if (!Convert.CanAssign(x.Type, c.Type))
         {
@@ -58,7 +59,8 @@ internal sealed partial class Binder
         if (s.Source == null)
         {
             var one = new OneRowInto(NewSlot());
-            return (new InsertPlan(t, one, one.Out[0], [], false) { Output = Output(s, t, null) }, t);
+            if (s.Conflict != null) return (Upsert(s, t, one, one.Out[0], []), t);
+            return (new InsertPlan(t, one, one.Out[0], [], false) { Output = _dialect.Postgres ? Returning(s, t, []) : Output(s, t, null) }, t);
         }
         var columns = Targets(t, s.Columns, s.Pos);
         // All values are given, also those of columns that fill themselves, or only the others
@@ -85,6 +87,7 @@ internal sealed partial class Binder
         }
         else
         {
+            _keepsUnknown = _dialect.Postgres;
             source = Query(s.Source, null, ctes);
             Width(source.Cols.Length);
             var values = new X[columns.Length];
@@ -100,10 +103,13 @@ internal sealed partial class Binder
             }
         }
         if (s.Top is { } top) source = source with { Op = new LimitOp(source.Op, Top(top, ctes)) };
-        return (new InsertPlan(t, source.Op, source.Slot, columns, s.OverridingSystem == false) { Output = Output(s, t, null), System = s.OverridingSystem == true }, t);
+        if (s.Conflict != null) return (Upsert(s, t, source.Op, source.Slot, columns), t);
+        return (new InsertPlan(t, source.Op, source.Slot, columns, s.OverridingSystem == false) { Output = _dialect.Postgres ? Returning(s, t, []) : Output(s, t, null), System = s.OverridingSystem == true }, t);
 
         void Width(int n)
         {
+            // Without names, the columns that are left get their defaults
+            if (_dialect.Postgres && s.Columns == null && n < columns.Length) columns = columns[..n];
             if (n != columns.Length) throw Err.Make("42601", $"INSERT has {columns.Length} column(s) and {n} value(s).", s.Pos);
         }
     }
@@ -122,11 +128,21 @@ internal sealed partial class Binder
                 Add(columns[0], Bind(op is "%" or "&" or "|" or "^" ? new FunctionExpr(op, [left, a.Value]) { Pos = a.Pos } : new BinaryExpr(op switch { "+" => BinOp.Add, "-" => BinOp.Sub, "*" => BinOp.Mul, _ => BinOp.Div }, left, a.Value) { Pos = a.Pos }, scope), a);
                 continue;
             }
+            if (a.At is { } at)
+            {
+                var type = t.Columns[columns[0]].Type;
+                if (type.Element is not { } element) throw Err.Make("42804", $"Column {t.Columns[columns[0]].Name} is no array.", a.Pos);
+                var array = new XCol(target!.Slot, Array.FindIndex(target.Cols, c => Same(c.Name, a.Columns[0])), type, a.Columns[0]);
+                X place = ToPg(Bind(at, scope), SqlType.Integer), item = Bind(a.Value, scope);
+                item = AssignedPg(item, element) ?? throw Err.Make("42804", $"The elements of {a.Columns[0]} are {PostgreSqlText.NameOf(element)}, but the value is {PostgreSqlText.NameOf(item.Type)}.", a.Pos);
+                Add(columns[0], new XCall("[]=", type, [array, place, item], (_, v) => PostgreSqlRows.Put(v[0], v[1], v[2]), strict: false), a);
+                continue;
+            }
             if (columns.Count == 1 && a.Value is not RowExpr) { Add(columns[0], a.Value is DefaultExpr ? null : Bind(a.Value, scope), a); continue; }
             if (a.Value is RowExpr row)
             {
                 if (row.Items.Count != columns.Count) throw Err.Make("42601", $"{columns.Count} column(s) get {row.Items.Count} value(s).", a.Pos);
-                for (var i = 0; i < columns.Count; i++) Add(columns[i], Bind(row.Items[i], scope), a);
+                for (var i = 0; i < columns.Count; i++) Add(columns[i], row.Items[i] is DefaultExpr ? null : Bind(row.Items[i], scope), a);
             }
             else if (a.Value is SubqueryExpr q)
             {
@@ -199,6 +215,7 @@ internal sealed partial class Binder
         {
             var scope = c.BySource ? missing : c.Matched ? both : only;
             var condition = c.Condition == null ? null : Condition(c.Condition, scope, "MERGE");
+            if (c.Nothing) return new MergeAction(c.Matched, condition, null, null, null) { BySource = c.BySource, Nothing = true };
             if (c.Values == null) return new MergeAction(c.Matched, condition, c.Set == null ? null : Assignments(t, c.Set, scope, target), null, null) { BySource = c.BySource };
             var columns = Targets(t, c.Columns, s.Pos);
             if (_dialect.TSql && c.Columns == null) columns = Array.FindAll(columns, i => !IsAutomatic(t.Columns[i]));
@@ -211,7 +228,7 @@ internal sealed partial class Binder
             }).ToArray();
             return new MergeAction(false, condition, null, columns, values);
         }).ToArray();
-        return (new MergePlan(t, op, target.Slot, actions, [.. from.Sources.Select(f => f.Slot)]) { Output = Output(s, t, only) }, t);
+        return (new MergePlan(t, op, target.Slot, actions, [.. from.Sources.Select(f => f.Slot)]) { Output = _dialect.Postgres ? Returning(s, t, from.Sources) : Output(s, t, only) }, t);
     }
 }
 

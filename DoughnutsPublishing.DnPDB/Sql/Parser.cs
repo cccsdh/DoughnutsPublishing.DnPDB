@@ -121,7 +121,7 @@ internal sealed partial class Parser
         if (_strict) throw Err.Make("0A000", $"{what} is not ISO SQL, and Strict=true allows nothing else.", position);
     }
 
-    private bool IsReserved(string word) => (_dialect.TSql ? TSqlReserved : Reserved).Contains(word);
+    private bool IsReserved(string word) => (_dialect.TSql ? TSqlReserved : _dialect.Postgres ? PostgresReserved : Reserved).Contains(word);
     private bool IsName => Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !IsReserved(Current.Text) && !(_dialect.Db2Syntax && StartsDb2Clause);
     /// <summary>Whether an alias without AS follows.</summary>
     private bool IsAlias => IsName && !(_dialect.TSql && StartsTSqlClause);
@@ -133,7 +133,7 @@ internal sealed partial class Parser
     }
 
     /// <summary>The text of a token that is a name. Words are in upper case only for the grammar, if the dialect keeps the case.</summary>
-    private string NameOf(Token t) => _dialect.KeepsCase && t.Kind == TokenKind.Word ? _sql[t.Start..t.End] : t.Text;
+    private string NameOf(Token t) => t.Kind != TokenKind.Word ? t.Text : _dialect.KeepsCase ? _sql[t.Start..t.End] : _dialect.LowerNames ? t.Text.ToLowerInvariant() : t.Text;
 
     private ObjectName QualifiedName(string what = "a name")
     {
@@ -185,6 +185,7 @@ internal sealed partial class Parser
     {
         var position = Current.Start;
         if (_dialect.TSql && TSqlType() is { } other) return other;
+        if (_dialect.Postgres) return PostgresType();
         if (Current.Kind != TokenKind.Word) throw Unexpected("a type");
         var word = _tokens[_i++].Text;
         if (_dialect.Db2Syntax && Db2Type(word, position) is { } special) return special;
@@ -337,7 +338,14 @@ internal sealed partial class Parser
                 var name = Name();
                 var columns = IsSymbol("(") ? NameList() : null;
                 Expect("AS");
+                if (_dialect.Postgres && (Try("MATERIALIZED") || Try("NOT", "MATERIALIZED"))) { }
                 ExpectSymbol("(");
+                if (_dialect.Postgres && StartsChange)
+                {
+                    var change = PgChange(null);
+                    ExpectSymbol(")");
+                    return new Cte(name, columns, new Query(new ValuesBody([]))) { Change = change };
+                }
                 var q = ParseQueryExpression();
                 ExpectSymbol(")");
                 if (Is("SEARCH") || Is("CYCLE")) throw Err.Unsupported(Current.Text + " in a recursive query", Current.Start);
@@ -345,7 +353,7 @@ internal sealed partial class Parser
             });
         }
         // The rest is not a query, but a change that uses it
-        if (_dialect.TSql && with != null && !StartsQuery() && !IsSymbol("(")) return new Query(new ValuesBody([])) { With = with };
+        if ((_dialect.TSql || _dialect.Postgres) && with != null && !StartsQuery() && !IsSymbol("(")) return new Query(new ValuesBody([])) { With = with };
         var body = ParseSetOperation();
         var order = Try("ORDER", "BY") ? ParseSortList() : null;
         Expr? offset = null, fetch = null;
@@ -358,6 +366,12 @@ internal sealed partial class Parser
             else if (Try("OFFSET")) offset = ParseAdditive();
             Db2QueryEnd();
             return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch };
+        }
+        if (_dialect.Postgres)
+        {
+            (offset, fetch, ties) = PgQueryEnd();
+            if (ties && order == null) throw Err.Syntax("WITH TIES needs ORDER BY.", Previous.Start);
+            return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch, WithTies = ties };
         }
         if (Try("OFFSET"))
         {
@@ -450,7 +464,16 @@ internal sealed partial class Parser
         var distinct = Try("DISTINCT");
         if (!distinct) Try("ALL");
         if (_dialect.TSql) top = ParseTop();
-        var items = Separated(ParseSelectItem);
+        List<Expr>? distinctOn = null;
+        if (distinct && _dialect.Postgres && Try("ON"))
+        {
+            ExpectSymbol("(");
+            distinctOn = Separated(ParseExpr);
+            ExpectSymbol(")");
+            distinct = false;
+        }
+        // PostgreSQL allows no columns at all, which EXISTS (SELECT FROM t) uses
+        var items = _dialect.Postgres && Is("FROM") ? [new SelectItem(new LiteralExpr(SqlValue.Null, SqlType.Null), null, false, null, Current.Start)] : Separated(ParseSelectItem);
         ObjectName? into = null;
         if (_dialect.TSql && Try("INTO")) { into = QualifiedName("a table name"); _writes = true; }
         if (Is("INTO")) throw Err.Syntax("ISO SQL creates a table from a query with CREATE TABLE name AS (query) WITH DATA.", Current.Start);
@@ -488,7 +511,7 @@ internal sealed partial class Parser
                 windows[name] = ParseWindow();
             } while (TrySymbol(","));
         }
-        return new SelectBody { Distinct = distinct, Items = items, From = from, Where = where, GroupBy = group, Having = having, Windows = windows, Top = top, Into = into };
+        return new SelectBody { Distinct = distinct, DistinctOn = distinctOn, Items = items, From = from, Where = where, GroupBy = group, Having = having, Windows = windows, Top = top, Into = into };
     }
 
     private SelectItem ParseSelectItem()
@@ -496,6 +519,11 @@ internal sealed partial class Parser
         var position = Current.Start;
         if (_dialect.TSql && TSqlAssignment() is { } assigned) return assigned;
         if (TrySymbol("*")) return new SelectItem(null, null, true, null, position);
+        if (_dialect.Postgres && IsSymbol("(") && Peek().Kind is TokenKind.Word or TokenKind.Quoted && IsSymbolAt(2, ")") && IsSymbolAt(3, ".") && IsSymbolAt(4, "*"))
+        {
+            _i += 5;
+            return new SelectItem(null, null, true, [NameOf(_tokens[_i - 4])], position);
+        }
         // name.* and schema.name.*
         for (var n = 0; n <= 2; n += 2)
         {
@@ -671,9 +699,11 @@ internal sealed partial class Parser
             ExpectSymbol(")");
             return inner;
         }
+        if (_dialect.Postgres && PgTableFunction() is { } rows) return rows;
         if (lateral && !apply) throw Unexpected("'('");
         if (Is("UNNEST") && IsSymbolAt(1, "(") || Is("JSON_TABLE") && IsSymbolAt(1, "(")) throw Err.Unsupported(Current.Text, position);
         if (_dialect.TSql && TSqlTableFunction() is { } function) return function;
+        if (_dialect.Postgres && Is("ONLY") && Peek().Kind is TokenKind.Word or TokenKind.Quoted) _i++;
         var name = QualifiedName("a table name");
         if (_dialect.TSql) TSqlTableHints();
         if (IsSymbol("(")) throw Err.Unsupported("A table function", position);

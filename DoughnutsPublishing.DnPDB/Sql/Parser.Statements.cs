@@ -10,6 +10,7 @@ internal sealed partial class Parser
     {
         var t = Current;
         if (_dialect.TSql && TSqlStatement() is { } other) return other;
+        if (_dialect.Postgres && PgStatement() is { } own) return own;
         if (IsSymbol("(") || StartsQuery()) return new QueryStatement(ParseQueryExpression());
         if (t.Kind != TokenKind.Word) throw Unexpected("a statement");
         if (_dialect.Db2Syntax && Db2Statement() is { } special) return special;
@@ -114,7 +115,7 @@ internal sealed partial class Parser
 
     private string? Alias() => Try("AS") || IsAlias && !Is("SET") ? Name() : null;
 
-    private List<Assignment> ParseAssignments() => Separated(() =>
+    private List<Assignment> ParseAssignments() => _dialect.Postgres ? Separated(PgAssignment) : Separated(() =>
     {
         var position = Current.Start;
         if (IsSymbol("("))

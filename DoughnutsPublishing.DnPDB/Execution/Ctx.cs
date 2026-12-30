@@ -17,6 +17,11 @@ internal sealed class Ctx
     public SqlType[] Types = [];
     /// <summary>When to give up, in Environment.TickCount64; 0 is never.</summary>
     public long Deadline;
+    /// <summary>What to read, if not Root: the data from before the statement, when WITH has changes.</summary>
+    public Root? Before;
+    public Root Seen => Before ?? Root;
+    /// <summary>Checks that wait for the end of the statement, if it has several changes.</summary>
+    public List<Action>? Late;
     private int _ticks;
 
     public TimeZoneInfo Zone => Session.Zone;

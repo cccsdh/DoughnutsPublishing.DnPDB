@@ -10,7 +10,9 @@ namespace DoughnutsPublishing.DnPDB
         /// <summary>IBM Db2 for Linux, UNIX and Windows.</summary>
         Db2,
         /// <summary>Microsoft SQL Server.</summary>
-        SqlServer
+        SqlServer,
+        /// <summary>PostgreSQL.</summary>
+        PostgreSql
     }
 }
 
@@ -35,7 +37,12 @@ namespace DoughnutsPublishing.DnPDB.Engine
             TSql = true, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "dbo", Strings = SqlValue.Padded | SqlValue.NoCase | SqlValue.Guids, Functions = SqlServerFunctions.Bind, Views = SqlServerCatalog.Find, ConvertsImplicitly = true, UniqueNulls = true, WholeAggregates = true, RemembersNumbers = true
         };
 
-        private static readonly Dialect[] All = [Iso, Db2, SqlServer];
+        public static readonly Dialect PostgreSql = new(DnpDialect.PostgreSql, "POSTGRESQL")
+        {
+            Postgres = true, LowerNames = true, DefaultSchema = "public", NullsHigh = true, Strings = SqlValue.Linguistic, RemembersNumbers = true
+        };
+
+        private static readonly Dialect[] All = [Iso, Db2, SqlServer, PostgreSql];
 
         private Dialect(DnpDialect id, string name) => (Id, Name) = (id, name);
 
@@ -48,12 +55,15 @@ namespace DoughnutsPublishing.DnPDB.Engine
         public bool Db2Syntax { get; private init; }
         /// <summary>Names in brackets, TOP, statements without semicolons, batches with variables and the like.</summary>
         public bool TSql { get; private init; }
+        /// <summary>Casts with ::, strings in dollars, operators such as @> and ->>, LIMIT and the like.</summary>
+        public bool Postgres { get; private init; }
 
         // ---- Names
 
-        /// <summary>How names compare. If they do without regard to case, a name that is not quoted keeps the case it was written in; otherwise it gets upper case.</summary>
+        /// <summary>How names compare. If they do without regard to case, a name that is not quoted keeps the case it was written in; otherwise it gets upper case, or lower case with <see cref="LowerNames"/>.</summary>
         public StringComparer Names { get; private init; } = StringComparer.Ordinal;
         public bool KeepsCase => Names != StringComparer.Ordinal;
+        public bool LowerNames { get; private init; }
         public bool Same(string? a, string? b) => Names.Equals(a, b);
         /// <summary>The schema of names without one.</summary>
         public string DefaultSchema { get; private init; } = "PUBLIC";
@@ -65,7 +75,9 @@ namespace DoughnutsPublishing.DnPDB.Engine
         /// <summary>How strings compare, as in <see cref="SqlValue.Marked"/>.</summary>
         public short Strings { get; private init; }
         /// <summary>Whether strings compare as if the shorter one had blanks at its end.</summary>
-        public bool PadsStrings => Strings != 0;
+        public bool PadsStrings => (Strings & SqlValue.Padded) != 0;
+        /// <summary>Whether strings carry a mark that says how they compare.</summary>
+        public bool MarksStrings => Strings != 0;
         public bool IgnoresCase => (Strings & SqlValue.NoCase) != 0;
         /// <summary>Whether strings become numbers, dates and times, and the other way round, without a CAST.</summary>
         public bool ConvertsImplicitly { get; private init; }
@@ -105,7 +117,7 @@ namespace DoughnutsPublishing.DnPDB.Engine
         /// <summary>Marks the strings of a row that comes from a file, so that they compare as the dialect wants.</summary>
         public SqlValue[] Own(SqlValue[] row)
         {
-            if (PadsStrings) for (var i = 0; i < row.Length; i++) row[i] = row[i].Marked(Strings);
+            if (MarksStrings) for (var i = 0; i < row.Length; i++) row[i] = row[i].Marked(Strings);
             return row;
         }
 

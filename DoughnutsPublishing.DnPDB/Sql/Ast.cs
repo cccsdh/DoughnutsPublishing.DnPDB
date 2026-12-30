@@ -51,8 +51,21 @@ internal sealed record NextValueExpr(ObjectName Sequence) : Expr;
 /// <summary>The number that this session took from a sequence last.</summary>
 internal sealed record PreviousValueExpr(ObjectName Sequence) : Expr;
 internal sealed record OverlapsExpr(RowExpr L, RowExpr R) : Expr { public override IEnumerable<Expr> Kids => [L, R]; }
+/// <summary>ARRAY[a, b].</summary>
+internal sealed record ArrayExpr(List<Expr> Items) : Expr { public override IEnumerable<Expr> Kids => Items; }
+/// <summary>ARRAY(SELECT ...).</summary>
+internal sealed record ArrayQueryExpr(Query Query) : Expr;
+/// <summary>a[n], and a[from:to] with Slice, where either side can be missing.</summary>
+internal sealed record IndexExpr(Expr E, Expr? From, Expr? To, bool Slice) : Expr { public override IEnumerable<Expr> Kids => [E, .. From == null ? [] : new[] { From }, .. To == null ? [] : new[] { To }]; }
+/// <summary>value op ANY (array), or ALL.</summary>
+internal sealed record AnyArrayExpr(Expr E, string Op, bool All, bool Not, Expr Array) : Expr { public override IEnumerable<Expr> Kids => [E, Array]; }
 internal sealed record FunctionExpr(string Name, List<Expr> Args) : Expr
 {
+    /// <summary>The name as it was written, with its schema, for functions of a database's own.</summary>
+    public ObjectName? Called { get; init; }
+    /// <summary>The names of arguments that were given by name; null for those before them.</summary>
+    public List<string?>? Names { get; init; }
+    public bool Variadic { get; init; }
     public bool Star { get; init; }
     public bool Distinct { get; init; }
     public Expr? Filter { get; init; }
@@ -98,7 +111,7 @@ internal sealed record Query(QueryBody Body)
 
 internal sealed record ForClause(string Kind, string? Row, string? Root, bool Nulls, bool Wrapper);
 
-internal sealed record Cte(string Name, List<string>? Columns, Query Query);
+internal sealed record Cte(string Name, List<string>? Columns, Query Query) { public ChangeStatement? Change { get; init; } }
 
 internal abstract record QueryBody;
 internal sealed record NestedBody(Query Query) : QueryBody;
@@ -108,6 +121,7 @@ internal sealed record SetBody(SetKind Kind, bool All, QueryBody L, QueryBody R)
 internal sealed record SelectBody : QueryBody
 {
     public bool Distinct { get; init; }
+    public List<Expr>? DistinctOn { get; init; }
     public required List<SelectItem> Items { get; init; }
     public List<TableRef> From { get; init; } = [];
     public Expr? Where { get; init; }
@@ -131,7 +145,12 @@ internal sealed record DerivedTable(Query Query, bool Lateral, string? Alias, Li
 internal enum JoinKind : byte { Inner, Left, Right, Full }
 internal sealed record JoinTable(JoinKind Kind, TableRef L, TableRef R, Expr? On, List<string>? Using, bool Natural) : TableRef;
 /// <summary>A function that gives rows. With names columns, their types, and where they are in the JSON.</summary>
-internal sealed record FunctionTable(string Name, List<Expr> Args, List<(string Name, SqlType Type, string? Path, bool Json)>? With, string? Alias, List<string>? Columns) : TableRef;
+internal sealed record FunctionTable(string Name, List<Expr> Args, List<(string Name, SqlType Type, string? Path, bool Json)>? With, string? Alias, List<string>? Columns) : TableRef
+{
+    /// <summary>In PostgreSQL, the call, and whether the rows are numbered.</summary>
+    public Expr? Call { get; init; }
+    public bool Ordinality { get; init; }
+}
 internal sealed record PivotTable(TableRef Source, FunctionExpr Call, ColumnExpr For, List<string> Values, string Alias) : TableRef;
 internal sealed record UnpivotTable(TableRef Source, string Value, string For, List<string> Columns, string Alias) : TableRef;
 internal enum DeltaKind : byte { Final, New, Old }
@@ -167,11 +186,21 @@ internal abstract record ChangeStatement : Statement
     public List<TableRef>? From { get; init; }
     public OutputClause? Output { get; init; }
     public OutputClause? OutputInto { get; init; }
+    /// <summary>The other name of the table in INSERT, and what to do with rows that exist.</summary>
+    public string? As { get; init; }
+    public ConflictClause? Conflict { get; init; }
 }
+/// <summary>ON CONFLICT: which keys or constraint, and what to set; nothing without Set.</summary>
+internal sealed record ConflictClause(List<Expr>? Keys, Expr? KeysWhere, string? Constraint, List<Assignment>? Set, Expr? Where) { public int Pos { get; init; } }
 internal sealed record OutputClause(List<SelectItem> Items, ObjectName? Into, List<string>? Columns);
 internal sealed record InsertStatement(ObjectName Table, List<string>? Columns, Query? Source, bool? OverridingSystem) : ChangeStatement;
 /// <summary>With an operator, the value is one side of it and the column the other, as in a += 1.</summary>
-internal sealed record Assignment(List<string> Columns, Expr Value, int Pos) { public string? Op { get; init; } }
+internal sealed record Assignment(List<string> Columns, Expr Value, int Pos) 
+{
+    public string? Op { get; init; }
+    /// <summary>The place in an array.</summary>
+    public Expr? At { get; init; }
+}
 /// <summary>An expression that is bound already.</summary>
 internal sealed record BoundExpr(X X) : Expr;
 internal sealed record UpdateStatement(ObjectName Table, string? Alias, List<Assignment> Set, Expr? Where) : ChangeStatement;
@@ -182,6 +211,8 @@ internal sealed record MergeClause(bool Matched, Expr? Condition, List<Assignmen
 {
     /// <summary>For rows of the target that no row of the source matches.</summary>
     public bool BySource { get; init; }
+    /// <summary>DO NOTHING.</summary>
+    public bool Nothing { get; init; }
 }
 internal sealed record TruncateStatement(ObjectName Table, bool RestartIdentity) : Statement;
 

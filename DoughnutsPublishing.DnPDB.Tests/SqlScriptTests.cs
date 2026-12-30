@@ -41,7 +41,7 @@ public class SqlScriptTests
             var arrow = block.FindIndex(l => l.StartsWith("-->"));
             var sql = string.Join("\n", arrow < 0 ? block : block[..arrow]);
             var expected = arrow < 0 ? "ok" : string.Join("\n", block[arrow..]).Replace("--> ", "").Replace("-->", "").Trim('\n');
-            var actual = Run(db, sql, expected);
+            var actual = Run(db, sql, expected).Trim('\n');
             if (actual != expected) failures.AppendLine($"{sql}\n  expected: {expected.Replace("\n", "\n            ")}\n  actual:   {actual.Replace("\n", "\n            ")}\n");
         }
         if (failures.Length > 0) Assert.Fail("\n" + failures);
@@ -78,11 +78,15 @@ public class SqlScriptTests
         catch (DnpDbException ex) { return expected.StartsWith("error ") ? $"error {ex.SqlState}" : $"error {ex.SqlState} {ex.Message}"; }
     }
 
-    internal static string Text(DnpDbDataReader r, int i) => r.GetValue(i) switch
+    internal static string Text(DnpDbDataReader r, int i) =>
+        r.GetDataTypeName(i) == "INTERVAL" && r.GetFieldType(i) == typeof(TimeSpan) && !r.IsDBNull(i) && r.GetFieldValue<DnpDbInterval>(i) is var v ? $"{v.Months}m {v.Days}d {v.Time:c}" : Text(r.GetValue(i));
+
+    private static string Text(object? value) => value switch
     {
-        DBNull => "NULL",
+        null or DBNull => "NULL",
         bool b => b ? "TRUE" : "FALSE",
         byte[] b => "X'" + Convert.ToHexString(b) + "'",
+        Array a => "{" + string.Join(",", a.Cast<object?>().Select(Text)) + "}",
         DateOnly d => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
         TimeOnly t => t.ToString("HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture),
         DateTime d => d.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture),

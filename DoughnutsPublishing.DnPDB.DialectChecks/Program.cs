@@ -5,17 +5,20 @@ using System.Text;
 // tests. See docs/dialects.md.
 //   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- db2 <container> <database>[,<database>...] <folder with scripts>
 //   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- sqlserver <connection string> <database>[,<database>...] <folder with scripts>
+//   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- postgresql <connection string> <database>[,<database>...] <folder with scripts>
 // With - instead of a folder, it reads statements from the input, separated by empty lines, and shows the answers.
-if (args.Length != 4 || args[0] is not ("db2" or "sqlserver")) { Console.Error.WriteLine("Arguments: db2|sqlserver <container or connection string> <database>[,<database>...] <folder with scripts, or ->"); return 2; }
+if (args.Length != 4 || args[0] is not ("db2" or "sqlserver" or "postgresql")) { Console.Error.WriteLine("Arguments: db2|sqlserver|postgresql <container or connection string> <database>[,<database>...] <folder with scripts, or ->"); return 2; }
 var (where, databases, folder) = (args[1], args[2].Split(','), args[3]);
 if (args[0] == "db2") Db2.Prepare(where);
-Func<string, IDatabase> open = args[0] == "db2" ? name => new Db2(where, name) : name => new SqlServer(where, name);
+Func<string, IDatabase> open = args[0] switch { "db2" => name => new Db2(where, name), "sqlserver" => name => new SqlServer(where, name), _ => name => new PostgreSql(where, name) };
 
 if (folder == "-")
 {
+    Console.OutputEncoding = new UTF8Encoding(false);
+    using var input = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
     using var db = open(databases[0]);
     db.Reset();
-    foreach (var block in Console.In.ReadToEnd().Replace("\r", "").Split("\n\n", StringSplitOptions.RemoveEmptyEntries))
+    foreach (var block in input.ReadToEnd().Replace("\r", "").Split("\n\n", StringSplitOptions.RemoveEmptyEntries))
     {
         var sql = block.Trim('\n');
         // A title begins with an empty database
@@ -61,7 +64,7 @@ static IEnumerable<Case> Cases(string file)
         if (line.StartsWith("## ")) { if (c != null) yield return c; c = new(line[3..], []); continue; }
         if (line.Length > 0) { block.Add(line); continue; }
         if (block.Count == 0) continue;
-        // "-- Db2 differs: why" or "-- SQL Server differs: why" before a statement marks a difference that is known and documented
+        // "-- Db2 differs: why" or "-- PostgreSQL differs: why" before a statement marks a difference that is known and documented
         const string mark = " differs: ";
         var reason = block[0].StartsWith("-- ") && block[0].IndexOf(mark) is > 0 and var at ? block[0][(at + mark.Length)..] : null;
         if (reason != null) block.RemoveAt(0);
