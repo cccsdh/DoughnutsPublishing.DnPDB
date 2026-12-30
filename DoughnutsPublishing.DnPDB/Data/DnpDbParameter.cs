@@ -25,7 +25,7 @@ public sealed class DnpDbParameter : DbParameter
     public override int Size { get; set; }
     [AllowNull] public override string SourceColumn { get; set; } = string.Empty;
     public override bool SourceColumnNullMapping { get; set; }
-    /// <summary>Only databases with the dialect of SQL Server have others than <see cref="ParameterDirection.Input"/>.</summary>
+    /// <summary>Only databases with the dialect of SQL Server or PostgreSQL have others than <see cref="ParameterDirection.Input"/>.</summary>
     public override ParameterDirection Direction { get; set; } = ParameterDirection.Input;
 
     internal DbType? Declared => _dbType;

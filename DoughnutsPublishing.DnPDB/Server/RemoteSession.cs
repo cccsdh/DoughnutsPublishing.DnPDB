@@ -294,6 +294,7 @@ internal sealed class RemoteSession : ISession
     public void Save(string name) => _link.Call(Request.Save, w => w.Write(name));
     public void RollbackTo(string name) => _link.Call(Request.RollbackTo, w => w.Write(name));
     public void ReleaseSavepoint(string name) => _link.Call(Request.Release, w => w.Write(name));
+    public void Fail() => _link.Call(Request.Fail);
 
     public void Lock(string name, CancellationToken cancel) => _link.Call(Request.Lock, w => w.Write(name), cancel);
 

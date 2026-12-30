@@ -180,6 +180,15 @@ public class PostgreSqlTests
             tx.Rollback();
         }
         Assert.AreEqual(0L, One(db, "SELECT count(*) FROM t"));
+        // Also one that cannot be read, up to a savepoint
+        using (var tx = db.BeginTransaction())
+        {
+            tx.Save("before");
+            Fails("42601", db, "SELECT FROM WHERE");
+            Fails("25P02", db, "SELECT 1");
+            tx.Rollback("before");
+            Assert.AreEqual(1, One(db, "SELECT 1"));
+        }
         // Several statements in one command stand and fall together
         Fails("23505", db, "INSERT INTO t VALUES (1); INSERT INTO t VALUES (1)");
         Assert.AreEqual(0L, One(db, "SELECT count(*) FROM t"));

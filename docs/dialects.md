@@ -7,6 +7,7 @@ A DnPDB database understands ISO SQL. With a dialect, it also understands the SQ
 | `ISO` | Nothing else; this is the default |
 | `DB2` | [IBM Db2](#db2) for Linux, UNIX and Windows (LUW) |
 | `SQLSERVER` | [Microsoft SQL Server](#sql-server) |
+| `POSTGRESQL` | [PostgreSQL](#postgresql) |
 
 ```csharp
 using var db = new DnpDbConnection("Database=test;Dialect=DB2");
@@ -25,9 +26,9 @@ db.Execute("""
 
 ## What it is not
 
-- **Not a server of the other kind.** Your code opens a `DnpDbConnection`. IBM's driver and `SqlConnection` cannot connect to it.
+- **Not a server of the other kind.** Your code opens a `DnpDbConnection`. IBM's driver, `SqlConnection` and `NpgsqlConnection` cannot connect to it.
 - **Not a judge of what the other database accepts.** A dialect adds to ISO SQL. A statement that works here can still be an error there.
-- **Not the same errors.** Messages are DnPDB's own.
+- **Not the same errors.** Messages are DnPDB's own. With the dialect of PostgreSQL, `SqlState` is the same as there.
 
 The scripts for each dialect were compared with the real database. [Below](#comparing-with-the-real-database) is how to repeat that.
 
@@ -203,6 +204,96 @@ Accepted without an effect: `USE`, `ON [PRIMARY]`, `CLUSTERED`, `INCLUDE`, `ASC`
 - `VARCHAR` sorts `-` and `_` as `NVARCHAR` does. Only collations that ignore case can stand on a column.
 - `CONVERT` has no Hijri styles.
 
+## PostgreSQL
+
+```csharp
+using var db = new DnpDbConnection("Database=test;Dialect=POSTGRESQL");
+db.Open();
+db.Execute("""
+    CREATE TYPE status AS ENUM ('open', 'done');
+    CREATE TABLE orders (id serial PRIMARY KEY, tags text[] NOT NULL DEFAULT '{}', state status DEFAULT 'open', data jsonb, due timestamptz DEFAULT now() + interval '1 month');
+    CREATE UNIQUE INDEX ON orders (lower(data->>'code')) WHERE state = 'open';
+    INSERT INTO orders (tags, data) VALUES ('{new,big}', '{"code": "A1"}') ON CONFLICT DO NOTHING RETURNING id;
+    SELECT DISTINCT ON (state) id, data->>'code' FROM orders WHERE 'new' = ANY(tags) ORDER BY state, due DESC LIMIT 10
+    """);
+```
+
+The scripts in `DoughnutsPublishing.DnPDB.Tests/Sql/postgresql` were compared with PostgreSQL 18, with its default collation `en_US.utf8`.
+
+### Queries and changes
+
+- `x::type`, `$$text$$`, `E'a\n'`, `$1`, `LIMIT` and `OFFSET`, `DISTINCT ON`, `ILIKE`, `~`, `~*`, `SIMILAR TO`, `USING`, `COLLATE "C"`
+- Functions as tables, with `WITH ORDINALITY`: `generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_to_recordset` and so on
+- `RETURNING`, `INSERT ... ON CONFLICT`, `UPDATE ... FROM`, `DELETE ... USING`, `MERGE`, and changes in `WITH`
+- Changes to simple views go to their table
+- `FOR UPDATE`, `SKIP LOCKED` and `NOWAIT` have no effect. The functions for advisory locks always succeed, and lock nothing
+
+### Functions and types
+
+| | |
+|---|---|
+| Strings | `format`, `concat_ws`, `split_part`, `string_agg`, `string_to_array`, `regexp_replace`, `regexp_match`, `regexp_split_to_array`, `translate`, `initcap`, `encode`, `decode`, `md5`, `sha256`, `quote_ident` and the like |
+| Dates | `now`, `clock_timestamp`, `date_trunc`, `date_part`, `extract`, `age`, `make_date` and the like, `to_char`, `to_date`, `to_timestamp`, `justify_interval`, `AT TIME ZONE` |
+| JSON | `->`, `->>`, `#>`, `#>>`, `@>`, `?`, `-`, `jsonb_set`, `jsonb_insert`, `jsonb_build_object`, `jsonb_agg`, `jsonb_path_query`, `to_jsonb`, `row_to_json` |
+| Arrays | `ARRAY[...]`, `a[1]`, `a[1:2]`, `= ANY(a)`, `&&`, `@>`, <code>&#124;&#124;</code>, `array_agg`, `array_length`, `array_position`, `array_remove` and the like |
+| Others | `percentile_cont`, `width_bucket`, `gen_random_uuid`, `uuidv7`, `num_nulls`, `current_setting`, `set_config` |
+| Types | `text`, `bytea`, `serial`, `uuid`, `timestamptz`, `interval`, `json`, `jsonb`, `citext`, `money` and `inet` as text, arrays, enums and domains |
+
+In .NET:
+
+- Arrays are `T[]` and `T?[]`. `List<T>` works as a parameter and with `GetFieldValue`, so `WHERE id = ANY(@ids)` takes a list.
+- An `interval` is a `TimeSpan` if it has no months, and always a `DnpDbInterval`.
+- An enum is a string, or a .NET enum. A string parameter needs a cast to be compared with one: `state = @s::status`.
+
+### Functions, procedures and triggers
+
+- `CREATE FUNCTION` and `CREATE PROCEDURE` in `sql` and `plpgsql`, with defaults, `OUT`, `VARIADIC`, overloads, `SETOF` and `RETURNS TABLE`; `CALL` and `DO`
+- PL/pgSQL with `IF`, `CASE`, loops, `FOR` over numbers, queries and arrays, `RETURN NEXT`, `RETURN QUERY`, `EXECUTE ... USING`, `SELECT INTO STRICT`, `PERFORM`, `GET DIAGNOSTICS`, `RAISE`, `EXCEPTION`, `%TYPE`, `%ROWTYPE`, records and simple cursors. `COMMIT` and `ROLLBACK` work in procedures
+- Triggers before, after and instead of; for each row and statement; `WHEN`, `UPDATE OF`, `NEW`, `OLD`, `TG_OP` and the like, `REFERENCING`, and constraint triggers that can be deferred
+- Temporary tables, with `ON COMMIT`. They belong to the connection and are not in the file
+
+`CommandType.StoredProcedure` calls a procedure, and output parameters get their values, as with [SQL Server](#batches-and-procedures). `DnpDbConnection.InfoMessage` has what `RAISE NOTICE` says. `DnpDbException` has `SqlState`, `Detail` and `Hint`, and where they are known `SchemaName`, `TableName`, `ColumnName` and `ConstraintName`.
+
+### Behaviour
+
+| | ISO databases | PostgreSQL databases |
+|---|---|---|
+| Names | Upper case without quotes | Lower case without quotes |
+| Default schema | `PUBLIC` | `public`, and `search_path` |
+| Where `NULL` sorts | Lowest | Highest |
+| Strings sort | By character code | By language: `a`, `B`, `c`. `'a' = 'A'` is still false |
+| `due = '2024-12-31'` | An error | Works, since a literal takes the type it is compared with. `textcolumn = 5` is an error |
+| `1/3.0` | As many digits as fit | `0.33333333333333333333` |
+| `date - date` | An interval | A number of days |
+| `CAST` to a string that is too short | An error | Cut off |
+| An error in a transaction | The transaction goes on | Everything until `ROLLBACK` fails with `25P02` |
+| Several statements in one command | Each on its own | One transaction, if none is open |
+| `now()` | | The same in the whole transaction |
+
+### Schema scripts
+
+Scripts from `pg_dump` run, also with data as `COPY ... FROM stdin`, and migration scripts with `DO $EF$` blocks. `DnPDB` does not know the commands of `psql`, except for those that `pg_dump` writes.
+
+- `serial` and sequences, enums, domains, partial indexes, indexes on expressions, materialized views, deferred constraints, `INCLUDE`, `NULLS NOT DISTINCT`
+- `CREATE EXTENSION` for `uuid-ossp`, `pgcrypto`, `citext`, `pg_trgm`, `btree_gin`, `btree_gist`, `pg_stat_statements`, `unaccent`, `fuzzystrmatch`, `intarray` and `tablefunc`. Only the first three bring something: `uuid_generate_v4`, `gen_random_uuid` and the type `citext`. Functions such as `similarity` or `crypt` are missing
+- In `pg_catalog`: `pg_class`, `pg_attribute`, `pg_attrdef`, `pg_type`, `pg_index`, `pg_constraint`, `pg_enum`, `pg_proc`, `pg_trigger`, `pg_namespace`, `pg_tables`, `pg_indexes`, `pg_views`, `pg_sequences` and others, with the most used columns; `to_regclass`, `format_type`, `pg_get_constraintdef` and the like; and `information_schema`
+
+Accepted without an effect: `COMMENT ON`, `GRANT`, `REVOKE`, `OWNER TO`, `LOCK`, `VACUUM`, `ANALYZE`, `REINDEX`, `UNLOGGED`, tablespaces, storage options, the method of an index, and anything about roles.
+
+### Differences from PostgreSQL that remain
+
+- **Not supported:** full-text search, ranges and exclusion constraints, composite types, arrays with several dimensions, bit strings, geometric types, `XML`, `hstore`, PostGIS, inheritance and partitions, `TABLESAMPLE`, `ROWS FROM`, `CREATE RULE`, `OPERATOR` and `AGGREGATE`, `WITH CHECK OPTION`, row-level security, event triggers, `LISTEN` and `NOTIFY`, `PREPARE` and `DECLARE` outside of functions, `COPY ... TO`, other languages than SQL and PL/pgSQL.
+- `numeric` holds 28 digits and no `NaN`. Dates have no `infinity`, and no years before 1.
+- A table has at most one identity column. `serial` can be there several times.
+- A domain cannot be based on another domain.
+- Punctuation can sort differently.
+- Rows without `ORDER BY` can come in another order, above all after an `UPDATE`.
+- Regular expressions are .NET's, which differ in rare cases.
+- `jsonb` takes `1` and `1.0` as different values.
+- Definitions come back as they were written: `DEFAULT 'x'`, not `'x'::text`. Comments are not kept.
+- `SQLERRM` has DnPDB's text. `SQLSTATE` is the same.
+- ISO forms that PostgreSQL does not have are accepted, because the EF Core provider sends them.
+
 ## Comparing with the real database
 
 `DoughnutsPublishing.DnPDB.DialectChecks` runs the same scripts on the real database in a container, and shows what differs. It is not part of the tests or the packages. **The check drops everything in its databases before each case**, so give it some of their own. Several databases, separated by commas, make it faster.
@@ -226,4 +317,13 @@ This is the Developer edition, which is free for development and tests. By start
 ```
 docker run -d --name sqlcheck -e ACCEPT_EULA=Y -e MSSQL_PID=Developer -e MSSQL_SA_PASSWORD=<password> -p 127.0.0.1:14333:1433 mcr.microsoft.com/mssql/server:2022-latest
 dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- sqlserver "Server=127.0.0.1,14333;User ID=sa;Password=<password>" check1,check2 DoughnutsPublishing.DnPDB.Tests/Sql/sqlserver
+```
+
+### PostgreSQL
+
+The check makes its databases itself, and drops them first if they exist.
+
+```
+docker run -d --name pgcheck -e POSTGRES_PASSWORD=<password> -p 127.0.0.1:15432:5432 postgres:18
+dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- postgresql "Host=127.0.0.1;Port=15432;Username=postgres;Password=<password>" check1,check2 DoughnutsPublishing.DnPDB.Tests/Sql/postgresql
 ```

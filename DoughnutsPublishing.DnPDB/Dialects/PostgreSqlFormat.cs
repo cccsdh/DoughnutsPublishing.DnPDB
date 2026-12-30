@@ -35,14 +35,25 @@ internal static class PostgreSqlFormat
             }
             if (format[i] == '\\' && i + 1 < format.Length && format[i + 1] == '"') { parts.Add(new Part(null, "\"", false, "")); i += 2; continue; }
             var at = i;
-            var brief = false;
-            while (string.CompareOrdinal(format, at, "FM", 0, 2) == 0 || string.CompareOrdinal(format, at, "fm", 0, 2) == 0 || string.CompareOrdinal(format, at, "FX", 0, 2) == 0 || string.CompareOrdinal(format, at, "TM", 0, 2) == 0)
+            var (brief, local) = (false, false);
+            // One of these can stand before a field
+            if (string.CompareOrdinal(format, at, "FM", 0, 2) == 0 || string.CompareOrdinal(format, at, "fm", 0, 2) == 0 || string.CompareOrdinal(format, at, "FX", 0, 2) == 0 || string.CompareOrdinal(format, at, "TM", 0, 2) == 0 || string.CompareOrdinal(format, at, "tm", 0, 2) == 0)
             {
                 brief |= format[at] is 'F' or 'f' && format[at + 1] is 'M' or 'm' && format[at] is 'F' or 'f';
+                local |= format[at] is 'T' or 't';
                 at += 2;
             }
             var field = Array.Find(Fields, f => string.CompareOrdinal(format, at, f, 0, f.Length) == 0) ?? Array.Find(Fields, f => string.Compare(format, at, f, 0, f.Length, StringComparison.OrdinalIgnoreCase) == 0 && f.All(char.IsAsciiLetterUpper) && f is not ("AM" or "PM" or "AD" or "BC" or "DAY" or "DY" or "MON" or "MONTH" or "RM" or "TZ"));
-            if (field == null) { parts.Add(new Part(null, format[i].ToString(), false, "")); i++; continue; }
+            if (field == null)
+            {
+                var alone = at > i;
+                i = at;
+                // Quotes and the like after the prefix are looked at again
+                if (i < format.Length && !(alone && format[i] is '"' or '\\')) parts.Add(new Part(null, format[i++].ToString(), false, ""));
+                continue;
+            }
+            // Names in the language of the session are not padded
+            brief |= local && field.ToUpperInvariant() is "MONTH" or "DAY";
             i = at + field.Length;
             var suffix = string.Compare(format, i, "TH", 0, 2, StringComparison.OrdinalIgnoreCase) == 0 ? format.Substring(i, 2) : "";
             i += suffix.Length;

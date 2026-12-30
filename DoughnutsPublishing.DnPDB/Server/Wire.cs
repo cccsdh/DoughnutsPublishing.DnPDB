@@ -6,7 +6,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 
 internal enum Request : byte
 {
-    Open, End, Begin, Commit, Rollback, Save, RollbackTo, Release, Execute, Fetch, Drop, Lock, Unlock, Exists, Create, Delete,
+    Open, End, Begin, Commit, Rollback, Save, RollbackTo, Release, Execute, Fetch, Drop, Lock, Unlock, Exists, Create, Delete, Fail,
     /// <summary>The next result of a batch.</summary>
     Next,
     /// <summary>Stops the request that has the same number. The only one that is sent while another one runs, and that has no answer.</summary>

@@ -51,7 +51,7 @@ A commit to a file survives the end of the process, however it ends. To survive 
 | `Create` | true | Whether opening may create a file |
 | `Close Delay` | 2 | Seconds that a file stays open after its last connection closes, so that opening it again is fast |
 | `Strict` | false | Reject what is not ISO SQL |
-| `Dialect` | ISO | `DB2` or `SQLSERVER`, to stand in for [another database](#other-databases-sql) |
+| `Dialect` | ISO | `DB2`, `SQLSERVER` or `POSTGRESQL`, to stand in for [another database](#other-databases-sql) |
 | `Port`, `Password`, `Connect Timeout` | 9193, none, 15 | For a server |
 
 ## Several processes
@@ -150,7 +150,7 @@ Without a dialect, other databases' syntax is an error that names the ISO form: 
 
 ### Other databases' SQL
 
-If your application runs on another database, a dialect lets DnPDB stand in for it in tests. So far there are two, `DB2` for IBM Db2 (LUW) and `SQLSERVER` for Microsoft SQL Server:
+If your application runs on another database, a dialect lets DnPDB stand in for it in tests. So far there are `DB2` for IBM Db2 (LUW), `SQLSERVER` for Microsoft SQL Server and `POSTGRESQL`:
 
 ```csharp
 using var db = new DnpDbConnection("Database=test;Dialect=SQLSERVER");
@@ -160,6 +160,7 @@ The database then takes the other one's syntax, functions and schema scripts, an
 
 - **Db2:** `CURRENT DATE + 1 MONTH`, `WITH UR` and `NOT NULL WITH DEFAULT`; `NULL` sorts last, and `'a' = 'a  '`.
 - **SQL Server:** `TOP`, `[names]`, `OUTPUT`, `MERGE`, `CONVERT` with styles, temporary tables, batches with `TRY` and `CATCH`, and stored procedures with output parameters; `'a' = 'A'`, and `GO` separates batches.
+- **PostgreSQL:** `ON CONFLICT`, `RETURNING`, `DISTINCT ON`, arrays, `jsonb`, enums, scripts from `pg_dump`, and functions, procedures and triggers in PL/pgSQL; an error in a transaction stops it until `ROLLBACK`.
 
 Your code still opens a `DnpDbConnection`. [docs/dialects.md](docs/dialects.md) has the details and the limits.
 
@@ -168,7 +169,7 @@ Your code still opens a `DnpDbConnection`. [docs/dialects.md](docs/dialects.md) 
 - All data must fit in memory, also with `File=`.
 - One transaction writes at a time, for the whole database, whichever process it is in. Readers never wait. If your code holds a write transaction and writes through a second connection, the second one waits and then fails with a lock timeout, even for other rows.
 - `NUMERIC` and `DECFLOAT` have at most 28 digits. Larger values are an error.
-- No users or triggers. Stored procedures only with the dialect of SQL Server.
+- No users. Stored procedures only with the dialects of SQL Server and PostgreSQL, triggers and functions of your own only with that of PostgreSQL.
 
 ## Speed
 
@@ -190,7 +191,7 @@ Compared with SQLite (`Microsoft.Data.Sqlite` 10.0.16), both in memory, Release 
 The first use in a process is slower than the 50 ms that was the aim. Nearly all of it is .NET compiling the engine's code, so it happens once
 per process. An application published with `PublishReadyToRun` was about a quarter faster at this.
 
-The engine is one assembly of 793 KB.
+The engine is one assembly of 2.1 MB.
 
 Through a server on the same computer, each command takes about 0.4 ms more, and opening a connection about 0.5 ms.
 

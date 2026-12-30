@@ -322,6 +322,7 @@ public sealed class DnpServer : IDisposable
                 case Request.Save: Session.Save(r.ReadString()); break;
                 case Request.RollbackTo: Session.RollbackTo(r.ReadString()); break;
                 case Request.Release: Session.ReleaseSavepoint(r.ReadString()); break;
+                case Request.Fail: Session.Fail(); break;
                 case Request.Lock: Session.Lock(r.ReadString(), cancel); break;
                 case Request.Unlock: Session.Unlock(r.ReadString()); break;
                 case Request.Exists: w.Write(server.Exists(r.ReadString())); break;

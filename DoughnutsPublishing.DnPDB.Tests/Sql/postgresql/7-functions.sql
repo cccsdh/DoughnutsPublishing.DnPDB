@@ -185,3 +185,16 @@ SELECT to_number('12,454.8-', '99G999D9S'), to_number('$1,234.50', 'L9,999.99'),
 
 SELECT to_number('abc', '999')
 --> error 22P02
+
+## Names of months and days without padding
+SELECT '[' || to_char(timestamp '2024-03-01 14:05', 'TMMonth') || '][' || to_char(timestamp '2024-03-01 14:05', 'Month') || '][' || to_char(timestamp '2024-03-01 14:05', 'TMDay, TMMON DD') || '][' || to_char(timestamp '2024-03-01 14:05', 'FMDay FMDD') || ']'
+--> [March][March    ][Friday, MAR 01][Friday 1]
+
+SELECT to_char(date '2024-05-07', 'tmmonth|tmday|TMDY|TMDD|TMfmDD|month|day')
+--> may|tuesday|TUE|07|fm07|may      |tuesday  
+
+SELECT to_char(date '2024-05-07', 'FMTMMonth|FMx|TMx|FM "at" DD|FMFMDD|FM')
+--> T05onth|x|x| at 07|FM07|
+
+SELECT to_char(date '2024-05-07', 'DD\MM\'), to_char(date '2024-05-07', 'FM\DD FM\"x')
+--> 07\05\ | \07 "x

@@ -95,7 +95,7 @@ public sealed class DnpDbConnection : DbConnection
         base.Dispose(disposing);
     }
 
-    /// <summary>For what PRINT says, in databases with the dialect of SQL Server.</summary>
+    /// <summary>For what PRINT says in databases with the dialect of SQL Server, and RAISE NOTICE in those with that of PostgreSQL.</summary>
     public event EventHandler<DnpDbInfoMessageEventArgs>? InfoMessage;
     internal void Tell(string message) => InfoMessage?.Invoke(this, new DnpDbInfoMessageEventArgs(message));
 

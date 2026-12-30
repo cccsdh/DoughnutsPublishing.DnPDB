@@ -53,7 +53,12 @@ public sealed class DnpDbCommand : DbCommand
         if (!session.Dialect.TSql && !session.Dialect.Postgres && (CommandType != CommandType.Text || Parameters.HasOutput)) throw new NotSupportedException("Only databases with the dialect of SQL Server or PostgreSQL have procedures and output parameters.");
         var text = CommandType == CommandType.StoredProcedure ? Call(session.Dialect) : CommandText;
         try { return Database.ScriptFor(text, session.Strict, session.Dialect); }
-        catch (DnpDbException ex) { throw ex.Locate(text); }
+        catch (DnpDbException ex)
+        {
+            // There, any error ends the transaction
+            if (session.Dialect.Postgres && session is { InTransaction: true, Broken: false }) session.Fail();
+            throw ex.Locate(text);
+        }
     }
 
     private const string Returned = "RETURN_VALUE";

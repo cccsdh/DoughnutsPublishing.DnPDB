@@ -58,7 +58,7 @@ internal sealed partial class Session
         finally { _messages.Clear(); }
     }
 
-    private void Fail()
+    public void Fail()
     {
         if (_implicit) Rollback();
         else if (_tx != null) Doomed = true;
