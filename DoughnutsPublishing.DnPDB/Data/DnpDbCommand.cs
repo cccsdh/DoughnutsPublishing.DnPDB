@@ -50,7 +50,7 @@ public sealed class DnpDbCommand : DbCommand
     {
         if (string.IsNullOrWhiteSpace(CommandText)) throw new InvalidOperationException("The command has no text.");
         var session = (Connection ?? throw new InvalidOperationException("The command has no connection.")).Require();
-        if (!session.Dialect.TSql && (CommandType != CommandType.Text || Parameters.HasOutput)) throw new NotSupportedException("Only databases with the dialect of SQL Server have procedures and output parameters.");
+        if (!session.Dialect.TSql && !session.Dialect.Postgres && (CommandType != CommandType.Text || Parameters.HasOutput)) throw new NotSupportedException("Only databases with the dialect of SQL Server or PostgreSQL have procedures and output parameters.");
         var text = CommandType == CommandType.StoredProcedure ? Call(session.Dialect) : CommandText;
         try { return Database.ScriptFor(text, session.Strict, session.Dialect); }
         catch (DnpDbException ex) { throw ex.Locate(text); }
@@ -61,6 +61,7 @@ public sealed class DnpDbCommand : DbCommand
     // EXEC @RETURN_VALUE = [dbo].[p] @a = @a, @b = @b OUTPUT
     private string Call(Dialect dialect)
     {
+        if (dialect.Postgres) return CallPg();
         var name = Parser.TryName(CommandText.Trim(), dialect) ?? throw Err.Syntax($"'{CommandText}' is not the name of a procedure.", 0);
         var text = new System.Text.StringBuilder("EXEC ");
         var arguments = new List<string>();
@@ -75,6 +76,39 @@ public sealed class DnpDbCommand : DbCommand
         if (name.Schema != null) text.Append('[').Append(name.Schema.Replace("]", "]]")).Append("].");
         text.Append('[').Append(name.Name.Replace("]", "]]")).Append("] ");
         return text.AppendJoin(", ", arguments).ToString();
+    }
+
+    // CALL p($1, "b" => @b, "c" => NULL), as Npgsql writes it. The name stands as it is written.
+    private string CallPg()
+    {
+        if (Parser.TryName(CommandText.Trim(), Dialect.PostgreSql) == null) throw Err.Syntax($"'{CommandText}' is not the name of a procedure.", 0);
+        var arguments = new List<string>();
+        for (var i = 0; i < Parameters.Count; i++)
+        {
+            var p = (DnpDbParameter)Parameters[i];
+            if (p.Direction == ParameterDirection.ReturnValue) continue;
+            if (p.PlainName.Any(c => !char.IsLetterOrDigit(c) && c != '_')) throw new ArgumentException($"'{p.ParameterName}' cannot be the name of a parameter.");
+            var value = p.Direction == ParameterDirection.Output ? "NULL" : p.PlainName.Length == 0 ? $"${i + 1}" : "@" + p.PlainName;
+            arguments.Add(p.PlainName.Length == 0 ? value : $"\"{p.PlainName}\" => {value}");
+        }
+        return $"CALL {CommandText.Trim()}({string.Join(", ", arguments)})";
+    }
+
+    /// <summary>Gives output parameters the values of the first row: by the names of its columns, and for the others in their order.</summary>
+    internal void Take(SqlValue[] row, Col[] cols)
+    {
+        if (!Parameters.HasOutput) return;
+        var left = Enumerable.Range(0, cols.Length).Where(i => !cols[i].Hidden).ToList();
+        var open = new List<DnpDbParameter>();
+        foreach (DnpDbParameter p in Parameters)
+        {
+            if (p.Direction == ParameterDirection.Input) continue;
+            var at = p.PlainName.Length == 0 ? -1 : left.FindIndex(i => cols[i].Name == p.PlainName);
+            if (at < 0) { open.Add(p); continue; }
+            p.Value = Clr.ToObject(row[left[at]], cols[left[at]].Type);
+            left.RemoveAt(at);
+        }
+        foreach (var (p, i) in open.Zip(left)) p.Value = Clr.ToObject(row[i], cols[i].Type);
     }
 
     private int Find(string name) => Parameters.IndexOf(name) is >= 0 and var i ? i : name == Returned ? Parameters.IndexOfReturnValue() : -1;

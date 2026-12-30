@@ -302,6 +302,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
             case ForeignSpec f:
             {
                 var columns = Columns(t, f.Columns);
+                if (IsPg && temporary != null && Find<TableDef>(f.Target) == null && f.Target.Name != t.Name) throw Err.Make("42P16", "A temporary table can only refer to temporary tables.");
                 var target = Find<TableDef>(f.Target) is { } found ? found.Id == t.Id ? t : found : throw Binder.NoTable(Catalog, f.Target);
                 var targets = f.TargetColumns != null ? Columns(target, f.TargetColumns) : target.PrimaryKey?.Columns ?? throw Err.Make(IsPg ? "42704" : "42830", $"Table {target.Name} has no primary key to refer to.");
                 if (targets.Length != columns.Length) throw Err.Make("42830", "The foreign key and what it refers to differ in length.");
@@ -435,14 +436,14 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
 
     private void CheckForeign(TableDef t) => new Writer(At(_root)).CheckAll(t, t.Foreign[^1]);
 
-    private Ctx At(Root root) => new() { Root = root, Session = c.Session, Params = [], Rows = [], Cache = [], Now = c.Now, Cancel = c.Cancel };
+    private Ctx At(Root root) => new() { Root = root.Whole, Session = c.Session, Params = [], Rows = [], Cache = [], Now = c.Now, Cancel = c.Cancel };
 
     private void CheckNulls(TableDef old, TableDef def)
     {
         var cursor = _root.Table(old.Id).Rows.First();
         while (cursor.Next())
             for (var i = 0; i < def.Columns.Length; i++)
-                if (!def.Columns[i].Nullable && cursor.Value[i].IsNull) throw Err.Make("23502", $"Column \"{def.Columns[i].Name}\" of table \"{def.Name}\" holds NULL.");
+                if (!def.Columns[i].Nullable && cursor.Value[i].IsNull) throw Err.Make("23502", $"Column \"{def.Columns[i].Name}\" of table \"{def.Name}\" holds NULL.").For(def, null, def.Columns[i].Name);
     }
 
     private void CheckRows(TableDef t)

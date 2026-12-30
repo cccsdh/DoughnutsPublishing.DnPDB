@@ -74,7 +74,7 @@ internal sealed record Cte_(string Name, Op? Plan, Col[] Cols, int Cache, int Ma
 /// <summary>Resolves names and types of one statement, and makes the plan.</summary>
 internal sealed partial class Binder(Root root, string schema, SqlType[] parameters, bool strict)
 {
-    private readonly Dialect _dialect = root.Catalog.Dialect;
+    private readonly Dialect _dialect = (root = root.Whole).Catalog.Dialect;
     // The sequences that the row being bound has taken a number from already
     private HashSet<(string, string)> _taken = [];
     private int _slots, _caches;
@@ -135,7 +135,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             {
                 var bound = Settled(Query(q, outer, ctes));
                 // A whole row reaches the client as text
-                return _depth == 1 && Array.Exists(bound.Cols, c => c.Type.Variant == Variant.Row) ? Shape(bound, Array.ConvertAll(bound.Cols, c => c.Type.Variant == Variant.Row ? c with { Type = SqlType.Clob } : c)) : bound;
+                return _depth == 1 && Names == null && Array.Exists(bound.Cols, c => c.Type.Variant == Variant.Row) ? Shape(bound, Array.ConvertAll(bound.Cols, c => c.Type.Variant == Variant.Row ? c with { Type = SqlType.Clob } : c)) : bound;
             }
             finally { _keepsUnknown = false; _depth--; }
         }
@@ -245,6 +245,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         var width = rows[0].Count;
         if (rows.Exists(r => r.Count != width)) throw Err.Make("42826", "The rows of VALUES do not have the same length.");
         var scope = new Scope(outer, ctes) { Place = "VALUES" };
+        if (_dialect.Postgres) { rows = rows.ConvertAll(r => Spread(r, scope)); width = rows[0].Count; if (rows.Exists(r => r.Count != width)) throw Err.Make("42601", "The rows of VALUES do not have the same length."); }
         var bound = rows.ConvertAll(r => { _taken = []; return r.Select(e => Bind(e, scope)).ToArray(); });
         var cols = new Col[width];
         for (var i = 0; i < width; i++)
@@ -314,7 +315,10 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         var identify = _identify;
         _identify = false;
         var from = new List<From>();
+        // A view of a view
+        if (identify && s.From is [NamedTable { Name: var below }] && ViewOf(below) != null) _targetRef = s.From[0];
         foreach (var t in s.From) from.Add(BindFrom(t, outer, ctes, from));
+        if (identify) _targetRef = null;
         var scope = new Scope(outer, ctes)
         {
             Sources = [.. from.SelectMany(f => f.Sources)], Merged = [.. from.SelectMany(f => f.Merged)], NamedWindows = s.Windows, Place = "WHERE"
@@ -413,6 +417,11 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         _taken = [];
         foreach (var item in list)
         {
+            if (_dialect.Postgres && (item.Star ? item.Qualifier is [var name1] && Names != null && !scope.Sources.Exists(f => f.Alias == name1) ? Several(new ColumnExpr([name1]) { Star = true, Pos = item.Pos }, scope) : null : Several(item.E!, scope)) is { } several)
+            {
+                foreach (var (name, value) in several) { items.Add(value); cols.Add(new Col(name, value.Type)); }
+                continue;
+            }
             if (!item.Star)
             {
                 var x = Bind(item.E!, scope);
@@ -548,6 +557,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 return new From(new LeafRel(slot, null, op), [new Source(alias, null, slot, Rename(w.Cols, n.Columns, alias))], []);
             }
         }
+        if (Transition(n) is { } changed) return changed;
         if (Find<TableDef>(n.Name) is { } t)
         {
             var source = new Source(alias, n.Alias == null ? t.Schema : null, slot, Rename(ColsOf(t), n.Columns, alias)) { Table = t };
@@ -579,6 +589,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         _views.AddRange(caller._views);
         var b = Query(q, null, null);
         (caller._slots, caller._caches) = (_slots, _caches);
+        caller.Calls |= Calls;
+        caller.Writes |= Writes;
         foreach (var (k, v) in Sizes) caller.Sizes[k] = v;
         return b;
     }

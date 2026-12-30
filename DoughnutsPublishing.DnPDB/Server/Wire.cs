@@ -116,6 +116,11 @@ internal static class Wire
         w.Write(position);
         w.Write((ex as DnpDbException)?.Number ?? 0);
         w.Write(ex is not DnpDbException { EndsBatch: false });
+        w.Write((ex as DnpDbException)?.Detail ?? "");
+        w.Write((ex as DnpDbException)?.Hint ?? "");
+        var about = (ex as DnpDbException)?.About;
+        w.Write(about != null);
+        if (about != null) foreach (var s in new[] { about.Schema, about.Table, about.Column, about.Constraint }) w.Write(s ?? "");
         // So that the client can throw the same as without a server
         w.Write((byte)(ex switch { InvalidOperationException => 1, NotSupportedException => 2, ArgumentException => 3, _ => 0 }));
     }
@@ -123,13 +128,17 @@ internal static class Wire
     public static Exception ReadError(this BinaryReader r)
     {
         var (state, message, position, number, ends) = (r.ReadString(), r.ReadString(), r.ReadInt32(), r.ReadInt32(), r.ReadBoolean());
+        var (detail, hint) = (r.ReadString(), r.ReadString());
+        var about = r.ReadBoolean() ? new ErrorObject(Text(), Text(), Text(), Text()) : null;
         return r.ReadByte() switch
         {
             1 => new InvalidOperationException(message),
             2 => new NotSupportedException(message),
             3 => new ArgumentException(message),
-            _ => DnpDbException.Remote(state, message, position, number, ends)
+            _ => DnpDbException.Remote(state, message, position, number, ends, detail.Length > 0 ? detail : null, hint.Length > 0 ? hint : null).For(about)
         };
+
+        string? Text() => r.ReadString() is { Length: > 0 } s ? s : null;
     }
 
     // ---- Password. It is never sent: each side proves to the other that it knows it.

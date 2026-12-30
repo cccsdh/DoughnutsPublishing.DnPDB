@@ -365,7 +365,7 @@ internal sealed partial class Parser
     {
         var first = q.Body;
         while (first is SetBody s) first = s.L;
-        return first is SelectBody { Into: { } name } ? new CreateTableStatement(name, [], [], false) { As = q, WithData = true } : new QueryStatement(q);
+        return first is SelectBody { Into: { } name } ? new CreateTableStatement(name.Schema == "pg_temp" ? name with { Schema = null } : name, [], [], false) { As = q, WithData = true, OwnSession = name.Schema == "pg_temp" } : new QueryStatement(q);
     }
 
     private OutputClause ParseOutput()

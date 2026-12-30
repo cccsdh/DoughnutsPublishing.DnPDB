@@ -177,9 +177,32 @@ internal sealed class Database(string name, Store? store, Root root)
         public override int GetHashCode() => HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(Statement), Types);
     }
 
-    public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict)
+    /// <summary>What a plan has to know of the types of parameters and variables.</summary>
+    public static string KeyOf(SqlType[] types)
     {
-        var key = new PlanKey(s, schema + (root.Temporary == null ? "\0" : "\u0001") + string.Create(types.Length, types, (span, t) => { for (var i = 0; i < span.Length; i++) span[i] = (char)('A' + (int)(t[i].Element ?? t[i]).Code + (t[i].Element == null ? 0 : 64) + ((int)t[i].Variant << 8)); }));
+        if (types.Length == 0) return "";
+        if (Array.TrueForAll(types, t => t is { Fields: null, Enum: null, Domain: null, Element: null or { Fields: null, Enum: null } }))
+            return string.Create(types.Length, types, (span, t) => { for (var i = 0; i < span.Length; i++) span[i] = (char)('A' + (int)(t[i].Element ?? t[i]).Code + (t[i].Element == null ? 0 : 64) + ((int)t[i].Variant << 8)); });
+        var key = new System.Text.StringBuilder();
+        foreach (var t in types) Add(t);
+        return key.ToString();
+
+        void Add(SqlType t)
+        {
+            key.Append((char)('A' + (int)t.Code + ((int)t.Variant << 8)));
+            if (t.Domain != null) key.Append('=').Append(t.Domain);
+            if (t.Enum is { } e) key.Append('=').Append(e.Schema).Append('.').Append(e.Name);
+            if (t.Element != null) { key.Append('['); Add(t.Element); }
+            if (t.Fields == null) return;
+            key.Append('(');
+            foreach (var f in t.Fields) { key.Append(f.Name).Append(':').Append(f.Type.Length).Append('.').Append(f.Type.Scale); Add(f.Type); }
+            key.Append(')');
+        }
+    }
+
+    public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict, string? typeKey = null)
+    {
+        var key = new PlanKey(s, schema + (root.Temporary == null ? "\0" : "\u0001") + (typeKey ?? KeyOf(types)));
         if (_plans.TryGetValue(key, out var known) && known.Fits(root)) return known;
         var plan = Plan.Make(s, root, schema, types, strict);
         if (_plans.Count > 2000) _plans.Clear();
@@ -199,6 +222,22 @@ internal sealed class Database(string name, Store? store, Root root)
         if (sql.Length > 100_000) return p;
         if (Dynamic.Count > 2000) Dynamic.Clear();
         return Dynamic[(sql, parameters)] = p;
+    }
+
+    private static readonly ConcurrentDictionary<string, Script> Executed = new();
+
+    /// <summary>What EXECUTE of PL/pgSQL runs. It sees no variables.</summary>
+    public static Script ExecutedFor(string sql)
+    {
+        if (Executed.TryGetValue(sql, out var known)) return known;
+        Script script;
+        try { script = Parser.Parse(sql, Dialect.PostgreSql, false); }
+        catch (DnpDbException ex) { throw Err.Make(ex.SqlState, ex.Locate(sql).Message); }
+        var names = new NameBlock(null, null);
+        script = script with { Statements = script.Statements.ConvertAll(s => s with { Names = names }) };
+        if (sql.Length > 100_000) return script;
+        if (Executed.Count > 2000) Executed.Clear();
+        return Executed[sql] = script;
     }
 
     private static readonly ConcurrentDictionary<(string, bool, Dialect), Script> Scripts = new();
@@ -225,6 +264,9 @@ internal sealed class Plan
     public Op[] First { get; private init; } = [];
     public int Slots { get; private init; }
     public int Caches { get; private init; }
+    /// <summary>Whether it calls functions that the database defines, and whether these can change data.</summary>
+    public bool Calls { get; private init; }
+    public bool Writes { get; private init; }
     private Catalog _catalog = null!;
     // For plans with temporary tables, which are only good for one session
     private Catalog? _temporary;
@@ -232,21 +274,21 @@ internal sealed class Plan
 
     public static Plan Make(Statement s, Root root, string schema, SqlType[] types, bool strict)
     {
-        var b = new Binder(root, schema, types, strict);
+        var b = new Binder(root, schema, types, strict) { Names = s.Names };
         try
         {
             if (s is QueryStatement q)
             {
                 var bound = b.Query(q.Query, null, null);
-                return new Plan { Query = bound.Op, Slot = bound.Slot, Cols = bound.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes] };
+                return new Plan { Query = bound.Op, Slot = bound.Slot, Cols = bound.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
             }
             var (change, _) = b.Change(s);
             if (change.Output is { Cols.Length: > 0 })
             {
                 var shown = b.Shown(change);
-                return new Plan { Query = shown.Op, Slot = shown.Slot, Cols = shown.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes] };
+                return new Plan { Query = shown.Op, Slot = shown.Slot, Cols = shown.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
             }
-            return new Plan { Change = change, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes] };
+            return new Plan { Change = change, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
         }
         catch (InsufficientExecutionStackException) { throw Err.Make("54001", "The statement is nested too deeply."); }
     }
@@ -377,6 +419,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     {
         TransactionCount = 0;
         Doomed = _implicit = false;
+        _cursors.Clear();
         _tx = null;
         Release();
     }
@@ -493,15 +536,30 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         }
         if (s.Writes || s.Temporary) return Write(s, values, types, deadline, cancel);
         var root = _temporary == null ? Current : Current.With(_temporary);
+        if (s is CallRoutineStatement or DoStatement) return CallsWriter(s, root, types) ? Write(s, values, types, deadline, cancel) : CallPg(s, Own(root), values, types, deadline, cancel);
         var plan = database.PlanFor(s, root, SearchPath, types, strict);
+        if (plan.Writes) return Write(s, values, types, deadline, cancel);
+        if (plan.Calls) root = Own(root);
         var context = Context(root, plan, values, deadline, cancel);
+        // What functions say has to come before the rows, and none may run once the statement is over
+        if (plan.Calls)
+        {
+            var rows = new List<SqlValue[]>();
+            using (var e = Rows(plan, context)) while (e.MoveNext()) rows.Add(e.Current);
+            return new StatementResult(-1, plan.Cols, rows.GetEnumerator());
+        }
         return new StatementResult(-1, plan.Cols, Rows(plan, context), d => context.Deadline = d, t => context.Cancel = t);
+
+        // Functions go back and forth between versions, which others must not see
+        static Root Own(Root root) => root.Fork(null).With(root.Temporary?.Fork(null));
     }
 
     private StatementResult Changed(Statement s, Root root, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel, Root? before = null)
     {
         var plan = database.PlanFor(s, root, SearchPath, types, strict);
         var c = Context(root, plan, values, deadline, cancel);
+        // Functions change data while the statement reads it
+        if (plan.Writes || Dialect.Postgres && plan.First.Length > 0) before = c.Before = root.Freeze();
         if (plan.First.Length > 0)
         {
             (c.Before, c.Late) = (before, []);
@@ -528,6 +586,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     private StatementResult Write(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
+        if (_tx is { ReadOnly: true }) throw Err.Make("25006", "The transaction is read only.");
         if (Doomed) throw Err.Make("25P02", "The transaction cannot be committed any more, and allows no changes. Roll it back.");
         if (s.Temporary) return WriteTemporary(s, values, types, deadline, cancel);
         if (!_locked)
@@ -546,6 +605,12 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
             if (_temporary != null) root = root.With(_temporary.Fork(null));
             StatementResult result;
             if (s is QueryStatement or ChangeStatement) result = Changed(s, root, values, types, deadline, cancel, _tx?.Work ?? database.Committed);
+            else if (s is CallRoutineStatement or DoStatement)
+            {
+                if (_tx == null) _committing = root;
+                try { result = CallPg(s, root, values, types, deadline, cancel); }
+                finally { _committing = null; }
+            }
             else
             {
                 var (changed, count) = new Ddl(Context(root, null, values, deadline, cancel, types)).Run(s);
@@ -553,13 +618,14 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 if (s is TruncateStatement) root.Truncated = true;
                 result = new StatementResult(s is CreateTableStatement { As: not null } ? count : -1);
             }
+            if (_tx == null && root.Temporary != null && Dialect.Postgres) EndTemporary(root);
             if (_tx == null) database.Commit(root, log);
             else
             {
                 _tx.Work = root.Temporary == null ? root : root.With(null);
                 _tx.Log = log;
             }
-            if (_temporary != null) _temporary = root.Temporary;
+            if (_temporary != null || Dialect.Postgres) _temporary = root.Temporary;
             return result;
         }
         catch (Exception ex)

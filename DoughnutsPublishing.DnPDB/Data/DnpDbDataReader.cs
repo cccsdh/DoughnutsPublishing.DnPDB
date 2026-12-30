@@ -23,7 +23,7 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
     // What follows in the same batch
     private Func<StatementResult?>? _more;
     private SqlValue[]? _row, _ahead;
-    private bool _peeked, _hasRows, _closed, _failed;
+    private bool _peeked, _hasRows, _closed, _failed, _took;
     private int _affected = -1;
 
     internal DnpDbDataReader(DnpDbCommand command, DnpDbConnection connection, Script script, SqlValue[] values, SqlType[] types, CommandBehavior behavior, int timeout,
@@ -79,6 +79,7 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
             if (!_behavior.HasFlag(CommandBehavior.SchemaOnly)) _ahead = result.Next();
             _peeked = true;
             _hasRows = _ahead != null;
+            if (_ahead != null && !_took && _script.Dialect.Postgres) { _command.Take(_ahead, result.Cols); _took = true; }
             return true;
         }
         catch (Exception ex) { throw Failed(ex); }

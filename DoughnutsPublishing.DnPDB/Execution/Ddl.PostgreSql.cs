@@ -8,8 +8,12 @@ internal sealed partial class Ddl
     // Gives the number of rows, or null for a statement that is like those of others
     private int? RunPg(Statement s)
     {
+        if (temporary == null && IsTemporary(s)) return RunTemporary(s);
         switch (s)
         {
+            case CreateRoutineStatement x: CreateRoutine(x); return 0;
+            case AlterRoutineStatement x: AlterRoutine(x); return 0;
+            case CreateTriggerStatement x: CreateTrigger(x); return 0;
             case CreateTableStatement x: return CreateTablePg(x);
             case CreateIndexStatement x: CreateIndexPg(x); return 0;
             case CreateSequenceStatement x: CreateSequencePg(x); return 0;
@@ -69,7 +73,7 @@ internal sealed partial class Ddl
 
     // ---- Types
 
-    private SqlType Known(SqlType t) => new Binder(_root, c.Session.SearchPath, [], false) { AlsoTypes = temporary == null ? null : c.Root.Catalog }.Known(t);
+    private SqlType Known(SqlType t) => new Binder(_root, c.Session.SearchPath, [], false).Known(t);
 
     private void FreeType(string schema, string name)
     {
@@ -212,7 +216,7 @@ internal sealed partial class Ddl
 
         void Like(ColumnSpec x)
         {
-            var from = Table(x.Like!);
+            var from = Find<TableDef>(x.Like!) ?? new Binder(c.Root, c.Session.SearchPath, [], false).Table(x.Like!);
             foreach (var o in from.Shown)
             {
                 columns.Add(new ColumnSpec(o.Name, o.Type with { Domain = o.Domain })
@@ -325,7 +329,7 @@ internal sealed partial class Ddl
                 continue;
             }
             NoSubquery(k.E.E);
-            parts.Add(k.E.E is FunctionExpr f && char.IsLetter(f.Name[0]) ? f.Called?.Name ?? f.Name.ToLowerInvariant() : "expr");
+            parts.Add(k.E.E is FunctionExpr f && (f.Called != null || char.IsLetter(f.Name[0])) ? f.Called?.Name ?? f.Name.ToLowerInvariant() : "expr");
             var known = HiddenColumn(t, k.E.Sql);
             if (known >= 0) { columns.Add(known); continue; }
             columns.Add(t.Columns.Length);
@@ -469,11 +473,13 @@ internal sealed partial class Ddl
                     var gone = t.Indexes.Where(i => Array.Exists(i.Columns, n => t.Columns[n].Hidden && Uses(t.Columns[n].Generated!, a.Name)) || i.Filter != null && Uses(i.Filter, a.Name)).Select(i => i.Name).ToList();
                     foreach (var name in gone) t = DropIndexPg(t, name);
                     DropOwned(t.Id, a.Name);
+                    t = DropFromTriggers(Catalog.Table(t.Id), a);
                 }
                 Drop(t, a);
                 return;
             }
             case RenameColumn a:
+                if (t.Find(a.To) < 0) t = RenameInTriggers(t, t.Columns[Column(t, a.From)].Name, a.To);
                 RenameInViews(t.Columns[Column(t, a.From)].Name, a.To, () => Rename(t, a));
                 foreach (var q in Catalog.Sequences.Where(q => q.Owner is { } o && o.Table == t.Id && o.Column == a.From).ToList()) _root = _root.WithCatalog(Catalog.With(q.Schema, q.Name, q with { Owner = (t.Id, a.To) }));
                 return;
@@ -572,6 +578,7 @@ internal sealed partial class Ddl
                 foreach (var v in Catalog.Views.Where(v => v.Schema == s.Name.Name).ToList()) MovePg(new MoveStatement("VIEW", new ObjectName(v.Schema, v.Name), s.To));
                 foreach (var x in Catalog.Enums.Where(x => x.Schema == s.Name.Name).ToList()) Retype(x, x with { Schema = s.To });
                 foreach (var x in Catalog.Domains.Where(x => x.Schema == s.Name.Name).ToList()) MoveDomain(x, x with { Schema = s.To });
+                foreach (var r in Catalog.AllRoutines.Where(r => r.Schema == s.Name.Name).ToList()) MoveRoutine("ROUTINE", new ObjectName(r.Schema, r.Name), [.. r.In(_root).InputTypes], s.To, null);
                 _root = _root.WithCatalog(Catalog.WithoutSchema(s.Name.Name));
                 return;
             case "INDEX":
@@ -621,6 +628,7 @@ internal sealed partial class Ddl
     private void MovePg(MoveStatement s)
     {
         var schema = SchemaOf(new ObjectName(s.Schema, ""));
+        if (s.Kind is "FUNCTION" or "PROCEDURE" or "ROUTINE") { MoveRoutine(s.Kind, s.Name, s.Types, schema, null); return; }
         if (s.Kind is "TYPE" or "DOMAIN")
         {
             if (FindType<EnumDef>(s.Name) is { } e) { FreeType(schema, e.Name); Retype(e, e with { Schema = schema }); }
@@ -683,6 +691,7 @@ internal sealed partial class Ddl
                     DropOwned(t.Id, null);
                 }
                 CheckViews(s.Cascade);
+                CheckRoutines(s.Cascade);
                 return;
             }
             case "VIEW":
@@ -726,12 +735,19 @@ internal sealed partial class Ddl
                 foreach (var n in names)
                 {
                     if (FindType<object>(n) is not { } type) { if (s.IfExists) continue; throw NoType(n); }
+                    foreach (var t in _root.Temporary?.Catalog.Tables.ToList() ?? [])
+                        foreach (var u in t.Columns.Where(y => type is EnumDef e ? Has(y.Type, e) : y.Domain == Key((DomainDef)type)))
+                        {
+                            if (!s.Cascade) throw Err.Make("2BP01", $"Column {u.Name} of the temporary table {t.Name} has this type.");
+                            Run(new AlterTableStatement(new ObjectName("pg_temp", t.Name), [new DropColumn(u.Name, true, true)]));
+                        }
                     var uses = Catalog.Tables.SelectMany(t => t.Columns.Where(x => type is EnumDef e ? Has(x.Type, e) : x.Domain == Key((DomainDef)type)).Select(x => (t.Id, x.Name))).ToList();
                     if (uses.Count > 0 && !s.Cascade) throw Err.Make("2BP01", $"Column {uses[0].Name} of table {Catalog.Table(uses[0].Id).Name} has the type {n}.");
                     foreach (var (id, column) in uses) AlterPg(Catalog.Table(id), new DropColumn(column, true, true));
                     if (type is EnumDef x) _root = _root.WithCatalog(Catalog.Without(x.Schema, Catalog.TypeName(x.Name)));
                     else if (type is DomainDef d) _root = _root.WithCatalog(Catalog.Without(d.Schema, Catalog.TypeName(d.Name)));
                 }
+                CheckRoutines(s.Cascade);
                 return;
             case "SCHEMA":
                 foreach (var n in names)
@@ -743,6 +759,7 @@ internal sealed partial class Ddl
                     if (inside.Count > 0 && !s.Cascade) throw Err.Make("2BP01", $"Schema {schema} is not empty. Add CASCADE to drop what is in it.");
                     foreach (var kind in new[] { "VIEW", "TABLE", "MATERIALIZED VIEW", "SEQUENCE", "TYPE" })
                         foreach (var name in Catalog.InSchema(schema).Where(o => o.Kind == kind).Select(o => o.Name).ToList()) DropPg(new DropStatement(kind, new ObjectName(schema, name), true, true));
+                    foreach (var r in Catalog.AllRoutines.Where(r => r.Schema == schema).ToList()) DropRoutine(new DropStatement("ROUTINE", new ObjectName(schema, r.Name), true, true) { Types = [.. r.In(_root).InputTypes] });
                     foreach (var o in Catalog.InSchema(schema).ToList()) _root = _root.WithCatalog(Catalog.Without(schema, o.Name));
                     _root = _root.WithCatalog(Catalog.WithoutSchema(schema));
                 }
@@ -762,6 +779,7 @@ internal sealed partial class Ddl
                 if (!s.Cascade) throw Err.Make("0A000", $"Table {child.Name} refers to {tables[i].Name} (foreign key {key.Name}). Truncate it too, or use CASCADE.");
                 tables.Add(child);
             }
+        foreach (var t in tables) Fire(t, TriggerTime.Before);
         foreach (var t in tables)
         {
             var identity = s.RestartIdentity && t.IdentityColumn >= 0 ? new SequenceState(t.Columns[t.IdentityColumn].Identity!.Start) : _root.Table(t.Id).Identity;
@@ -769,12 +787,17 @@ internal sealed partial class Ddl
             if (!s.RestartIdentity) continue;
             foreach (var q in Catalog.Sequences.Where(q => q.Owner is { } o && o.Table == t.Id).ToList()) _root = _root.WithCatalog(Catalog.With(q.Schema, q.Name, q with { State = new SequenceState(q.Start) }));
         }
+        foreach (var t in tables) Fire(t, TriggerTime.After);
+
+        // The functions work on the version as it is now
+        void Fire(TableDef t, TriggerTime time)
+        {
+            if (t.Triggers.Length == 0) return;
+            var at = At(temporary == null ? _root : c.Root.With(_root));
+            Firing.Truncate(at, t, time);
+            _root = temporary == null ? at.Root : at.Root.Temporary!;
+        }
     }
-
-    // ---- Functions and triggers come with their own part
-
-    private void RenameRoutine(RenameStatement s) => throw Err.Unsupported("RENAME of a " + s.Kind.ToLowerInvariant());
-    private void DropRoutine(DropStatement s) { if (!s.IfExists) throw Err.Make(s.Kind == "TRIGGER" ? "42704" : "42883", $"There is no {s.Kind.ToLowerInvariant()} {s.Name}."); }
 }
 
 /// <summary>The checks and the default of a domain, ready to run on a value.</summary>
@@ -799,6 +822,7 @@ internal sealed class DomainRules
     public static DomainRules Of(string key, Root root)
     {
         var dot = key.IndexOf('.');
+        root = root.Whole;
         return new DomainRules(root.Catalog.FindType(key[..dot], key[(dot + 1)..]) as DomainDef ?? throw Err.Make("42704", $"There is no domain {key}."), root);
     }
 
@@ -808,6 +832,6 @@ internal sealed class DomainRules
         if (_checks.Length == 0) return;
         var own = c.ForRules(_caches);
         own.Rows[0] = [v];
-        foreach (var (name, x) in _checks) if (x.Eval(own).IsFalse) throw Err.Make("23514", $"The value violates the constraint \"{name}\" of domain {_def.Name}.");
+        foreach (var (name, x) in _checks) if (x.Eval(own).IsFalse) throw Err.Make("23514", $"The value violates the constraint \"{name}\" of domain {_def.Name}.").For(new ErrorObject(_def.Schema, null, null, name));
     }
 }

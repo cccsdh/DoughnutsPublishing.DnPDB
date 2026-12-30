@@ -60,6 +60,9 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
     /// <summary>The whole-number primary key that serves as row id, or -1. Rows then need no separate primary key index.</summary>
     public int RowIdColumn { get; init; } = -1;
 
+    /// <summary>What COMMIT does to a temporary table: DELETE its rows, DROP it, or nothing.</summary>
+    public string? OnCommit { get; init; }
+
     public IndexDef? PrimaryKey => Array.Find(Indexes, i => i.Primary);
     public int IdentityColumn => Array.FindIndex(Columns, c => c.Identity != null);
     public Dialect Dialect { get; init; } = Dialect.Iso;
@@ -76,6 +79,9 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
     private TableRules? _rules;
     public TableRules Rules(Root root) => _rules ??= new TableRules(this, root);
 
+    private TriggerSet? _fires;
+    public TriggerSet Fires(Root root) => _fires ??= new TriggerSet(this, root);
+
     private Func<SqlValue[], bool>?[]? _filters;
     /// <summary>Tells whether a row meets the condition of an index; null for an index without one.</summary>
     public Func<SqlValue[], bool>? Filter(int index) => (_filters ??= Array.ConvertAll(Indexes, i => i.Filter == null ? null : TableRules.Test(this, i.Filter)))[index];
@@ -84,7 +90,7 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
     {
         (Id, Schema, Name, Columns) = (other.Id, other.Schema, other.Name, other.Columns);
         (Indexes, Checks, Foreign, RowIdColumn, Dialect) = (other.Indexes, other.Checks, other.Foreign, other.RowIdColumn, other.Dialect);
-        (Materialized, Triggers) = (other.Materialized, other.Triggers);
+        (Materialized, Triggers, OnCommit) = (other.Materialized, other.Triggers, other.OnCommit);
     }
 }
 
@@ -98,8 +104,40 @@ internal sealed record ViewDef(string Schema, string Name, string[]? Columns, st
     public Query Query(Dialect dialect) => _query is { } q && q.Sql == Sql ? q.Query : (_query = (Sql, Parser.ParseQuery(Sql, dialect))).Value.Query;
 }
 
-/// <summary>A trigger is kept as the statement that made it.</summary>
-internal sealed record TriggerDef(string Name, string Sql) { public bool Disabled { get; init; } }
+internal sealed record TriggerDef(string Name, TriggerTime Time, TriggerEvent Events, bool Row, string Schema, string Function)
+{
+    public string[] Arguments { get; init; } = [];
+    /// <summary>The columns of UPDATE OF.</summary>
+    public string[] Columns { get; init; } = [];
+    public string? When { get; init; }
+    /// <summary>The names under which the function reads all rows that changed.</summary>
+    public string? OldTable { get; init; }
+    public string? NewTable { get; init; }
+    public bool Constraint { get; init; }
+    public bool Deferrable { get; init; }
+    public bool Deferred { get; init; }
+    public bool Disabled { get; init; }
+}
+
+/// <summary>A function or procedure of PostgreSQL is kept as the statement that made it.</summary>
+internal sealed record RoutineDef(string Schema, string Name, string Sql)
+{
+    /// <summary>Where names without a schema in its head were looked for.</summary>
+    public string Path { get; init; } = "public";
+
+    private CreateRoutineStatement? _head;
+    public CreateRoutineStatement Head => _head ??= Parser.ParseRoutine(Sql, Dialect.PostgreSql);
+    private RoutineBody? _body;
+    public RoutineBody Body => _body ??= Parser.ParseBody(Head, Dialect.PostgreSql);
+    private Routine? _known;
+    /// <summary>With its types as the catalog knows them.</summary>
+    public Routine In(Root root) => _known is { } r && r.IsOf(root) ? r : _known = new Routine(this, root);
+
+    private RoutineDef(RoutineDef other) => (Schema, Name, Sql, Path) = (other.Schema, other.Name, other.Sql, other.Path);
+}
+
+/// <summary>All functions and procedures with one name.</summary>
+internal sealed record RoutineSet(string Schema, string Name, RoutineDef[] All);
 
 /// <summary>A type with fewer values than the one it is made of. In its checks, VALUE is the value.</summary>
 internal sealed record DomainDef(string Schema, string Name, SqlType Type, bool NotNull, string? Default, CheckDef[] Checks);
@@ -206,13 +244,20 @@ internal sealed class Catalog
     public IEnumerable<ViewDef> Views => _objects.Values.OfType<ViewDef>().OrderBy(v => (v.Schema, v.Name));
     public IEnumerable<SequenceDef> Sequences => _objects.Values.OfType<SequenceDef>().OrderBy(s => (s.Schema, s.Name));
 
+    /// <summary>Functions have names of their own as well.</summary>
+    public static string RoutineName(string name) => "\0f:" + name;
+    public RoutineDef[] Routines(string schema, string name) => HasRoutines ? (Find(schema, RoutineName(name)) as RoutineSet)?.All ?? [] : [];
+    private bool? _hasRoutines;
+    public bool HasRoutines => _hasRoutines ??= _objects.Values.Any(o => o is RoutineSet);
+    public IEnumerable<RoutineDef> AllRoutines => _objects.Values.OfType<RoutineSet>().OrderBy(r => (r.Schema, r.Name)).SelectMany(r => r.All);
+
     public IEnumerable<ProcedureDef> Procedures => _objects.Values.OfType<ProcedureDef>().OrderBy(p => (p.Schema, p.Name));
 
     /// <summary>Everything in a schema, with the kind that DROP knows it by.</summary>
     public IEnumerable<(string Kind, string Name)> InSchema(string schema) => _objects.Where(o => Dialect.Same(o.Key.Item1, schema)).Select(o => o.Value switch
     {
         TableDef t => (t.Materialized != null ? "MATERIALIZED VIEW" : "TABLE", o.Key.Item2), ViewDef => ("VIEW", o.Key.Item2), SequenceDef => ("SEQUENCE", o.Key.Item2),
-        EnumDef e => ("TYPE", e.Name), DomainDef d => ("TYPE", d.Name), _ => ("", o.Key.Item2)
+        EnumDef e => ("TYPE", e.Name), DomainDef d => ("TYPE", d.Name), RoutineSet r => ("ROUTINE", r.Name), _ => ("", o.Key.Item2)
     });
 
     private Dictionary<int, TableDef>? _byId;

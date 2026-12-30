@@ -69,7 +69,7 @@ internal sealed partial class Binder
     private X Marked(X x, bool always = false) => !x.Type.IsString && !(_dialect.TSql && x.Type.Code == SqlTypeCode.Uuid) || !always && x is XCol or XParam or XMarked or XCoalesce ? x
         : x is XConst c ? new XConst(c.Value.Marked(_dialect.Strings), c.Type) : new XMarked(x, _dialect.Strings);
 
-    private X Column(ColumnExpr e, Scope scope)
+    private X ColumnOf(ColumnExpr e, Scope scope)
     {
         for (var s = scope; s != null; s = s.Parent)
         {
@@ -95,6 +95,8 @@ internal sealed partial class Binder
             return found is XCol c ? Grouped(c, s, e.Pos) : throw Err.Unsupported("A merged column with GROUP BY", e.Pos);
         }
         if (_dialect.Postgres && e.Parts.Length == 1 && WholeRow(e.Name, scope) is { } row) return row;
+        // i.f is also f(i)
+        if (_dialect.Postgres && e.Parts.Length == 2 && root.Catalog.HasRoutines && WholeRow(e.Parts[0], scope) is { } whole && User(new FunctionExpr(e.Name.ToUpperInvariant(), []) { Called = new ObjectName(null, e.Name), Pos = e.Pos }, [whole]) is { Routine.Head.IsSet: false } call) return Value(call);
         if (_dialect.Postgres && e.Parts.Length > 1 && !InView(e.Parts[^2])) throw Err.Make("42P01", $"There is no {e.Parts[^2]} in FROM.", e.Pos);
         var known = new List<string>();
         for (var s = scope; s != null; s = s.Parent) known.AddRange(s.Sources.SelectMany(f => f.Cols.Select(c => c.Name)));
@@ -233,6 +235,8 @@ internal sealed partial class Binder
                 var q = Single(s.Query, scope, s.Pos);
                 return new XSubquery(SubqueryUse.Scalar, q.Op, q.Slot, NewCache(), [], default, q.Cols[0].Type);
             }
+            case FieldExpr f: return Field(Bind(f.E, scope), f.Name, "in parentheses", f.Pos);
+            case RowExpr r when _dialect.Postgres: return RowOf(r, scope);
             case RowExpr r: throw Err.Make("42601", "A row can only be compared with another row.", r.Pos);
             case CaseExpr c: return Perhaps(() => Case(c, scope));
             case CollateExpr c:
@@ -703,7 +707,7 @@ internal sealed partial class Binder
 
     // ---- Functions of rows
 
-    private X Function(FunctionExpr f, Scope scope)
+    private X FunctionOf(FunctionExpr f, Scope scope)
     {
         if (f.Name == "GROUPING") return GroupingOf(f, scope);
         if (f.Over != null) return Window(f, scope);

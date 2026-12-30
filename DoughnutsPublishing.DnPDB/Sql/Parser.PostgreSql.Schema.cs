@@ -37,7 +37,9 @@ internal sealed partial class Parser
             // There is one user, and nothing to tune
             case "GRANT" or "REVOKE" or "ANALYZE" or "ANALYSE" or "VACUUM" or "REINDEX" or "CLUSTER" or "CHECKPOINT" or "LOCK" or "REASSIGN" or "SECURITY" or "LOAD": return PgSkip();
             case "COMMENT" when IsAt(1, "ON"): return PgSkip();
-            case "DISCARD": _i++; _i++; return new SetStatement("DISCARD", null);
+            case "DISCARD": _i++; return new SetStatement("DISCARD", _tokens[_i++].Text);
+            case "DO": _i++; return PgDo(t.Start);
+            case "CALL": _i++; return PgCall();
             case "LISTEN" or "NOTIFY" or "UNLISTEN" or "PREPARE" or "EXECUTE" or "DEALLOCATE" or "DECLARE" or "FETCH" or "MOVE" or "CLOSE" or "IMPORT": throw Err.Unsupported(t.Text, t.Start);
         }
         return null;
@@ -70,7 +72,8 @@ internal sealed partial class Parser
     private Statement PgCreate(int position)
     {
         var replace = Try("OR", "REPLACE");
-        if (Is("FUNCTION") || Is("PROCEDURE") || Is("TRIGGER") || Is("CONSTRAINT") && IsAt(1, "TRIGGER")) throw Err.Unsupported("CREATE FUNCTION");
+        if (Is("FUNCTION") || Is("PROCEDURE")) return PgCreateRoutine(position, replace);
+        if (Is("TRIGGER") || Is("CONSTRAINT") && IsAt(1, "TRIGGER")) return PgCreateTrigger(position, replace);
         var own = PgTemporary();
         if (Is("VIEW") || Is("RECURSIVE")) return PgCreateView(position, replace, own);
         if (replace) throw Unexpected("VIEW, FUNCTION, PROCEDURE or TRIGGER");
@@ -462,8 +465,12 @@ internal sealed partial class Parser
             var name = QualifiedName("a function name");
             var types = IsSymbol("(") ? PgArgumentTypes() : null;
             if (Try("RENAME")) { Expect("TO"); return new RenameStatement(kind, name, Name()) { Types = types }; }
-            if (Is("SET") && IsAt(1, "SCHEMA")) throw Err.Unsupported("Moving a function", position);
-            return PgSkip();
+            if (Try("SET", "SCHEMA")) return new MoveStatement(kind, name, Name("a schema name")) { Types = types };
+            if (Is("OWNER") || Is("DEPENDS") || Is("NO")) return PgSkip();
+            if (!(Is("IMMUTABLE") || Is("STABLE") || Is("VOLATILE") || Is("STRICT") || Is("CALLED") || Is("RETURNS") || Is("LEAKPROOF") || Is("NOT") || Is("SECURITY") || Is("EXTERNAL") || Is("PARALLEL") || Is("COST") || Is("ROWS") || Is("SET") || Is("RESET"))) throw Unexpected("a change of the function");
+            var from = _i;
+            while (Current.Kind != TokenKind.End && !IsSymbol(";")) _i++;
+            return new AlterRoutineStatement(kind, name, types, Slice(from));
         }
         if (Try("TRIGGER"))
         {
@@ -672,17 +679,17 @@ internal sealed partial class Parser
             Expect("ON");
             return new DropStatement(kind, new ObjectName(null, trigger), exists, false) { On = QualifiedName("a table name") } is var drop ? drop with { Cascade = Cascade() } : drop;
         }
-        List<SqlType>? types = null;
-        var names = Separated(() =>
+        if (kind is "FUNCTION" or "PROCEDURE" or "ROUTINE" or "AGGREGATE")
         {
-            var name = QualifiedName();
-            if (kind is "FUNCTION" or "PROCEDURE" or "ROUTINE" or "AGGREGATE" && IsSymbol("(")) types = PgArgumentTypes();
-            return name;
-        });
+            var routines = Separated(() => (Name: QualifiedName(), Types: IsSymbol("(") ? PgArgumentTypes() : null));
+            var all = Cascade();
+            var drops = routines.ConvertAll<Statement>(r => new DropStatement(kind, r.Name, exists, all) { Types = r.Types });
+            return drops.Count == 1 ? drops[0] : new SeveralStatement(drops);
+        }
+        var names = Separated(() => QualifiedName());
         // EF Core's provider for DnPDB names the table, too
         if (kind == "INDEX" && Try("ON")) names[0] = names[0] with { Schema = QualifiedName("a table name").Schema ?? names[0].Schema };
-        if (types != null && names.Count > 1) throw Err.Unsupported("DROP with several functions", position);
-        return new DropStatement(kind, names[0], exists, Cascade()) { Also = names[1..], Types = types };
+        return new DropStatement(kind, names[0], exists, Cascade()) { Also = names[1..] };
     }
 
     // The types of (a integer, OUT b text, integer), without those that only go out

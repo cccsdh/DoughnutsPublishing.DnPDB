@@ -91,6 +91,7 @@ internal sealed partial class Binder
         if (PostgreSqlText.IsUnknown(l.Type)) l = ToPg(l, PostgreSqlText.IsUnknown(r.Type) ? SqlType.Clob : Open(r.Type));
         if (PostgreSqlText.IsUnknown(r.Type)) r = ToPg(r, Open(l.Type));
         SqlType a = l.Type, b = r.Type;
+        if (a.Variant == Variant.Row && b.Variant == Variant.Row) return a.Fields?.Length == b.Fields?.Length ? (l, r) : throw Err.Make("42804", "The rows have different numbers of columns.", position);
         if (a.IsNumber && b.IsNumber) return a.Variant == Variant.Money == (b.Variant == Variant.Money) ? (l, r) : throw No();
         if (a.IsString && b.IsString)
         {
@@ -341,8 +342,9 @@ internal sealed partial class Binder
             case ExistsExpr: return ("exists", 2);
             case AtZoneExpr: return ("timezone", 2);
             case SubqueryExpr { Query.Body: SelectBody { Items: [{ Star: false } item, ..] } }: return (item.Alias ?? NameOfPg(item.E!), 2);
+            case FunctionExpr { Called: { } called }: return (called.Name, 2);
             case FunctionExpr f when !char.IsLetter(f.Name[0]) && f.Name[0] != '_' || f.Name is "LIKE" or "ILIKE" or "SIMILAR": return ("?column?", 0);
-            case FunctionExpr f: return (f.Called?.Name ?? f.Name.ToLowerInvariant(), 2);
+            case FunctionExpr f: return (f.Name.ToLowerInvariant(), 2);
             default: return ("?column?", 0);
         }
     }
@@ -550,14 +552,16 @@ internal sealed partial class Binder
         Col[] cols;
         X[] args;
         RowsOf rows;
-        if (f.Call is FunctionExpr call && PostgreSqlRows.Is(call.Name)) (cols, args, rows) = PostgreSqlRows.Of(this, call, Array.ConvertAll([.. call.Args.Select(a => Bind(a, scope))], Trimmed), f.With);
+        var changes = false;
+        if (UserTable(f, scope) is { } own) (cols, args, rows, changes) = own;
+        else if (f.Call is FunctionExpr call && PostgreSqlRows.Is(call.Name)) (cols, args, rows) = PostgreSqlRows.Of(this, call, Array.ConvertAll([.. call.Args.Select(a => Bind(a, scope))], Trimmed), f.With);
         else
         {
             var x = Settled(Bind(f.Call!, scope));
             (cols, args, rows) = ([new Col(null!, x.Type)], [x], (_, v) => [[v[0]]]);
         }
         // A single column has the name of the function, or the alias
-        if (cols.Length == 1 && cols[0].Name == null) cols = [cols[0] with { Name = name }];
+        if (cols.Length == 1 && cols[0].Name == null!) cols = [cols[0] with { Name = name }];
         else cols = Array.ConvertAll(cols, c => c.Name == null ? c with { Name = f.Name } : c);
         if (f.Ordinality)
         {
@@ -573,7 +577,7 @@ internal sealed partial class Binder
         }
         var slot = NewSlot();
         var all = rows;
-        return new From(new LeafRel(slot, null, new Generator(slot, f.Name, args, (c, v) => all(c, v).Select(_dialect.Own))), [new Source(name, null, slot, cols) { Scalar = cols.Length == 1 }], []);
+        return new From(new LeafRel(slot, null, new Generator(slot, f.Name, args, (c, v) => all(c, v).Select(_dialect.Own), changes)), [new Source(name, null, slot, cols) { Scalar = cols.Length == 1 }], []);
     }
 
     // In SELECT, each row is repeated for what the function gives

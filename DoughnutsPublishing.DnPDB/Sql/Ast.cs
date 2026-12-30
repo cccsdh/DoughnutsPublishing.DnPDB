@@ -13,7 +13,14 @@ internal abstract record Expr
 
 internal sealed record LiteralExpr(SqlValue Value, SqlType Type) : Expr;
 internal sealed record ParamExpr(int Index) : Expr;
-internal sealed record ColumnExpr(string[] Parts) : Expr { public string Name => Parts[^1]; }
+internal sealed record ColumnExpr(string[] Parts) : Expr
+{
+    public string Name => Parts[^1];
+    /// <summary>Whether it was written with .*, and stands for all columns in a list of values.</summary>
+    public bool Star { get; init; }
+}
+/// <summary>(expression).name</summary>
+internal sealed record FieldExpr(Expr E, string Name) : Expr { public override IEnumerable<Expr> Kids => [E]; }
 internal sealed record DefaultExpr : Expr;
 internal sealed record NegateExpr(Expr E) : Expr { public override IEnumerable<Expr> Kids => [E]; }
 internal sealed record NotExpr(Expr E) : Expr { public override IEnumerable<Expr> Kids => [E]; }
@@ -168,6 +175,8 @@ internal abstract record Statement
     /// <summary>Whether it needs the write lock.</summary>
     public bool Writes { get; init; }
     public string Text { get; init; } = "";
+    /// <summary>The variables of the function it stands in.</summary>
+    public NameBlock? Names { get; init; }
     /// <summary>Whether it changes only temporary tables, which needs no lock.</summary>
     public bool Temporary { get; init; }
     /// <summary>Its line in the batch or procedure, counted from 1.</summary>
@@ -346,7 +355,11 @@ internal sealed record RenameStatement(string Kind, ObjectName Name, string To) 
     public List<SqlType>? Types { get; init; }
 }
 /// <summary>Without a schema, to that of the session.</summary>
-internal sealed record MoveStatement(string Kind, ObjectName Name, string? Schema) : Statement { public bool IfExists { get; init; } }
+internal sealed record MoveStatement(string Kind, ObjectName Name, string? Schema) : Statement
+{
+    public bool IfExists { get; init; }
+    public List<SqlType>? Types { get; init; }
+}
 
 internal abstract record AlterAction;
 internal sealed record AddColumn(ColumnSpec Column, bool IfNotExists) : AlterAction;

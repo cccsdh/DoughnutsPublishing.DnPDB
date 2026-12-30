@@ -456,7 +456,7 @@ internal static class PostgreSqlText
         if (IsUnknown(a)) return b;
         if (IsUnknown(b)) return a;
         if (a.Variant == Variant.Row || b.Variant == Variant.Row) return null;
-        if (a.Code == SqlTypeCode.Enum || b.Code == SqlTypeCode.Enum) return a.Code == b.Code && a.Enum == b.Enum && a.Variant == b.Variant ? a : a.Enum == null && b.Enum == null && (a.IsInteger || b.IsInteger) ? SqlType.BigInt : null;
+        if (a.Code == SqlTypeCode.Enum || b.Code == SqlTypeCode.Enum) return a.Code == b.Code && a.Enum == b.Enum && a.Variant == b.Variant ? a : a.Enum == null && b.Enum == null && (a.IsInteger || b.IsInteger || a.Code == b.Code) ? SqlType.BigInt : null;
         if (a.IsNumber && b.IsNumber)
         {
             var wider = Rank(a) >= Rank(b) ? a : b;

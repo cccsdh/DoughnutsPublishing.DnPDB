@@ -27,16 +27,27 @@ public sealed class DnpDbException : DbException
     /// <summary>Where a batch or procedure failed.</summary>
     internal int Line { get; private set; }
     internal string? Procedure { get; private set; }
+    /// <summary>What RAISE of PostgreSQL gives as DETAIL and HINT.</summary>
+    public string? Detail { get; internal init; }
+    public string? Hint { get; internal init; }
+    internal ErrorObject? About { get; private set; }
+    /// <summary>The schema, table, column and constraint of an error that is about one, such as a duplicate key.</summary>
+    public string? SchemaName => About?.Schema;
+    public string? TableName => About?.Table;
+    public string? ColumnName => About?.Column;
+    public string? ConstraintName => About?.Constraint;
+    internal DnpDbException For(ErrorObject? about) { About = about; return this; }
+    internal DnpDbException For(TableDef t, string? constraint = null, string? column = null) => For(new ErrorObject(t.Schema, t.Name, column, constraint));
     /// <summary>In which level of procedures a statement could not be compiled, because TRY at the same level does not catch that.</summary>
     internal int Depth { get; set; } = -1;
 
     internal static DnpDbException Raised(int number, string message, int severity, int condition, bool goesOn) => new("42000", message) { _number = number, Severity = severity, Condition = condition, IsRaised = goesOn };
     internal DnpDbException As(int number) { _number = number; return this; }
     internal DnpDbException With(string message) => Copy(message, false);
-    internal static DnpDbException Remote(string state, string message, int position, int number, bool ends) => new(state, message, position) { _number = number, EndsBatch = ends };
+    internal static DnpDbException Remote(string state, string message, int position, int number, bool ends, string? detail = null, string? hint = null) => new(state, message, position) { _number = number, EndsBatch = ends, Detail = detail, Hint = hint };
     /// <summary>For THROW, which ends the batch whatever the error did.</summary>
     internal DnpDbException Again() => Copy(Message, false);
-    private DnpDbException Copy(string message, bool raised) => new(SqlState, message, -1, this) { _number = Number, Severity = Severity, Condition = Condition, Line = Line, Procedure = Procedure, IsRaised = raised, EndsBatch = true };
+    private DnpDbException Copy(string message, bool raised) => new(SqlState, message, -1, this) { _number = Number, Severity = Severity, Condition = Condition, Line = Line, Procedure = Procedure, IsRaised = raised, EndsBatch = true, About = About };
     /// <summary>Remembers the line. In a procedure or a string the position is not one of the command.</summary>
     internal void Locate(int line, string? procedure, bool inside)
     {
@@ -59,6 +70,9 @@ public sealed class DnpDbException : DbException
         var before = sql.AsSpan(0, Position);
         var line = before.Count('\n') + 1;
         var column = Position - before.LastIndexOf('\n');
-        return new DnpDbException(SqlState, $"{Message} (line {line}, column {column})", Position, this) { _located = true, _number = _number, Severity = Severity, Condition = Condition, IsRaised = IsRaised, EndsBatch = EndsBatch, Line = Line, Procedure = Procedure };
+        return new DnpDbException(SqlState, $"{Message} (line {line}, column {column})", Position, this) { _located = true, Detail = Detail, Hint = Hint, _number = _number, Severity = Severity, Condition = Condition, IsRaised = IsRaised, EndsBatch = EndsBatch, Line = Line, Procedure = Procedure, About = About };
     }
 }
+
+/// <summary>What an error is about.</summary>
+internal sealed record ErrorObject(string? Schema, string? Table, string? Column, string? Constraint);

@@ -25,6 +25,11 @@ internal sealed partial class Binder
             case MergeStatement m: return Merge(m, ctes);
         }
         var (name, alias, where) = s is UpdateStatement u ? (u.Table, u.Alias, u.Where) : ((DeleteStatement)s).Table is var n ? (n, ((DeleteStatement)s).Alias, ((DeleteStatement)s).Where) : default;
+        var view = ViewOf(name);
+        var change = s is UpdateStatement ? TriggerEvent.Update : TriggerEvent.Delete;
+        if (view != null && IsInstead(view, change)) return Instead(s, view, change, alias, where, name, ctes);
+        var written = view == null ? null : Written(view, s.Pos);
+        if (written != null) foreach (var a in (s as UpdateStatement)?.Set ?? []) foreach (var column in a.Columns) OriginOf(written, column, a.Pos);
         _targetRef = new NamedTable(name, alias, null) { Pos = s.Pos };
         var bound = new List<From> { BindFrom(_targetRef, null, ctes, []) };
         _targetRef = null;
@@ -39,21 +44,22 @@ internal sealed partial class Binder
         var table = target.Table ?? Table(new ObjectName(origin.Schema, origin.Table), s.Pos);
         scope.Place = "SET";
         var set = s is UpdateStatement update ? Assignments(table, update.Set, scope, target) : null;
-        return (new RowsPlan(table, op, target.Slot, target.Table == null, set) { Output = Returning(s, table, scope.Sources.FindAll(x => x != target)) }, table);
+        return (new RowsPlan(table, op, target.Slot, target.Table == null, set) { Output = Returning(s, table, scope.Sources.FindAll(x => x != target), written) }, table);
     }
 
     // The new row under the name of the table, or the deleted one; the others of FROM; and both rows as old and new
-    private OutputPlan? Returning(ChangeStatement s, TableDef t, List<Source> others)
+    private OutputPlan? Returning(ChangeStatement s, TableDef t, List<Source> others, WrittenView? view = null)
     {
         if (s.Output == null) return null;
         int made = NewSlot(), old = NewSlot(), action = NewSlot(), current = NewSlot();
         var alias = s switch { UpdateStatement u => u.Alias, DeleteStatement d => d.Alias, MergeStatement m => m.Alias, _ => s.As };
-        var target = new Source(alias ?? t.Name, alias == null ? t.Schema : null, current, ColsOf(t)) { Table = t };
+        var shown = view?.Cols ?? ColsOf(t);
+        var target = new Source(alias ?? view?.Def.Name ?? t.Name, alias == null ? view?.Def.Schema ?? t.Schema : null, current, shown) { Table = view == null ? t : null };
         List<Source> sources = s is MergeStatement ? [.. others, target] : [target, .. others];
         foreach (var (name, slot) in new[] { ("old", old), ("new", made) })
         {
             if (sources.Exists(x => Same(x.Alias, name))) continue;
-            var row = new Source(name, null, slot, Array.ConvertAll(ColsOf(t), c => c with { Nullable = true }));
+            var row = new Source(name, null, slot, Array.ConvertAll(shown, c => c with { Nullable = true }));
             foreach (var c in row.Cols) row.Hidden.Add(c.Name);
             sources.Add(row);
         }
@@ -61,10 +67,10 @@ internal sealed partial class Binder
         var (items, cols) = Items(s.Output.Items, new Scope(null, null) { Sources = sources, Place = "RETURNING" });
         MergeAction = null;
         cols = Array.ConvertAll(cols, c => PostgreSqlText.IsUnknown(c.Type) ? c with { Type = SqlType.Clob } : c);
-        return new OutputPlan(made, old, action, [.. items], cols, null, null, []) { Current = current };
+        return new OutputPlan(made, old, action, [.. items], cols, null, null, []) { Current = current, View = view?.Steps };
     }
 
-    private ChangePlan Upsert(InsertStatement s, TableDef t, Op source, int slot, int[] columns)
+    private ChangePlan Upsert(InsertStatement s, TableDef t, Op source, int slot, int[] columns, WrittenView? view = null)
     {
         var conflict = s.Conflict!;
         int[]? indexes = null;
@@ -75,7 +81,8 @@ internal sealed partial class Binder
         }
         else if (conflict.Keys is { } keys)
         {
-            var wanted = keys.Select((k, i) => k is ColumnExpr c ? ColumnOf(t, c.Name, conflict.Pos) : Ddl.HiddenColumn(t, conflict.Texts[i])).ToHashSet();
+            if (Names is { ColumnsWin: false } && keys.Find(k => k is ColumnExpr c && Names.Find(c.Name) >= 0) is ColumnExpr both) throw Err.Make("42702", $"{both.Name} could be a variable of the function or a column. Use ON CONFLICT ON CONSTRAINT, or #variable_conflict use_column.", conflict.Pos);
+            var wanted = keys.Select((k, i) => k is ColumnExpr c ? view != null ? OriginOf(view, c.Name, conflict.Pos) : ColumnOf(t, c.Name, conflict.Pos) : Ddl.HiddenColumn(t, conflict.Texts[i])).ToHashSet();
             indexes = [.. Enumerable.Range(0, t.Indexes.Length).Where(i => t.Indexes[i].Unique && wanted.SetEquals(t.Indexes[i].Columns) && (t.Indexes[i].Filter == null || conflict.KeysWhere != null))];
             if (indexes.Length == 0) throw Err.Make("42P10", "There is no unique constraint or index on just these columns.", conflict.Pos);
         }
@@ -84,14 +91,16 @@ internal sealed partial class Binder
         X? where = null;
         if (conflict.Set != null)
         {
+            var shown = view?.Cols ?? ColsOf(t);
             var scope = new Scope(null, null)
             {
-                Sources = [new Source(s.As ?? t.Name, s.As == null ? t.Schema : null, existing, ColsOf(t)) { Table = t }, new Source("excluded", null, proposed, ColsOf(t))], Place = "SET"
+                Sources = [new Source(s.As ?? view?.Def.Name ?? t.Name, s.As == null ? view?.Def.Schema ?? t.Schema : null, existing, shown) { Table = view == null ? t : null }, new Source("excluded", null, proposed, shown)], Place = "SET"
             };
+            if (view != null) foreach (var a in conflict.Set) foreach (var column in a.Columns) OriginOf(view, column, a.Pos);
             set = Assignments(t, conflict.Set, scope, scope.Sources[0]);
             if (conflict.Where != null) where = Condition(conflict.Where, scope, "WHERE");
         }
-        return new UpsertPlan(t, source, slot, columns, s.OverridingSystem == false, indexes, set, where, existing, proposed) { Output = Returning(s, t, []) };
+        return new UpsertPlan(t, source, slot, columns, s.OverridingSystem == false, indexes, set, where, existing, proposed) { Output = Returning(s, t, [], view), View = view?.Steps };
     }
 
 

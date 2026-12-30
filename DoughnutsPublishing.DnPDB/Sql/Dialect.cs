@@ -114,6 +114,7 @@ namespace DoughnutsPublishing.DnPDB.Engine
 
         public SqlValue String(string text) => SqlValue.Str(text).Marked(Strings);
 
+        public SqlValue Own(in SqlValue v) => MarksStrings ? v.Marked(Strings) : v;
         /// <summary>Marks the strings of a row that comes from a file, so that they compare as the dialect wants.</summary>
         public SqlValue[] Own(SqlValue[] row)
         {

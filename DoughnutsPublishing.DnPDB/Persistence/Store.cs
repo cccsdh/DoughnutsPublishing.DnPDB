@@ -673,6 +673,7 @@ internal sealed class Store : IDisposable
         });
         if (more) Many(w, [.. catalog.Procedures], p => { w.Write(p.Schema); w.Write(p.Name); w.Write(p.Sql); });
         if (!pg) return;
+        Many(w, [.. catalog.AllRoutines], p => { w.Write(p.Schema); w.Write(p.Name); w.Write(p.Sql); w.Write(p.Path); });
         Many(w, [.. catalog.Enums], e => WriteEnum(w, e));
         Many(w, [.. catalog.Domains], d =>
         {
@@ -685,8 +686,26 @@ internal sealed class Store : IDisposable
         });
     }
 
-    private static void WriteTriggers(BinaryWriter w, TriggerDef[] triggers) => Many(w, triggers, g => { w.Write(g.Name); w.Write(g.Sql); w.Write(g.Disabled); });
-    private static TriggerDef[] ReadTriggers(BinaryReader r) => Many(r, () => new TriggerDef(r.ReadString(), r.ReadString()) { Disabled = r.ReadBoolean() });
+    private static void WriteTriggers(BinaryWriter w, TriggerDef[] triggers) => Many(w, triggers, g =>
+    {
+        foreach (var s in new[] { g.Name, g.Schema, g.Function }) w.Write(s);
+        w.Write((byte)g.Time);
+        w.Write((byte)g.Events);
+        foreach (var b in new[] { g.Row, g.Constraint, g.Deferrable, g.Deferred, g.Disabled }) w.Write(b);
+        Many(w, g.Arguments, w.Write);
+        Many(w, g.Columns, w.Write);
+        foreach (var s in new[] { g.When, g.OldTable, g.NewTable }) Text(w, s);
+    });
+    private static TriggerDef[] ReadTriggers(BinaryReader r) => Many(r, () =>
+    {
+        var (name, schema, function) = (r.ReadString(), r.ReadString(), r.ReadString());
+        var (time, events) = ((TriggerTime)r.ReadByte(), (TriggerEvent)r.ReadByte());
+        return new TriggerDef(name, time, events, r.ReadBoolean(), schema, function)
+        {
+            Constraint = r.ReadBoolean(), Deferrable = r.ReadBoolean(), Deferred = r.ReadBoolean(), Disabled = r.ReadBoolean(),
+            Arguments = Many(r, r.ReadString), Columns = Many(r, r.ReadString), When = Text(r), OldTable = Text(r), NewTable = Text(r)
+        };
+    });
 
     private static Root ReadRoot(BinaryReader r, Dialect dialect)
     {
@@ -725,6 +744,8 @@ internal sealed class Store : IDisposable
         if (more) foreach (var p in Many(r, () => new ProcedureDef(r.ReadString(), r.ReadString(), r.ReadString()))) catalog = catalog.With(p.Schema, p.Name, p);
         if (pg)
         {
+            foreach (var set in Many(r, () => new RoutineDef(r.ReadString(), r.ReadString(), r.ReadString()) { Path = r.ReadString() }).GroupBy(p => (p.Schema, p.Name)))
+                catalog = catalog.With(set.Key.Schema, Catalog.RoutineName(set.Key.Name), new RoutineSet(set.Key.Schema, set.Key.Name, [.. set]));
             foreach (var e in Many(r, () => ReadEnum(r))) catalog = catalog.With(e.Schema, Catalog.TypeName(e.Name), e);
             foreach (var d in Many(r, () => new DomainDef(r.ReadString(), r.ReadString(), ReadType(r), r.ReadBoolean(), Text(r), Many(r, () => new CheckDef(r.ReadString(), r.ReadString())))))
                 catalog = catalog.With(d.Schema, Catalog.TypeName(d.Name), d);

@@ -6,6 +6,7 @@ using NpgsqlTypes;
 internal sealed class PostgreSql(string connection, string database) : IDatabase
 {
     private NpgsqlConnection? _db;
+    private readonly List<string> _said = [];
 
     public void Reset()
     {
@@ -22,12 +23,15 @@ internal sealed class PostgreSql(string connection, string database) : IDatabase
         }
         text.Database = database;
         _db = new NpgsqlConnection(text.ConnectionString);
+        // What RAISE says
+        _db.Notice += (_, e) => { if (e.Notice.Routine == "exec_stmt_raise") _said.Add("! " + e.Notice.MessageText); };
         _db.Open();
     }
 
     public string Run(string sql)
     {
         var (rows, any) = (new List<string>(), false);
+        _said.Clear();
         try
         {
             using var c = new NpgsqlCommand(sql, _db);
@@ -39,6 +43,8 @@ internal sealed class PostgreSql(string connection, string database) : IDatabase
             }
             while (r.NextResult());
             r.Close();
+            rows.AddRange(_said);
+            any |= _said.Count > 0;
             // The driver reads the types only once
             if (System.Text.RegularExpressions.Regex.IsMatch(sql, @"\b(TYPE|DOMAIN)\b")) _db!.ReloadTypes();
             return any ? rows.Count == 0 ? "rows" : "rows\n" + string.Join("\n", rows) : $"count {r.RecordsAffected}";

@@ -62,6 +62,9 @@ public class SqlScriptTests
 
     internal static string Run(DnpDbConnection db, string sql, string expected = "")
     {
+        var said = new List<string>();
+        void Hear(object? _, DnpDbInfoMessageEventArgs e) => said.Add("! " + e.Message);
+        db.InfoMessage += Hear;
         try
         {
             using var command = db.CreateCommand();
@@ -73,10 +76,13 @@ public class SqlScriptTests
                 while (r.Read()) rows.Add(string.Join(" | ", Enumerable.Range(0, r.FieldCount).Select(i => Text(r, i))));
             }
             while (r.NextResult());
+            // What was said comes last, if the script shows it
+            if (expected.StartsWith("! ") || expected.Contains("\n! ")) rows.AddRange(said);
             if (expected == "ok") return "ok";
             return expected.StartsWith("count ") ? $"count {r.RecordsAffected}" : rows.Count == 0 ? "none" : string.Join("\n", rows);
         }
         catch (DnpDbException ex) { return expected.StartsWith("error ") ? $"error {ex.SqlState}" : $"error {ex.SqlState} {ex.Message}"; }
+        finally { db.InfoMessage -= Hear; }
     }
 
     internal static string Text(DnpDbDataReader r, int i) =>

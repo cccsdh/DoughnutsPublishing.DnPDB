@@ -42,16 +42,20 @@ internal sealed partial class Session
                     r = new StatementResult(r.Affected, r.Cols, rows.GetEnumerator());
                 }
                 Commit();
-                return r;
+                return Told(r);
             }
-            return r.Cols != null && _tx != null ? new StatementResult(r.Affected, r.Cols, new WatchedPg(this, r), r.Extend, r.Watch) : r;
+            r = Told(r);
+            if (_tx == null) _cursors.Clear();
+            return r.Cols != null && _tx != null ? new StatementResult(r.Affected, r.Cols, new WatchedPg(this, r), r.Extend, r.Watch) { Messages = r.Messages } : r;
         }
         catch (DnpDbException ex)
         {
             Fail();
-            throw Translated(ex);
+            if (_messages.Count == 0) throw Translated(ex);
+            return Told(new StatementResult(-1) { Failure = Translated(ex) });
         }
         catch (OperationCanceledException) { Fail(); throw; }
+        finally { _messages.Clear(); }
     }
 
     private void Fail()
@@ -61,10 +65,10 @@ internal sealed partial class Session
     }
 
     // Where PostgreSQL has another code for what went wrong than ISO SQL
-    private static DnpDbException Translated(DnpDbException ex)
+    public static DnpDbException Translated(DnpDbException ex)
     {
         var state = ex.SqlState switch { "23513" => "23514", "42826" => "42601", "42811" => "42601", "22018" => "22P02", "22009" => "22023", "07001" => "08P01", _ => null };
-        return state == null ? ex : Err.Make(state, ex.Message, ex.Position);
+        return state == null ? ex : new DnpDbException(state, ex.Message, ex.Position) { Detail = ex.Detail, Hint = ex.Hint }.For(ex.About);
     }
 
     private sealed class WatchedPg(Session session, StatementResult rows) : IEnumerator<SqlValue[]>
@@ -117,6 +121,9 @@ internal sealed partial class Session
 
     public IEnumerable<string> Settings => _settings.Keys.Order(StringComparer.Ordinal);
 
+    /// <summary>Whether triggers and foreign keys are off, as for loading data that was checked elsewhere.</summary>
+    public bool IsReplica => Dialect.Postgres && _settings["session_replication_role"] == "replica";
+
     public string? Setting(string name)
     {
         name = name.ToLowerInvariant();
@@ -138,6 +145,13 @@ internal sealed partial class Session
             if (name is "server_version" or "server_version_num" or "server_encoding" or "integer_datetimes" or "max_identifier_length") throw Err.Make("55P02", $"The setting \"{name}\" cannot be changed.");
             value ??= Defaults[name];
             if (name == "timezone") PostgreSqlFunctions.Zone(value);
+            // Whichever way they are written, they are shown as on and off
+            if (Defaults.GetValueOrDefault(name) is "on" or "off")
+                value = value.ToLowerInvariant() switch
+                {
+                    "on" or "true" or "t" or "yes" or "y" or "1" => "on", "off" or "false" or "f" or "no" or "n" or "0" => "off",
+                    _ => name is "synchronous_commit" or "backslash_quote" ? value : throw Err.Make("22023", $"The setting \"{name}\" is on or off, not {value}.")
+                };
             _settings = _settings.SetItem(name, value);
         }
         // SET LOCAL lasts as long as the transaction
@@ -170,16 +184,26 @@ internal sealed partial class Session
         var now = _tx!.Checks.FindAll(k => which(k.Name));
         if (now.Count == 0) return;
         _tx.Checks.RemoveAll(k => which(k.Name));
-        var root = _temporary == null ? Current : Current.With(_temporary);
+        // Triggers that waited can change data
+        var root = Current.Fork(_tx.Log);
+        if (_temporary != null) root = root.With(_temporary.Fork(null));
         var w = new Writer(new Ctx { Root = root, Session = this, Params = [], Rows = [], Cache = [], Now = _tx.Now ?? DateTimeOffset.UtcNow });
         foreach (var (_, check) in now) check(w);
+        if (_tx.Work != null) (_tx.Work, _temporary) = (root.With(null), root.Temporary);
     }
 
     // What COMMIT does before the changes count
     private void FinishPg()
     {
-        try { CheckDeferred(_ => true); }
+        // What triggers do can call for more checks
+        try { while (_tx!.Checks.Count > 0) CheckDeferred(_ => true); }
         catch (DnpDbException) { Rollback(); throw; }
+        if (_temporary != null)
+        {
+            var root = Current.With(_temporary.Fork(null));
+            EndTemporary(root);
+            _temporary = root.Temporary;
+        }
         if (!ReferenceEquals(_settings, _tx!.After)) { _settings = _tx.After; Apply(); }
     }
 
@@ -218,6 +242,11 @@ internal sealed partial class Session
                 Configure(name, value, local);
                 break;
             }
+            case "DISCARD":
+                if (s.Value is "ALL" && _tx != null) throw Err.Make("25001", "DISCARD ALL cannot run in a transaction.");
+                if (s.Value is "ALL" or "TEMP" or "TEMPORARY") _temporary = null;
+                if (s.Value is "ALL") goto case "RESET ALL";
+                break;
             case "RESET ALL":
                 _settings = Defaults;
                 if (_tx != null) _tx.After = Defaults;
@@ -228,7 +257,7 @@ internal sealed partial class Session
                 var (names, deferred) = ((List<string>?, bool))s.Value!;
                 foreach (var n in names ?? [])
                 {
-                    var known = Current.Catalog.Tables.SelectMany(t => t.Foreign.Where(f => f.Name == n).Select(f => f.Deferrable).Concat(t.Indexes.Where(i => i.Constraint && i.Name == n).Select(i => i.Deferrable))).ToList();
+                    var known = Current.Catalog.Tables.SelectMany(t => t.Foreign.Where(f => f.Name == n).Select(f => f.Deferrable).Concat(t.Indexes.Where(i => i.Constraint && i.Name == n).Select(i => i.Deferrable)).Concat(t.Triggers.Where(g => g.Constraint && g.Name == n).Select(g => g.Deferrable))).ToList();
                     if (known.Count == 0) throw Err.Make("42704", $"There is no constraint {n}.");
                     if (!known.Contains(true)) throw Err.Make("42809", $"Constraint {n} is not deferrable.");
                     if (_tx != null) _tx.Deferred[n] = deferred;

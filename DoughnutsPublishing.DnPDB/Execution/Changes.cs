@@ -85,10 +85,10 @@ internal sealed class TableRules
         // Everything that is written comes by here, so that all strings in tables are marked alike
         rules.Root.Catalog.Dialect.Own(row);
         for (var i = 0; i < t.Columns.Length; i++)
-            if (!t.Columns[i].Nullable && row[i].IsNull) throw Err.Make("23502", $"Column \"{t.Columns[i].Name}\" of table \"{t.Name}\" cannot be NULL.");
+            if (!t.Columns[i].Nullable && row[i].IsNull) throw Err.Make("23502", $"Column \"{t.Columns[i].Name}\" of table \"{t.Name}\" cannot be NULL.").For(t, null, t.Columns[i].Name);
         foreach (var (column, domain) in _domains) domain.Check(rules, row[column]);
         foreach (var (name, x) in _checks)
-            if (x.Eval(rules).IsFalse) throw Err.Make("23513", $"The row violates check constraint \"{name}\" of table \"{t.Name}\".");
+            if (x.Eval(rules).IsFalse) throw Err.Make("23513", $"The row violates check constraint \"{name}\" of table \"{t.Name}\".").For(t, name);
     }
 }
 
@@ -96,6 +96,15 @@ internal sealed class TableRules
 internal sealed class Writer(Ctx c)
 {
     private readonly List<Action> _checks = [];
+    private readonly bool _free = c.Session.IsReplica;
+
+    // ---- Triggers fire after the change, and so does what foreign keys do then
+
+    public Ctx Context => c;
+    /// <summary>Whether to follow foreign keys only at the end.</summary>
+    public bool Waits { get; set; }
+    private readonly List<Action> _follow = [], _events = [];
+    public void Queue(Action fire) => _events.Add(fire);
 
     private void Log(TableDef t, SqlValue[] row, bool deleted) { if (t.Id >= 0) c.Root.Log?.Add((t.Id, row, deleted)); }
 
@@ -107,7 +116,7 @@ internal sealed class Writer(Ctx c)
             data.Insert(row);
             Log(t, row, false);
         }
-        foreach (var f in t.Foreign) if (!f.Disabled) Later(f, () => CheckTargets(t, f, rows), w => w.CheckTargets(t, f, w.Still(t, rows)));
+        foreach (var f in t.Foreign) if (!f.Disabled && !_free) Later(f, () => CheckTargets(t, f, rows), w => w.CheckTargets(t, f, w.Still(t, rows)));
         Keys(t, rows);
     }
 
@@ -153,7 +162,7 @@ internal sealed class Writer(Ctx c)
             data.Delete(row);
             Log(t, row, true);
         }
-        foreach (var (child, f) in c.Root.Catalog.ReferencesTo(t.Id)) if (!f.Disabled) Follow(t, child, f, rows.ConvertAll(r => (r, (SqlValue[]?)null)), f.OnDelete);
+        foreach (var (child, f) in c.Root.Catalog.ReferencesTo(t.Id)) if (!f.Disabled && !_free) After(() => Follow(t, child, f, rows.ConvertAll(r => (r, (SqlValue[]?)null)), f.OnDelete));
     }
 
     public void Update(TableDef t, List<(SqlValue[] Old, SqlValue[] New)> changes)
@@ -170,25 +179,35 @@ internal sealed class Writer(Ctx c)
         }
         foreach (var f in t.Foreign)
         {
-            if (f.Disabled) continue;
+            if (f.Disabled || _free) continue;
             var moved = changes.Where(p => Differs(p.Old, p.New, f.Columns)).Select(p => p.New).ToList();
             if (moved.Count > 0) Later(f, () => CheckTargets(t, f, moved), w => w.CheckTargets(t, f, w.Still(t, moved)));
         }
         if (Array.Exists(t.Indexes, i => i.Deferrable)) Keys(t, changes.ConvertAll(p => p.New));
         foreach (var (child, f) in c.Root.Catalog.ReferencesTo(t.Id))
         {
-            if (f.Disabled) continue;
+            if (f.Disabled || _free) continue;
             var moved = changes.Where(p => Differs(p.Old, p.New, f.TargetColumns)).Select(p => (p.Old, (SqlValue[]?)p.New)).ToList();
-            if (moved.Count > 0) Follow(t, child, f, moved, f.OnUpdate);
+            if (moved.Count > 0) After(() => Follow(t, child, f, moved, f.OnUpdate));
         }
     }
+
+    private void After(Action follow) { if (Waits) _follow.Add(follow); else follow(); }
 
     /// <summary>Runs the checks that wait for the end of the statement.</summary>
     public void Finish()
     {
-        if (c.Late != null) c.Late.AddRange(_checks);
-        else foreach (var check in _checks) check();
+        // These lists can grow while they are worked through
+        for (var i = 0; i < _follow.Count; i++) _follow[i]();
+        _follow.Clear();
+        if (c.Late != null) c.Late.AddRange([.. _checks, .. _events]);
+        else
+        {
+            foreach (var check in _checks) check();
+            for (var i = 0; i < _events.Count; i++) _events[i]();
+        }
         _checks.Clear();
+        _events.Clear();
     }
 
     private static bool Differs(SqlValue[] a, SqlValue[] b, int[] columns) => Array.Exists(columns, i => !SqlValue.Same(a[i], b[i]));
@@ -213,20 +232,47 @@ internal sealed class Writer(Ctx c)
                 Refuse([.. keys.Keys]);
                 return;
         }
+        var fires = Firing.Has(c, child);
+        if (fires && gone.Count > 1)
+        {
+            // Each row is a statement of its own then
+            foreach (var one in gone) Follow(parent, child, f, [one], action);
+            return;
+        }
         var rows = Children(child, f, keys.Keys);
-        if (rows.Count == 0) return;
-        if (action == RefAction.Cascade && gone[0].New == null) { Delete(child, rows); return; }
+        if (rows.Count == 0 && !fires) return;
+        if (action == RefAction.Cascade && gone[0].New == null)
+        {
+            if (!fires) { Delete(child, rows); return; }
+            var deletes = new Firing(c, this, child, TriggerEvent.Delete);
+            foreach (var row in rows) deletes.Delete(row);
+            deletes.End();
+            return;
+        }
         var data = c.Root.Table(child.Id);
         var rules = data.Def.Rules(c.Root);
         var rc = rules.Begin(c);
+        if (fires)
+        {
+            var updates = new Firing(c, this, child, TriggerEvent.Update, f.Columns);
+            foreach (var row in rows) updates.Update(row, Changed(row), r => rules.Finish(rc, child, r));
+            updates.End();
+            return;
+        }
         Update(child, rows.ConvertAll(old =>
+        {
+            var row = Changed(old);
+            rules.Finish(rc, child, row);
+            return (old, row);
+        }));
+
+        SqlValue[] Changed(SqlValue[] old)
         {
             var row = (SqlValue[])old.Clone();
             var key = action == RefAction.Cascade ? keys[Pick(old, f.Columns)]! : null;
             for (var i = 0; i < f.Columns.Length; i++) row[f.Columns[i]] = key?[i] ?? (action == RefAction.SetNull ? SqlValue.Null : TableRules.Default(rc, data, f.Columns[i]));
-            rules.Finish(rc, child, row);
-            return (old, row);
-        }));
+            return row;
+        }
 
         void Refuse(List<SqlValue[]> lost) => RefuseLost(parent, child, f, lost);
     }
@@ -234,7 +280,7 @@ internal sealed class Writer(Ctx c)
     private void RefuseLost(TableDef parent, TableDef child, ForeignDef f, List<SqlValue[]> lost)
     {
         if (lost.Count > 0 && Children(child, f, lost) is { Count: > 0 } left)
-            throw Err.Make("23503", $"Rows of table \"{child.Name}\" still refer to ({string.Join(", ", Pick(left[0], f.Columns))}) in table \"{parent.Name}\" (foreign key \"{f.Name}\").");
+            throw Err.Make("23503", $"Rows of table \"{child.Name}\" still refer to ({string.Join(", ", Pick(left[0], f.Columns))}) in table \"{parent.Name}\" (foreign key \"{f.Name}\").").For(child, f.Name);
     }
 
     private List<SqlValue[]> Children(TableDef child, ForeignDef f, ICollection<SqlValue[]> keys)
@@ -296,7 +342,7 @@ internal sealed class Writer(Ctx c)
             var key = Pick(row, f.Columns);
             if (Array.Exists(key, v => v.IsNull) || last != null && RowComparer.Whole.Equals(last, key)) continue;
             if (!HasKey(parent, f, key))
-                throw Err.Make("23503", $"Table \"{parent.Name}\" has no row ({string.Join(", ", key)}) that \"{t.Name}\" refers to (foreign key \"{f.Name}\").");
+                throw Err.Make("23503", $"Table \"{parent.Name}\" has no row ({string.Join(", ", key)}) that \"{t.Name}\" refers to (foreign key \"{f.Name}\").").For(t, f.Name);
             last = key;
         }
     }
@@ -344,6 +390,7 @@ internal sealed class InsertPlan(TableDef table, Op source, int slot, int[] colu
         var identity = dialect.RemembersNumbers ? Table.IdentityColumn : -1;
         if (dialect.TSql && identity >= 0 && !System) CheckIdentity(c, Array.IndexOf(columns, identity) >= 0);
         var output = Output?.Begin(c);
+        if (Firing.Has(c, Table)) return Fire(c, output);
         // Everything is read before anything is written
         var rows = new List<SqlValue[]>();
         var maker = new RowMaker(c, Table);
@@ -359,6 +406,24 @@ internal sealed class InsertPlan(TableDef table, Op source, int slot, int[] colu
         // A query as the source, or several rows, leave it as it was
         if (identity >= 0 && (dialect.TSql ? rows.Count > 0 : rows.Count == 1 && source is ValuesOp or OneRowInto)) c.Session.ScopeIdentity = c.Session.LastIdentity = rows[^1][identity].Bits;
         return new ChangeResult(rows.Count, None, rows) { Shown = shown };
+    }
+
+    private ChangeResult Fire(Ctx c, OutputPlan.Running? output)
+    {
+        c.Before ??= c.Root.Freeze();
+        var w = new Writer(c);
+        var maker = new RowMaker(c, Table);
+        var fire = new Firing(c, w, Table, TriggerEvent.Insert);
+        var rows = new List<SqlValue[]>();
+        foreach (var _ in source.Run(c))
+        {
+            if (fire.Insert(maker, columns, c.Rows[slot]!, overrideUser) is not { } row) continue;
+            output?.Add(rows.Count, null, row, "INSERT");
+            rows.Add(row);
+        }
+        fire.End();
+        w.Finish();
+        return new ChangeResult(rows.Count, None, rows) { Shown = output?.Finish() ?? None };
     }
 
     private void CheckIdentity(Ctx c, bool given)
@@ -402,6 +467,16 @@ internal sealed class RowMaker
 
     public SqlValue[] Make(int[] columns, SqlValue[] values, bool overrideUser)
     {
+        var row = Draft(columns, values, overrideUser);
+        _rules.Finish(_c, _table, row);
+        return row;
+    }
+
+    public void Finish(SqlValue[] row) => _rules.Finish(_c, _table, row);
+
+    /// <summary>A new row with its defaults, before anything is checked.</summary>
+    public SqlValue[] Draft(int[] columns, SqlValue[] values, bool overrideUser)
+    {
         var row = new SqlValue[_table.Columns.Length + 1];
         Span<bool> given = stackalloc bool[_table.Columns.Length];
         for (var i = 0; i < columns.Length; i++)
@@ -416,11 +491,18 @@ internal sealed class RowMaker
         for (var k = 0; k < given.Length; k++)
             if (!given[k]) row[k] = TableRules.Default(_c, _data, k);
         if (_versioned >= 0) row[_versioned] = NextVersion();
-        _rules.Finish(_c, _table, row);
         return row;
     }
 
     public SqlValue[] Change(SqlValue[] old, Assign[] set, Ctx c)
+    {
+        var row = Revised(old, set, c);
+        _rules.Finish(_c, _table, row);
+        return row;
+    }
+
+    /// <summary>The changed row, before anything is checked.</summary>
+    public SqlValue[] Revised(SqlValue[] old, Assign[] set, Ctx c)
     {
         var row = (SqlValue[])old.Clone();
         foreach (var (k, value) in set)
@@ -430,7 +512,6 @@ internal sealed class RowMaker
             row[k] = value == null ? TableRules.Default(_c, _data, k) : Convert.Store(value.Eval(c), column.Type, column.Name, _c.Zone);
         }
         if (_versioned >= 0) row[_versioned] = NextVersion();
-        _rules.Finish(_c, _table, row);
         return row;
     }
 }
@@ -484,8 +565,62 @@ internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction
     public override Op Source => source;
     public override string Label => $"Merge into {Table.Name}";
 
+    // One change after the other, with triggers
+    private ChangeResult Fire(Ctx c)
+    {
+        c.Before ??= c.Root.Freeze();
+        var w = new Writer(c);
+        var maker = new RowMaker(c, Table);
+        var output = Output?.Begin(c);
+        var insert = Array.Exists(actions, a => a.Columns != null) ? new Firing(c, w, Table, TriggerEvent.Insert) : null;
+        var update = Array.Exists(actions, a => a.Set != null) ? new Firing(c, w, Table, TriggerEvent.Update, actions.Where(a => a.Set != null).SelectMany(a => a.Set!).Select(s => s.Column)) : null;
+        var delete = Array.Exists(actions, a => a is { Matched: true, Set: null, Nothing: false }) ? new Firing(c, w, Table, TriggerEvent.Delete) : null;
+        var (old, made, touched, matched) = (new List<SqlValue[]>(), new List<SqlValue[]>(), new HashSet<long>(), new HashSet<long>());
+        var count = 0;
+        foreach (var _ in source.Run(c))
+        {
+            if (c.Rows[slot] is { } row) matched.Add(row[^1].Bits);
+            Act(c.Rows[slot], false);
+        }
+        if (Array.Exists(actions, a => a.BySource))
+        {
+            foreach (var s in sources) c.Rows[s] = null;
+            var cursor = c.Seen.Table(Table.Id).Rows.First();
+            while (cursor.Next())
+            {
+                c.Tick();
+                if (!matched.Contains(cursor.Value[^1].Bits)) Act(c.Rows[slot] = cursor.Value, true);
+            }
+        }
+        delete?.End();
+        update?.End();
+        insert?.End();
+        w.Finish();
+        return new ChangeResult(count, old, made) { Shown = output?.Finish() ?? None };
+
+        void Act(SqlValue[]? was, bool bySource)
+        {
+            foreach (var a in actions)
+            {
+                if (a.BySource != bySource || a.Matched != (was != null) || a.Condition != null && !a.Condition.Eval(c).IsTrue) continue;
+                if (a.Nothing) break;
+                if (was != null && !touched.Add(was[^1].Bits)) throw Err.Make("21000", $"MERGE would change a row of \"{Table.Name}\" twice.");
+                SqlValue[]? now = null;
+                if (was == null) { if ((now = insert!.Insert(maker, a.Columns!, Array.ConvertAll(a.Values!, x => x.Eval(c)), false)) == null) break; }
+                else if (a.Set != null) { if ((now = update!.Update(maker, was, a.Set, c)) == null) break; }
+                else if (!delete!.Delete(was)) break;
+                if (was != null) old.Add(was);
+                if (now != null) made.Add(now);
+                output?.Add(count, was, now, was == null ? "INSERT" : now == null ? "DELETE" : "UPDATE");
+                count++;
+                break;
+            }
+        }
+    }
+
     public override ChangeResult Execute(Ctx c)
     {
+        if (Firing.Has(c, Table)) return Fire(c);
         var (deletes, inserts) = (new List<SqlValue[]>(), new List<SqlValue[]>());
         var updates = new List<(SqlValue[] Old, SqlValue[] New)>();
         var touched = new HashSet<long>();
@@ -569,8 +704,34 @@ internal sealed class RowsPlan(TableDef table, Op source, int slot, bool byId, A
     public override Op Source => source;
     public override string Label => $"{(set == null ? "Delete from" : "Update")} {Table.Name}";
 
+    // Each row is changed at once, because triggers see it
+    private ChangeResult Fire(Ctx c)
+    {
+        c.Before ??= c.Root.Freeze();
+        var (old, made, known) = (new List<SqlValue[]>(), new List<SqlValue[]>(), new HashSet<long>());
+        var w = new Writer(c);
+        var maker = new RowMaker(c, Table);
+        var output = Output?.Begin(c);
+        var fire = new Firing(c, w, Table, set == null ? TriggerEvent.Delete : TriggerEvent.Update, set?.Select(a => a.Column));
+        var data = c.Seen.Table(Table.Id);
+        foreach (var _ in source.Run(c))
+        {
+            var row = c.Rows[slot];
+            if (row == null || row[^1].IsNull || byId && !data.Rows.TryGet(row[^1].Bits, out row) || !known.Add(row[^1].Bits)) continue;
+            SqlValue[]? changed = null;
+            if (set == null ? !fire.Delete(row) : (changed = fire.Update(maker, row, set, c)) == null) continue;
+            output?.Add(old.Count, row, changed, set == null ? "DELETE" : "UPDATE");
+            old.Add(row);
+            if (changed != null) made.Add(changed);
+        }
+        fire.End();
+        w.Finish();
+        return new ChangeResult(old.Count, old, made) { Shown = output?.Finish() ?? None };
+    }
+
     public override ChangeResult Execute(Ctx c)
     {
+        if (Firing.Has(c, Table)) return Fire(c);
         var (old, made) = (new List<SqlValue[]>(), new List<SqlValue[]>());
         var known = new Dictionary<long, int>();
         var dialect = c.Session.Dialect;
@@ -586,7 +747,11 @@ internal sealed class RowsPlan(TableDef table, Op source, int slot, bool byId, A
             // In PostgreSQL, the first
             if (again && (set == null || dialect.Postgres)) continue;
             // Another change of the same statement was first
-            if (c.Before != null && !(data.Rows.TryGet(row[^1].Bits, out var now) && ReferenceEquals(now, row))) continue;
+            if (c.Before != null && !(c.Root.Table(Table.Id).Rows.TryGet(row[^1].Bits, out var now) && ReferenceEquals(now, row)))
+            {
+                if (c.Late != null) continue;
+                throw Err.Make("27000", $"A row of \"{Table.Name}\" was changed by a function of the statement that wants to change it.");
+            }
             if (!again) { known[row[^1].Bits] = at = old.Count; old.Add(row); }
             SqlValue[]? changed = null;
             if (set != null)
@@ -611,6 +776,18 @@ internal sealed class OutputPlan(int inserted, int deleted, int action, X[]? sho
     public Col[] Cols => cols;
     /// <summary>The slot for the new row or, if there is none, the old one.</summary>
     public int Current { get; init; } = -1;
+    public static SqlValue[] Through(Ctx c, List<(int Slot, X[] Items)> view, SqlValue[] row)
+    {
+        foreach (var (slot, items) in view)
+        {
+            c.Rows[slot] = row;
+            row = Array.ConvertAll(items, x => x.Eval(c));
+        }
+        return row;
+    }
+
+    /// <summary>How the rows of a table become those of the view through which they are written.</summary>
+    public List<(int Slot, X[] Items)>? View { get; init; }
     public Running Begin(Ctx c) => new(this, c);
 
     public sealed class Running(OutputPlan plan, Ctx c)
@@ -621,6 +798,7 @@ internal sealed class OutputPlan(int inserted, int deleted, int action, X[]? sho
         /// <summary>Sets the row of a change, while the rows it comes from are still in their slots.</summary>
         public void Add(int at, SqlValue[]? old, SqlValue[]? made, string what)
         {
+            if (plan.View != null) (made, old) = (Seen(made), Seen(old));
             (c.Rows[_inserted], c.Rows[plan.Deleted]) = (made, old);
             if (plan.Current >= 0) c.Rows[plan.Current] = made ?? old;
             c.Rows[plan.Action] = [c.Session.Dialect.String(what)];
@@ -635,6 +813,8 @@ internal sealed class OutputPlan(int inserted, int deleted, int action, X[]? sho
                 else rows.Add(row);
             }
         }
+
+        private SqlValue[]? Seen(SqlValue[]? row) => row == null ? null : Through(c, plan.View!, row);
 
         public List<SqlValue[]> Finish()
         {

@@ -209,22 +209,27 @@ internal sealed class TableData
     {
         var values = string.Join(", ", index.Columns.Select(c => row[c].ToString() is { Length: > 60 } s ? s[..60] + "..." : row[c].ToString()));
         var what = index.Primary ? "primary key" : index.Constraint ? "unique constraint" : "unique index";
-        return Err.Make("23505", $"Duplicate value ({values}) for {what} \"{index.Name}\" of table \"{Def.Name}\".");
+        return Err.Make("23505", $"Duplicate value ({values}) for {what} \"{index.Name}\" of table \"{Def.Name}\".").For(Def, index.Name);
     }
 }
 
 /// <summary>One version of the whole database.</summary>
 internal sealed class Root
 {
-    private readonly object _token = new();
-    private readonly TableData?[] _tables;
+    private object _token = new();
+    private TableData?[] _tables;
     public Catalog Catalog { get; private set; }
     /// <summary>Row changes for the log file; null for a database in memory.</summary>
     public List<(int Table, SqlValue[] Row, bool Deleted)>? Log { get; }
     /// <summary>Whether a table was emptied without logging its rows.</summary>
     public bool Truncated;
     /// <summary>The temporary tables of the session that looks at this version. Their ids are below zero.</summary>
-    public Root? Temporary { get; private init; }
+    public Root? Temporary { get; set; }
+    // While temporary tables are defined, the database whose types and functions they can use
+    private Root? _around;
+    /// <summary>What a definition can refer to: for temporary tables, the whole database as well.</summary>
+    public Root Whole => _around?.With(this) ?? this;
+    public Root Inside(Root? around) => new(Catalog, (TableData?[])_tables.Clone(), Log) { Truncated = Truncated, Temporary = Temporary, _around = around };
 
     private Root(Catalog catalog, TableData?[] tables, List<(int, SqlValue[], bool)>? log)
     {
@@ -237,6 +242,26 @@ internal sealed class Root
 
     /// <summary>A copy that can be changed while others read this one.</summary>
     public Root Fork(List<(int, SqlValue[], bool)>? log) => new(Catalog, (TableData?[])_tables.Clone(), log) { Truncated = Truncated && log != null };
+
+    // ---- Statements within a statement all work on one root, which changes under them
+
+    /// <summary>The version as it is now. This one goes on changing.</summary>
+    public Root Freeze()
+    {
+        // Whoever has no token of its own copies before it writes
+        _token = new();
+        return new(Catalog, (TableData?[])_tables.Clone(), Log) { Truncated = Truncated, Temporary = Temporary?.Freeze() };
+    }
+
+    /// <summary>Goes back to a frozen version.</summary>
+    public void Restore(Root frozen)
+    {
+        (Catalog, _tables, _token, Truncated) = (frozen.Catalog, (TableData?[])frozen._tables.Clone(), new(), frozen.Truncated);
+        Temporary = frozen.Temporary?.Freeze();
+    }
+
+    /// <summary>Takes over what a definition made of it.</summary>
+    public void Become(Root changed) => (Catalog, _tables, _token, Truncated, Temporary) = (changed.Catalog, changed._tables, changed._token, changed.Truncated || Truncated, changed.Temporary);
 
     /// <summary>Where a table stands among its own kind.</summary>
     public static int At(int id) => id < 0 ? ~id : id;
@@ -260,12 +285,12 @@ internal sealed class Root
         var tables = _tables;
         Array.Resize(ref tables, Math.Max(tables.Length, At(def.Id) + 1));
         if (ReferenceEquals(tables, _tables)) tables = (TableData?[])tables.Clone();
-        var r = new Root(catalog, tables, Log) { Temporary = Temporary };
+        var r = new Root(catalog, tables, Log) { Temporary = Temporary, _around = _around };
         tables[At(def.Id)] = make(r._token);
         return r;
     }
 
-    public Root WithCatalog(Catalog catalog) => new(catalog, (TableData?[])_tables.Clone(), Log) { Temporary = Temporary };
+    public Root WithCatalog(Catalog catalog) => new(catalog, (TableData?[])_tables.Clone(), Log) { Temporary = Temporary, _around = _around };
 
     /// <summary>An independent database with the same content. Only the sequences have to be copied.</summary>
     public Root Clone()

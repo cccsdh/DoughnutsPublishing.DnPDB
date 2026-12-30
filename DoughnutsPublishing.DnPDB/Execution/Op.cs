@@ -901,8 +901,9 @@ internal sealed class Generator : Op
     private readonly X[] _args;
     private readonly RowsOf _rows;
 
-    public Generator(int slot, string name, X[] args, RowsOf rows)
+    public Generator(int slot, string name, X[] args, RowsOf rows, bool changes = false)
     {
+        if (changes) ChangesData();
         (_slot, _name, _args, _rows) = (slot, name, args, rows);
         Out = [slot];
         Fills(slot);

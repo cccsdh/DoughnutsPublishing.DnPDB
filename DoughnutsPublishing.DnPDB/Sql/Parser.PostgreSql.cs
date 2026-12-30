@@ -28,7 +28,7 @@ internal sealed partial class Parser
             if (IsSymbol(".") || IsSymbolAt(1, ".") && Peek(2).Kind is TokenKind.Word or TokenKind.Quoted) { column = NameOf(_tokens[_i]); _i += 2; }
         }
         var t = _tokens[_i++];
-        var type = schema is null or "pg_catalog" || column == null && t.Kind == TokenKind.Word ? PostgresType(t.Kind == TokenKind.Quoted && t.Text == "char" ? "\"char\"" : t.Text.ToUpperInvariant(), position) : null;
+        var type = schema is null or "pg_catalog" || column == null && t.Kind == TokenKind.Word && !IsSymbol("%") ? PostgresType(t.Kind == TokenKind.Quoted && t.Text == "char" ? "\"char\"" : t.Text.ToUpperInvariant(), position) : null;
         if (type == null)
         {
             // An enum, a domain, or the type of something else: table.column%TYPE
@@ -36,7 +36,9 @@ internal sealed partial class Parser
             if (IsSymbol("%") && Peek() is { Kind: TokenKind.Word, Text: "TYPE" or "ROWTYPE" } what)
             {
                 _i += 2;
-                if (what.Text == "TYPE") name = column != null ? name : schema == null ? name with { Column = "" } : new WantedType(new ObjectName(null, schema), NameOf(t), position);
+                if (what.Text == "ROWTYPE") name = name with { IsRow = true };
+                else name = column != null ? name : schema == null ? name with { Column = "" } : new WantedType(new ObjectName(null, schema), NameOf(t), position);
+                name = name with { End = _tokens[_i - 1].End };
             }
             type = SqlType.Null with { Wanted = name };
         }
@@ -82,7 +84,9 @@ internal sealed partial class Parser
             case "TEXT" or "NAME" or "CIDR" or "MACADDR": return SqlType.Clob;
             case "REGCLASS": return new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegClass };
             case "REGTYPE": return new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegType };
-            case "REGPROC" or "REGPROCEDURE": return new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegProc };
+            case "REGPROC": return new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegProc };
+            case "REGNAMESPACE": return new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegNamespace };
+            case "REGPROCEDURE": return new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegProcedure };
             case "\"char\"": return SqlType.Clob;
             case "INET": return SqlType.Clob with { Variant = Variant.Inet };
             case "CITEXT": return SqlType.VarChar with { Variant = Variant.Citext };
@@ -375,11 +379,18 @@ internal sealed partial class Parser
                 var slice = TrySymbol(":");
                 var to = slice && !IsSymbol("]") ? ParseExpr() : null;
                 ExpectSymbol("]");
+                // The arguments of a trigger count from 0
+                if (_routine is { IsTrigger: true } && e is ColumnExpr { Parts: ["tg_argv"] } && from != null) from = new BinaryExpr(BinOp.Add, from, new LiteralExpr(SqlValue.Int(1), SqlType.Integer)) { Pos = position };
                 e = new IndexExpr(e, from, to, slice) { Pos = position };
                 continue;
             }
-            // (t).name
-            if (e is ColumnExpr { Parts: [var table] } && first is { Kind: TokenKind.Symbol, Text: "(" } && TrySymbol(".")) { e = new ColumnExpr([table, Name()]) { Pos = position }; continue; }
+            // (t).name, and (f(x)).name
+            if (first is { Kind: TokenKind.Symbol, Text: "(" } && TrySymbol("."))
+            {
+                if (TrySymbol("*")) { e = e is ColumnExpr whole ? whole with { Star = true } : new FieldExpr(e, "*") { Pos = position }; continue; }
+                e = e is ColumnExpr { Parts: [var table] } ? new ColumnExpr([table, Name()]) { Pos = position } : new FieldExpr(e, Name()) { Pos = position };
+                continue;
+            }
             return e;
         }
     }
@@ -528,7 +539,7 @@ internal sealed partial class Parser
         while (IsSymbol(".") && parts.Count < 4)
         {
             // t.* as an argument is the whole row
-            if (IsSymbolAt(1, "*")) { _i += 2; return new ColumnExpr([parts[^1]]) { Pos = first.Start }; }
+            if (IsSymbolAt(1, "*")) { _i += 2; return new ColumnExpr([parts[^1]]) { Pos = first.Start, Star = true }; }
             _i++;
             if (Current.Kind is not (TokenKind.Word or TokenKind.Quoted)) throw Unexpected("a name");
             parts.Add(NameOf(_tokens[_i++]));

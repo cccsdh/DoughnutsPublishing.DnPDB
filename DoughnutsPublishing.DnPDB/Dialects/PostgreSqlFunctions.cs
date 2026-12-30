@@ -66,7 +66,8 @@ internal static partial class PostgreSqlFunctions
         {
             "text" => SqlType.Clob, "int" => SqlType.Integer, "bigint" => SqlType.BigInt, "smallint" => SqlType.SmallInt, "numeric" => SqlType.Numeric, "float" => SqlType.Double, "real" => SqlType.Real,
             "bool" => SqlType.Boolean, "date" => SqlType.Date, "time" => SqlType.Time with { Scale = 6 }, "timestamp" => SqlType.Timestamp with { Scale = 6 }, "timestamptz" => SqlType.TimestampTz with { Scale = 6 },
-            "regclass" => new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegClass }, "regtype" => new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegType }, "interval" => SqlType.Interval, "uuid" => SqlType.Uuid, "bytea" => SqlType.VarBinary, "json" => SqlType.Json, "jsonb" => SqlType.Jsonb,
+            "regclass" => new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegClass }, "regtype" => new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegType },
+            "regproc" => new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegProc }, "regprocedure" => new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegProcedure }, "interval" => SqlType.Interval, "uuid" => SqlType.Uuid, "bytea" => SqlType.VarBinary, "json" => SqlType.Json, "jsonb" => SqlType.Jsonb,
             _ => throw Err.Internal(s)
         };
     }
@@ -76,10 +77,13 @@ internal static partial class PostgreSqlFunctions
     // ---- Finding the function
 
     private static char Category(SqlType t) => t.IsNumber ? 'N' : t.IsString ? 'S' : t.Code == SqlTypeCode.Array ? 'A' : t.Code == SqlTypeCode.Boolean ? 'B' : PostgreSqlText.IsInterval(t) ? 'T' : t.IsDateTime ? t.Code == SqlTypeCode.Time ? 'C' : 'D' : 'U';
-    private static bool Preferred(SqlType t) => t.Code is SqlTypeCode.Double or SqlTypeCode.Clob or SqlTypeCode.Boolean or SqlTypeCode.TimestampTz or SqlTypeCode.Interval;
-    private static bool Same(SqlType a, SqlType b) => a.Code == b.Code && a.Variant == b.Variant && (a.Element == null || Same(a.Element, b.Element!)) || a.IsString && b.IsString;
+    public static bool Preferred(SqlType t) => t.Code is SqlTypeCode.Double or SqlTypeCode.Clob or SqlTypeCode.Boolean or SqlTypeCode.TimestampTz or SqlTypeCode.Interval;
+    public static bool Same(SqlType a, SqlType b) => a.Code == b.Code && a.Variant == b.Variant && (a.Element == null || Same(a.Element, b.Element!)) || a.IsString && b.IsString;
 
-    public static DnpDbException Unknown(FunctionExpr f, X[] args) => Unknown(f.Name, Array.ConvertAll(args, a => a.Type), f.Pos);
+    /// <summary>Whether there is a function of this name.</summary>
+    public static bool Has(string name) => All.ContainsKey(name) || name is "COALESCE" or "NULLIF" or "GREATEST" or "LEAST" or "LIKE" or "ILIKE" or "SIMILAR" or "MERGE_ACTION" or "PG_TYPEOF";
+
+    public static DnpDbException Unknown(FunctionExpr f, X[] args) => Unknown(f.Name.Length == 0 ? f.Called!.ToString() : f.Name, Array.ConvertAll(args, a => a.Type), f.Pos);
     private static DnpDbException Unknown(string name, SqlType[] types, int position)
     {
         var known = string.Join(", ", types.Select(t => PostgreSqlText.NameOf(t)));
@@ -564,6 +568,15 @@ internal static partial class PostgreSqlFunctions
         Add("pg_get_serial_sequence(text,text) text", (c, v, _) => PostgreSqlCatalog.OwnedBy(c, v[0].AsString, v[1].AsString));
         Add("to_regclass(text) regclass", (c, v, _) => Try(() => PostgreSqlCatalog.Look(new Binder(c.Root, c.Session.SearchPath, [], false), v[0].AsString, Variant.RegClass)));
         Add("to_regtype(text) regtype", (c, v, _) => Try(() => PostgreSqlCatalog.Look(new Binder(c.Root, c.Session.SearchPath, [], false), v[0].AsString, Variant.RegType)));
+        Add("to_regproc(text) regproc", (c, v, _) => Try(() => PostgreSqlCatalog.Look(new Binder(c.Root, c.Session.SearchPath, [], false), v[0].AsString, Variant.RegProc)));
+        Add("to_regprocedure(text) regprocedure", (c, v, _) => Try(() => PostgreSqlCatalog.Look(new Binder(c.Root, c.Session.SearchPath, [], false), v[0].AsString, Variant.RegProcedure)));
+        Add("pg_get_function_arguments(bigint) text", (c, v, _) => PostgreSqlCatalog.ArgumentsText(c, v[0].Bits, true));
+        Add("pg_get_function_identity_arguments(bigint) text", (c, v, _) => PostgreSqlCatalog.ArgumentsText(c, v[0].Bits, false));
+        Add("pg_get_function_result(bigint) text", (c, v, _) => PostgreSqlCatalog.ReturnedText(c, v[0].Bits));
+        Add("pg_get_functiondef(bigint) text", (c, v, _) => PostgreSqlCatalog.RoutineText(c, v[0].Bits));
+        Add("pg_get_triggerdef(bigint|bool) text", (c, v, _) => PostgreSqlCatalog.TriggerText(c, v[0].Bits));
+        Add("pg_trigger_depth() int", (c, _, _) => N(c.Session.Triggers), isVolatile: true);
+        Add("pg_function_is_visible(bigint) bool", _ => SqlValue.True);
         Add("format_type(bigint,int) text", (c, v, _) => PostgreSqlCatalog.TypeOf(c, v[0], v[1]), strict: false);
         Add("pg_get_indexdef(bigint) text", (c, v, _) => PostgreSqlCatalog.IndexText(c, v[0].Bits));
         Add("pg_get_indexdef(bigint,int,bool) text", (c, v, _) => PostgreSqlCatalog.IndexText(c, v[0].Bits, (int)v[1].Bits));

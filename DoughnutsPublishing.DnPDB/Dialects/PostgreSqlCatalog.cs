@@ -3,14 +3,14 @@ using System.Runtime.CompilerServices;
 namespace DoughnutsPublishing.DnPDB.Engine;
 
 /// <summary>The schema pg_catalog as far as tools and scripts read it, and the functions that go with it.</summary>
-internal static class PostgreSqlCatalog
+internal static partial class PostgreSqlCatalog
 {
     // ---- Everything that has a number
 
     /// <summary>Kind is as in pg_class.relkind, and for others c (constraint), t (type), n (schema), f (function), g (trigger).</summary>
     public sealed record Thing(char Kind, string Schema, string Name, object Def, TableDef? Table = null)
     {
-        public long Id { get; } = Known.GetValueOrDefault(Kind == 'n' ? Name : "", IdOf(Kind is 'r' or 'v' or 'm' or 'S' or 'i' ? 'r' : Kind, Schema, Kind is 'c' or 'g' ? $"{Table?.Name}.{Name}" : Name));
+        public long Id { get; } = Known.GetValueOrDefault(Kind == 'n' ? Name : "", IdOf(Kind is 'r' or 'v' or 'm' or 'S' or 'i' ? 'r' : Kind, Schema, Kind is 'c' or 'g' ? $"{Table?.Name}.{Name}" : Def is RoutineDef r ? KeyOf(r) : Name));
     }
 
     private static readonly Dictionary<string, long> Known = new() { ["pg_catalog"] = 11, ["public"] = 2200, ["information_schema"] = 13000 };
@@ -35,6 +35,7 @@ internal static class PostgreSqlCatalog
             foreach (var t in c.Tables)
             {
                 Add(new Thing(t.Materialized != null ? 'm' : 'r', t.Schema, t.Name, t));
+                Add(new Thing('t', t.Schema, t.Name, t));
                 foreach (var i in t.Indexes)
                 {
                     Add(new Thing('i', t.Schema, i.Name, i, t));
@@ -49,10 +50,15 @@ internal static class PostgreSqlCatalog
                 }
                 foreach (var g in t.Triggers) Add(new Thing('g', t.Schema, g.Name, g, t));
             }
-            foreach (var v in c.Views) Add(new Thing('v', v.Schema, v.Name, v));
+            foreach (var v in c.Views)
+            {
+                Add(new Thing('v', v.Schema, v.Name, v));
+                Add(new Thing('t', v.Schema, v.Name, v));
+            }
             foreach (var s in c.Sequences) Add(new Thing('S', s.Schema, s.Name, s));
             foreach (var e in c.Enums) Add(new Thing('t', e.Schema, e.Name, e));
             foreach (var d in c.Domains) Add(new Thing('t', d.Schema, d.Name, d));
+            foreach (var r in c.AllRoutines) Add(new Thing('f', r.Schema, r.Name, r));
             foreach (var v in Views) Add(new Thing('v', "pg_catalog", v.Name, v));
         }
 
@@ -144,8 +150,9 @@ internal static class PostgreSqlCatalog
             var type = b.Known(Parser.ParseType(text, Dialect.PostgreSql));
             return SqlValue.Enum(IdOf(type), PostgreSqlText.NameOf(type, true));
         }
-        var name = Name(kind == Variant.RegProc ? text.Split('(')[0] : text);
-        if (kind == Variant.RegProc) return SqlValue.Enum(IdOf('f', name.Schema ?? "public", name.Name), text);
+        if (kind is Variant.RegProc or Variant.RegProcedure) return LookRoutine(b, b.Root, b.Path, text, kind == Variant.RegProcedure);
+        var name = Name(text);
+        if (kind == Variant.RegNamespace) return All(b.Root).FirstOrDefault(x => x.Kind == 'n' && x.Name == name.Name) is { } schema ? SqlValue.Enum(schema.Id, PostgreSqlText.Quoted(schema.Name)) : throw Err.Make("3F000", $"There is no schema {name.Name}.");
         var t = b.Relation(name) ?? throw Err.Make("42P01", $"There is no table {name}.");
         return SqlValue.Enum(t.Id, Shown(t, n => b.Relation(new ObjectName(null, n))?.Id == t.Id));
     }
@@ -156,6 +163,8 @@ internal static class PostgreSqlCatalog
     {
         if (id == 0) return SqlValue.Enum(0, "-");
         if (kind == Variant.RegType) return SqlValue.Enum(id, TypeText(c, id, -1) ?? id.ToString());
+        if (kind is Variant.RegProc or Variant.RegProcedure) return SqlValue.Enum(id, RoutineOf(c, id) is { } r ? Shown(r, c.Root, c.Session.Path, kind == Variant.RegProcedure) : id.ToString());
+        if (kind == Variant.RegNamespace) return SqlValue.Enum(id, Find(c, id) is { Kind: 'n' } schema ? PostgreSqlText.Quoted(schema.Name) : id.ToString());
         return Find(c, id) is { } t ? SqlValue.Enum(id, Shown(t, n => c.Session.Path.Select(s => Of(c.Root.Catalog).Relation(s, n)).FirstOrDefault(x => x != null)?.Id == id || t.Schema == "pg_catalog")) : SqlValue.Enum(id, id.ToString());
     }
 
@@ -234,7 +243,7 @@ internal static class PostgreSqlCatalog
         {
             if (!t.Columns[n].Hidden) return PostgreSqlText.Quoted(t.Columns[n].Name);
             var sql = t.Columns[n].Generated!;
-            return Parser.ParseExpression(sql, Dialect.PostgreSql) is FunctionExpr f && char.IsLetter(f.Name[0]) ? sql : $"({Wrapped(sql)})";
+            return Parser.ParseExpression(sql, Dialect.PostgreSql) is FunctionExpr f && (f.Called != null || char.IsLetter(f.Name[0])) ? sql : $"({Wrapped(sql)})";
         }
     }
 
@@ -270,10 +279,10 @@ internal static class PostgreSqlCatalog
     private static int Position(TableDef t, int column) => t.Columns.Take(column + 1).Count(x => !x.Hidden);
     private static SqlValue Char(RefAction a) => S(a switch { RefAction.NoAction => "a", RefAction.Restrict => "r", RefAction.Cascade => "c", RefAction.SetNull => "n", _ => "d" });
 
-    // Names ending in # are BIGINT, in & INTEGER, in ? BOOLEAN, in % REAL, in ~ SMALLINT[], and in * TEXT[]
+    // Names ending in # are BIGINT, in @ BIGINT[], in & INTEGER, in ? BOOLEAN, in % REAL, in ~ SMALLINT[], and in * TEXT[]
     private static Information View(string name, string cols, Func<Ctx, IEnumerable<SqlValue[]>> rows) => new(name, [.. cols.Split(' ').Select(c => c[^1] switch
     {
-        '#' => new Col(c[..^1], SqlType.BigInt), '&' => new Col(c[..^1], SqlType.Integer), '?' => new Col(c[..^1], SqlType.Boolean), '%' => new Col(c[..^1], SqlType.Real), '~' => new Col(c[..^1], SqlType.ArrayOf(SqlType.SmallInt)), '*' => new Col(c[..^1], SqlType.ArrayOf(SqlType.Clob)),
+        '#' => new Col(c[..^1], SqlType.BigInt), '@' => new Col(c[..^1], SqlType.ArrayOf(SqlType.BigInt)), '&' => new Col(c[..^1], SqlType.Integer), '?' => new Col(c[..^1], SqlType.Boolean), '%' => new Col(c[..^1], SqlType.Real), '~' => new Col(c[..^1], SqlType.ArrayOf(SqlType.SmallInt)), '*' => new Col(c[..^1], SqlType.ArrayOf(SqlType.Clob)),
         _ => new Col(c, SqlType.Clob)
     })], rows);
 
@@ -286,6 +295,7 @@ internal static class PostgreSqlCatalog
     }
 
     private static IEnumerable<TableDef> Tables(Ctx c) => c.Root.Temporary == null ? c.Root.Catalog.Tables : c.Root.Temporary.Catalog.Tables.Concat(c.Root.Catalog.Tables);
+    private static IEnumerable<Thing> All(Root root) => Of(root.Catalog).All;
     private static IEnumerable<Thing> All(Ctx c) => c.Root.Temporary == null ? Of(c.Root.Catalog).All : Of(c.Root.Temporary.Catalog).All.Where(t => t.Table != null || t.Kind == 'r').Concat(Of(c.Root.Catalog).All);
 
     private static readonly Information[] Views =
@@ -309,6 +319,8 @@ internal static class PostgreSqlCatalog
             Types.Select(t => Type(t.Id, t.Short, 11, t.Size, t.Category == 'P' ? "p" : "b", t.Category, 0, t.Array))
                 .Concat(Types.Where(t => t.Array > 0).Select(t => Type(t.Array, "_" + t.Short, 11, -1, "b", 'A', t.Id, 0)))
                 .Concat(c.Root.Catalog.Enums.SelectMany(e => new[] { Type(IdOf('t', e.Schema, e.Name), e.Name, SchemaId(e.Schema), 4, "e", 'E', 0, IdOf('t', e.Schema, e.Name) + 1), Type(IdOf('t', e.Schema, e.Name) + 1, "_" + e.Name, SchemaId(e.Schema), -1, "b", 'A', IdOf('t', e.Schema, e.Name), 0) }))
+                // The rows of tables and views
+                .Concat(All(c).Where(t => t.Kind == 't' && t.Def is TableDef or ViewDef).Select(t => { var type = Type(t.Id, t.Name, SchemaId(t.Schema), -1, "c", 'C', 0, 0); type[11] = N(IdOf('r', t.Schema, t.Name)); return type; }))
                 .Concat(c.Root.Catalog.Domains.Select(d => Type(IdOf('t', d.Schema, d.Name) + 1, "_" + d.Name, SchemaId(d.Schema), -1, "b", 'A', IdOf('t', d.Schema, d.Name), 0)))
                 .Concat(c.Root.Catalog.Domains.Select(d => Type(IdOf('t', d.Schema, d.Name), d.Name, SchemaId(d.Schema), Array.Find(Types, t => t.Id == IdOf(d.Type)).Size, "d", Array.Find(Types, t => t.Id == IdOf(d.Type)).Category, 0, 0, d)))),
         View("pg_enum", "oid# enumtypid# enumsortorder% enumlabel", c => c.Root.Catalog.Enums.SelectMany(e => e.Values.Select((v, i) => new[] { N(IdOf('e', e.Schema, $"{e.Name}.{v.Label}")), N(IdOf('t', e.Schema, e.Name)), SqlValue.Dbl(i + 1), S(v.Label) }))),
@@ -343,7 +355,7 @@ internal static class PostgreSqlCatalog
         View("pg_views", "schemaname viewname viewowner definition", c => c.Root.Catalog.Views.Select(v => new[] { S(v.Schema), S(v.Name), S("postgres"), S(Definition(v.Sql)) })),
         View("pg_matviews", "schemaname matviewname matviewowner tablespace hasindexes? ispopulated? definition", c => c.Root.Catalog.Tables.Where(t => t.Materialized != null).Select(t => new[] { S(t.Schema), S(t.Name), S("postgres"), None, B(t.Indexes.Length > 0), Yes, S(Definition(t.Materialized!)) })),
         View("pg_indexes", "schemaname tablename indexname tablespace indexdef", c => Tables(c).SelectMany(t => t.Indexes.Select(i => new[] { S(t.Schema), S(t.Name), S(i.Name), None, IndexText(c, IdOf('r', t.Schema, i.Name)) }))),
-        View("pg_trigger", "oid# tgrelid# tgparentid# tgname tgfoid# tgenabled tgisinternal? tgconstraint#", c => All(c).Where(t => t.Kind == 'g').Select(t => new[] { N(t.Id), N(TableId(t.Table!)), Zero, S(t.Name), Zero, S(((TriggerDef)t.Def).Disabled ? "D" : "O"), No, Zero })),
+        TriggerRows(), Procedures(),
         View("pg_extension", "oid# extname extowner# extnamespace# extrelocatable? extversion", _ => [[N(13500), S("plpgsql"), Me, N(11), No, S("1.0")]]),
         View("pg_database", "oid# datname datdba# encoding& datistemplate? datallowconn? datcollate datctype", c => [[N(5), S(c.Session.Database.Name), Me, N(6), No, Yes, S("en_US.utf8"), S("en_US.utf8")]]),
         View("pg_roles", "oid# rolname rolsuper? rolinherit? rolcreaterole? rolcreatedb? rolcanlogin? rolreplication?", _ => [[Me, S("postgres"), Yes, Yes, Yes, Yes, Yes, Yes]]),
@@ -380,12 +392,12 @@ internal static class PostgreSqlCatalog
 
     private static Information[]? _information;
     /// <summary>The views of ISO SQL in lower case, with PostgreSQL's names for types and columns of its own.</summary>
-    public static Information? InInformation(string name) => Array.Find(_information ??= [Tables(), Columns(), Constraints(), Usage(), .. Information.Lower(["TABLES", "COLUMNS", "TABLE_CONSTRAINTS"])], v => v.Name == name);
+    public static Information? InInformation(string name) => Array.Find(_information ??= [Tables(), Columns(), Constraints(), Usage(), Routines(), Parameters(), TriggersInformation(), .. Information.Lower(["TABLES", "COLUMNS", "TABLE_CONSTRAINTS"])], v => v.Name == name);
 
     private static SqlValue YesNo(bool b) => S(b ? "YES" : "NO");
 
     private static Information Tables() => View("tables", "table_catalog table_schema table_name table_type self_referencing_column_name reference_generation user_defined_type_catalog user_defined_type_schema user_defined_type_name is_insertable_into is_typed commit_action", c =>
-        Tables(c).Where(t => t.Materialized == null).Select(t => (t.Schema, t.Name, Type: t.Id < 0 ? "LOCAL TEMPORARY" : "BASE TABLE", Into: true)).Concat(c.Root.Catalog.Views.Select(v => (v.Schema, v.Name, Type: "VIEW", Into: false)))
+        Tables(c).Where(t => t.Materialized == null).Select(t => (t.Schema, t.Name, Type: t.Id < 0 ? "LOCAL TEMPORARY" : "BASE TABLE", Into: true)).Concat(c.Root.Catalog.Views.Select(v => (v.Schema, v.Name, Type: "VIEW", Into: Binder.Takes(c.Root, v))))
             .Concat(Views.Select(v => (Schema: "pg_catalog", v.Name, Type: "VIEW", Into: false))).Concat(_information!.Select(v => (Schema: "information_schema", v.Name, Type: "VIEW", Into: false)))
             .Select(t => new[] { S(c.Session.Database.Name), S(t.Schema), S(t.Name), S(t.Type), None, None, None, None, None, YesNo(t.Into), S("NO"), None }));
 

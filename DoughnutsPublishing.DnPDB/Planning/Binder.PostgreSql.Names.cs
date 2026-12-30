@@ -5,13 +5,11 @@ internal sealed partial class Binder
 {
     private string[]? _path;
     /// <summary>The schemas to look in. A single one comes from a definition, where public is looked in as well.</summary>
+    public Root Root => root;
     public string[] Path => _path ??= schema.Contains('\0') ? schema.Split('\0', StringSplitOptions.RemoveEmptyEntries) : [schema, _dialect.DefaultSchema];
 
-    /// <summary>Another catalog that can know types, for temporary tables.</summary>
-    public Catalog? AlsoTypes { get; init; }
     /// <summary>A table whose columns can know types, where there is no catalog.</summary>
     public TableDef? Hints { get; init; }
-    public Root Root => root;
 
     private object? FindPg(ObjectName name)
     {
@@ -27,8 +25,7 @@ internal sealed partial class Binder
 
     private object? FindTypePg(ObjectName name)
     {
-        foreach (var catalog in AlsoTypes == null ? [root.Catalog] : new[] { root.Catalog, AlsoTypes })
-            foreach (var s in name.Schema != null ? [name.Schema] : Path) if (catalog.FindType(s, name.Name) is { } found) return found;
+        foreach (var s in name.Schema != null ? [name.Schema] : Path) if (root.Catalog.FindType(s, name.Name) is { } found) return found;
         return null;
     }
 
@@ -53,7 +50,7 @@ internal sealed partial class Binder
         if (w.Name.Name is ['_', ..] && FindTypePg(w.Name with { Name = w.Name.Name[1..] }) is EnumDef inside) return SqlType.ArrayOf(new SqlType(SqlTypeCode.Enum) { Enum = inside });
         // Every table and view is a type too
         if (FindPg(w.Name) is { } relation and (TableDef or ViewDef)) return RowType(relation);
-        throw Err.Make("42704", $"There is no type {w.Name}.", w.Pos);
+        throw w.IsRow ? NoTable(root.Catalog, w.Name, w.Pos) : Err.Make("42704", $"There is no type {w.Name}.", w.Pos);
     }
 
     public SqlType RowType(object relation) => new(SqlTypeCode.Array) { Variant = Variant.Row, Fields = relation is TableDef t ? [.. t.Shown.Select(c => new Col(c.Name, c.Type))] : ColumnsOf((ViewDef)relation) };

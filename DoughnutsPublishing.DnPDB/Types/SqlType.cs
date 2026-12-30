@@ -36,7 +36,7 @@ internal enum Variant : byte
     /// <summary>An array whose values are the fields of a row.</summary>
     Row,
     /// <summary>The number of something in the catalog, which is shown as its name: a table, or a type.</summary>
-    RegClass, RegType, RegProc
+    RegClass, RegType, RegProc, RegProcedure, RegNamespace
 }
 
 /// <summary>The values of a type made with CREATE TYPE, each with the number by which it sorts. Two are the same type if their names are.</summary>
@@ -54,7 +54,13 @@ internal sealed record EnumDef(string Schema, string Name, (string Label, long O
 /// A declared or derived type. <c>Length</c> is the length of strings, the precision of numbers and the digits of an interval's
 /// leading field, or -1 without a limit. <c>Scale</c> is the number of decimals, also of seconds.
 /// </summary>
-internal sealed record WantedType(ObjectName Name, string? Column, int Pos);
+internal sealed record WantedType(ObjectName Name, string? Column, int Pos)
+{
+    /// <summary>Whether it is written table%ROWTYPE.</summary>
+    public bool IsRow { get; init; }
+    /// <summary>Where table.column%TYPE ends in the text.</summary>
+    public int End { get; init; } = -1;
+}
 
 internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0, IntervalField From = default, IntervalField To = default)
 {

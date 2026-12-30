@@ -55,31 +55,36 @@ internal sealed partial class Binder
 
     private (ChangePlan, TableDef) Insert(InsertStatement s, Cte_? ctes)
     {
-        var t = Table(s.Table, s.Pos);
+        var view = ViewOf(s.Table);
+        var instead = view != null && IsInstead(view, TriggerEvent.Insert);
+        var written = view == null || instead ? null : Written(view, s.Pos);
+        var t = instead ? Standing(view!) : written?.Table ?? Table(s.Table, s.Pos);
         if (s.Source == null)
         {
             var one = new OneRowInto(NewSlot());
-            if (s.Conflict != null) return (Upsert(s, t, one, one.Out[0], []), t);
-            return (new InsertPlan(t, one, one.Out[0], [], false) { Output = _dialect.Postgres ? Returning(s, t, []) : Output(s, t, null) }, t);
+            if (instead) return (new InsteadPlan(t, TriggersOf(view!, t), TriggerEvent.Insert, one, one.Out[0], [], null) { Output = Returning(s, t, []) }, t);
+            if (s.Conflict != null) return (Upsert(s, t, one, one.Out[0], [], written), t);
+            return (new InsertPlan(t, one, one.Out[0], [], false) { Output = _dialect.Postgres ? Returning(s, t, [], written) : Output(s, t, null) }, t);
         }
-        var columns = Targets(t, s.Columns, s.Pos);
+        var columns = written != null ? Targets(written, s.Columns, s.Pos) : Targets(t, s.Columns, s.Pos);
         // All values are given, also those of columns that fill themselves, or only the others
         if (_dialect.TSql && s.Columns == null && !(s.Source.Body is ValuesBody { Rows: [{ Count: var given }, ..] } && given == columns.Length && !Array.Exists(t.Columns, c => c.Identity is { Always: true } || c.Generated != null)))
             columns = Array.FindAll(columns, i => !IsAutomatic(t.Columns[i]));
         Bound_ source;
         if (s.Source is { Body: ValuesBody v, With: null, OrderBy: null, Offset: null, Fetch: null })
         {
-            var width = v.Rows[0].Count;
-            Width(width);
             var scope = new Scope(null, ctes) { Place = "VALUES" };
-            var rows = v.Rows.ConvertAll(r =>
+            var all = _dialect.Postgres ? v.Rows.ConvertAll(r => Spread(r, scope)) : v.Rows;
+            var width = all[0].Count;
+            Width(width);
+            var rows = all.ConvertAll(r =>
             {
                 if (r.Count != width) throw Err.Make("42826", "The rows of VALUES do not have the same length.", s.Pos);
                 _taken = [];
                 return r.Select((e, i) =>
                 {
                     CheckGiven(t.Columns[columns[i]], e is DefaultExpr, s.OverridingSystem, e.Pos >= 0 ? e.Pos : s.Pos);
-                    return e is DefaultExpr ? DefaultOf(t, columns[i]) : Assignable(Bind(e, scope), t.Columns[columns[i]], e.Pos);
+                    return e is DefaultExpr ? instead ? new XConst(SqlValue.Null, t.Columns[columns[i]].Type) : DefaultOf(t, columns[i]) : Assignable(Bind(e, scope), t.Columns[columns[i]], e.Pos);
                 }).ToArray();
             });
             var slot = NewSlot();
@@ -103,14 +108,16 @@ internal sealed partial class Binder
             }
         }
         if (s.Top is { } top) source = source with { Op = new LimitOp(source.Op, Top(top, ctes)) };
-        if (s.Conflict != null) return (Upsert(s, t, source.Op, source.Slot, columns), t);
-        return (new InsertPlan(t, source.Op, source.Slot, columns, s.OverridingSystem == false) { Output = _dialect.Postgres ? Returning(s, t, []) : Output(s, t, null), System = s.OverridingSystem == true }, t);
+        if (instead) return (new InsteadPlan(t, TriggersOf(view!, t), TriggerEvent.Insert, source.Op, source.Slot, columns, null) { Output = Returning(s, t, []) }, t);
+        if (s.Conflict != null) return (Upsert(s, t, source.Op, source.Slot, columns, written), t);
+        return (new InsertPlan(t, source.Op, source.Slot, columns, s.OverridingSystem == false) { Output = _dialect.Postgres ? Returning(s, t, [], written) : Output(s, t, null), System = s.OverridingSystem == true }, t);
 
         void Width(int n)
         {
             // Without names, the columns that are left get their defaults
             if (_dialect.Postgres && s.Columns == null && n < columns.Length) columns = columns[..n];
             if (n != columns.Length) throw Err.Make("42601", $"INSERT has {columns.Length} column(s) and {n} value(s).", s.Pos);
+            if (Array.IndexOf(columns, -1) is >= 0 and var computed) throw Err.Make("0A000", $"Column {written!.Cols[computed].Name} of the view {view!.Name} is computed, and cannot be set.", s.Pos);
         }
     }
 

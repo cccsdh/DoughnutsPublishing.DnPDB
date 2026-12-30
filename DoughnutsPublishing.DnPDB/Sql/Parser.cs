@@ -45,7 +45,7 @@ internal sealed partial class Parser
                 if (p.Current.Kind != TokenKind.End && !p.IsSymbol(";")) throw p.Unexpected();
                 statements.Add(s with { Writes = p._writes, Text = sql[start..p.Previous.End] });
             }
-            return new Script(sql, statements, p._parameters);
+            return new Script(sql, statements, p._parameters) { Dialect = dialect };
         }
         catch (DnpDbException ex) when (ex.Position >= 0) { throw ex.Locate(sql); }
     }
@@ -129,7 +129,7 @@ internal sealed partial class Parser
     }
 
     private bool IsReserved(string word) => (_dialect.TSql ? TSqlReserved : _dialect.Postgres ? PostgresReserved : Reserved).Contains(word);
-    private bool IsName => Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !IsReserved(Current.Text) && !(_dialect.Db2Syntax && StartsDb2Clause);
+    private bool IsName => Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !IsReserved(Current.Text) && !(_dialect.Db2Syntax && StartsDb2Clause) && !(_variables != null && Current.Text == "LOOP");
     /// <summary>Whether an alias without AS follows.</summary>
     private bool IsAlias => IsName && !(_dialect.TSql && StartsTSqlClause);
 
@@ -326,6 +326,20 @@ internal sealed partial class Parser
     private bool StartsQuery(int at = 0) => Peek(at) is { Kind: TokenKind.Word, Text: "SELECT" or "VALUES" or "WITH" or "TABLE" };
 
     /// <summary>Whether a parenthesis here holds a query, possibly inside more of them.</summary>
+    // Whether a comma stands behind the parentheses that open at the next token
+    private bool EndsWithComma()
+    {
+        var (n, depth) = (1, 0);
+        do
+        {
+            if (Peek(n).Kind == TokenKind.End) return false;
+            if (IsSymbolAt(n, "(")) depth++;
+            else if (IsSymbolAt(n, ")")) depth--;
+            n++;
+        } while (depth > 0);
+        return IsSymbolAt(n, ",");
+    }
+
     private bool StartsNestedQuery()
     {
         var n = 0;
@@ -447,7 +461,8 @@ internal sealed partial class Parser
         {
             return new ValuesBody(Separated(() =>
             {
-                if (!IsSymbol("(") || StartsNestedQuery()) return [ParseExpr()];
+                // ((SELECT ...), 2) is a row with a query in it
+                if (!IsSymbol("(") || StartsNestedQuery() && !(IsSymbolAt(1, "(") && EndsWithComma())) return [ParseExpr()];
                 _i++;
                 var row = Separated(ParseExprOrDefault);
                 ExpectSymbol(")");

@@ -235,9 +235,14 @@ internal sealed partial class Binder
     /// <summary>Adds the row id to a query, which must read one table row by row.</summary>
     private Col[] Identified(SelectBody s, bool grouped, Scope scope, List<X> items, Col[] cols)
     {
+        if (!grouped && !s.Distinct && scope.Sources is [{ Table: null, Cols: [.., { Name: RowId } id] } view])
+        {
+            items.Add(view.Column(view.Cols.Length - 1));
+            return [.. cols, id];
+        }
         if (grouped || s.Distinct || scope.Sources.FindAll(x => x.Table != null) is not [var source]) throw Err.Make("42809", "Only a query that reads one table, without DISTINCT or GROUP BY, can be changed.");
         items.Add(new XCol(source.Slot, source.Table!.Columns.Length, SqlType.BigInt, RowId));
-        return [.. cols, new Col(RowId, SqlType.BigInt) { Origin = (source.Table.Schema, source.Table.Name, RowId) }];
+        return [.. cols, new Col(RowId, SqlType.BigInt) { Hidden = _dialect.Postgres, Origin = (source.Table.Schema, source.Table.Name, RowId) }];
     }
 
     private Bound_ Identified(Func<Bound_> bind)
