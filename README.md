@@ -187,3 +187,8 @@ dotnet run -c Release --project DoughnutsPublishing.DnPDB.Benchmarks
 ```
 
 `EFSpecTests` runs Microsoft's conformance tests for EF Core providers. `docs/conformance.md` has the result.
+
+## Roadmap
+
+- Support additional SQL dialects: Oracle, DB2, SQL Server, MySQL, DuckDB, and Firebird.
+- Improve benchmarks and performance measurement.
