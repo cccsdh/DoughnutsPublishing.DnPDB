@@ -11,7 +11,7 @@ internal sealed partial class Parser
         var t = Current;
         if (_dialect.TSql && TSqlStatement() is { } other) return other;
         if (_dialect.Postgres && PgStatement() is { } own) return own;
-        if (IsSymbol("(") || StartsQuery()) return new QueryStatement(ParseQueryExpression());
+        if (IsSymbol("(") || StartsQuery()) return OfQuery(ParseQueryExpression());
         if (t.Kind != TokenKind.Word) throw Unexpected("a statement");
         if (_dialect.Db2Syntax && Db2Statement() is { } special) return special;
         _i++;
@@ -413,7 +413,9 @@ internal sealed partial class Parser
         if (_dialect.TSql && Try("INDEX")) return TSqlIndex(null);
         var name = Try("CONSTRAINT") ? Name("a constraint name") : null;
         ConstraintSpec c;
-        if (Try("PRIMARY")) { Expect("KEY"); c = new KeySpec(true, KeyList(), true); }
+        if (_dialect.Postgres && Is("EXCLUDE")) throw Err.Unsupported("An exclusion constraint", Current.Start);
+        if (_dialect.Postgres && (Is("PRIMARY") || Is("UNIQUE"))) c = PgKey();
+        else if (Try("PRIMARY")) { Expect("KEY"); c = new KeySpec(true, KeyList(), true); }
         else if (Try("UNIQUE")) { var distinct = NullsDistinct(); c = new KeySpec(false, KeyList(), distinct); }
         else if (Try("CHECK")) { if (_dialect.TSql) TSqlStorage(); c = new CheckSpec(InParentheses()); }
         else
@@ -425,7 +427,8 @@ internal sealed partial class Parser
             c = ParseReferences(columns);
         }
         c.Name = name;
-        ConstraintTiming();
+        if (_dialect.Postgres) { if (Try("NO")) Expect("INHERIT"); PgTiming(c); }
+        else ConstraintTiming();
         return c;
     }
 

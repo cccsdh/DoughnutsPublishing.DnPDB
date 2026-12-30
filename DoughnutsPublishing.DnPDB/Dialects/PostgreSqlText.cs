@@ -35,6 +35,7 @@ internal static class PostgreSqlText
         SqlTypeCode.IntervalYM or SqlTypeCode.IntervalDT or SqlTypeCode.Interval => "interval",
         SqlTypeCode.Json => t.Variant == Variant.Jsonb ? "jsonb" : "json",
         SqlTypeCode.Array => NameOf(t.Element!, plain) + "[]",
+        SqlTypeCode.Enum => t.Enum is not { } e ? t.Variant.ToString().ToLowerInvariant() : e.Schema == "public" ? Quoted(e.Name) : $"{Quoted(e.Schema)}.{Quoted(e.Name)}",
         _ => t.Code.ToString().ToLowerInvariant()
     };
 
@@ -56,6 +57,9 @@ internal static class PostgreSqlText
         _ => NameOf(t, true)
     };
 
+    /// <summary>A name as it is written in SQL.</summary>
+    public static string Quoted(string name) => PostgreSqlFunctions.Identifier(name);
+
     private static string Of(int length) => length < 0 ? "" : $"({length})";
     private static string Digits(SqlType t) => t.Scale >= 6 ? "" : $"({t.Scale})";
 
@@ -70,7 +74,7 @@ internal static class PostgreSqlText
             case Kind.Integer: return v.Bits.ToString(Inv);
             case Kind.Decimal: return type.Variant == Variant.Money ? (v.AsDecimal < 0 ? "-$" : "$") + Math.Abs(v.AsDecimal).ToString("#,##0.00", Inv) : v.AsDecimal.ToString(Inv);
             case Kind.Double: return Double(v.AsDouble, type.Code == SqlTypeCode.Real);
-            case Kind.String or Kind.Json: return v.AsString;
+            case Kind.String or Kind.Json or Kind.Enum: return v.AsString;
             case Kind.Binary: return "\\x" + System.Convert.ToHexStringLower(v.AsBytes);
             case Kind.Date: return v.AsDate.ToString("yyyy-MM-dd", Inv);
             case Kind.Time: return Clock(v.Bits);
@@ -228,6 +232,7 @@ internal static class PostgreSqlText
             case SqlTypeCode.Interval: return Fit(PostgreSqlDates.ReadInterval(s, to) ?? throw Bad(s, to), to);
             case SqlTypeCode.Date or SqlTypeCode.Time or SqlTypeCode.Timestamp or SqlTypeCode.TimestampTz: return PostgreSqlDates.Read(s, to, zone);
             case SqlTypeCode.Array: return SqlValue.Array(Items(s, to.Element!, zone));
+            case SqlTypeCode.Enum when to.Enum is { } e: return e.Find(s) ?? throw Err.Make("22P02", $"'{Short(s)}' is no value of {NameOf(to)}. It has {string.Join(", ", e.Values.Take(20).Select(x => x.Label))}.");
             default: throw Err.Make("42846", $"A string cannot be converted to {NameOf(to)}.");
         }
     }
@@ -403,6 +408,8 @@ internal static class PostgreSqlText
                 for (var i = 0; i < items.Length; i++) items[i] = Cast(v.AsArray[i], from.Element!, to.Element!, zone);
                 return SqlValue.Array(items);
         }
+        if (v.Kind == Kind.Enum && to.IsNumber) return Whole(v.Bits, to);
+        if (v.Kind == Kind.Enum && to.Enum is { } labels) return labels.Find(v.AsString) ?? v;
         if (v.Kind == Kind.Json) return PostgreSqlJson.Scalar(v.AsString, to, zone);
         return v.Kind == to.Kind ? Fit(v, to) : throw Err.Make("42846", $"{NameOf(from)} cannot be converted to {NameOf(to)}.");
     }
@@ -411,6 +418,9 @@ internal static class PostgreSqlText
     public static int Conversion(SqlType a, SqlType b)
     {
         if (a.IsNull || b.IsNull || a.Variant == Variant.Unknown) return 0;
+        if (a.Code == SqlTypeCode.Enum && a.Enum == null) return b.IsInteger || a.Variant == b.Variant ? 0 : b.IsString ? 1 : 3;
+        if (b.Code == SqlTypeCode.Enum && b.Enum == null) return a.IsInteger || a.IsString ? 0 : 3;
+        if (a.Enum != null && b.Enum != null) return a.Enum == b.Enum ? 0 : 3;
         if (a.Variant == Variant.Row || b.Variant == Variant.Row) return b.Variant == a.Variant ? 0 : b.IsString ? 1 : 3;
         if (a.IsNumber && b.IsNumber)
         {
@@ -446,6 +456,7 @@ internal static class PostgreSqlText
         if (IsUnknown(a)) return b;
         if (IsUnknown(b)) return a;
         if (a.Variant == Variant.Row || b.Variant == Variant.Row) return null;
+        if (a.Code == SqlTypeCode.Enum || b.Code == SqlTypeCode.Enum) return a.Code == b.Code && a.Enum == b.Enum && a.Variant == b.Variant ? a : a.Enum == null && b.Enum == null && (a.IsInteger || b.IsInteger) ? SqlType.BigInt : null;
         if (a.IsNumber && b.IsNumber)
         {
             var wider = Rank(a) >= Rank(b) ? a : b;

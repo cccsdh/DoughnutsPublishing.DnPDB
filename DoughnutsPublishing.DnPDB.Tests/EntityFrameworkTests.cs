@@ -118,6 +118,12 @@ public class EntityFrameworkTests
     protected virtual sbyte SmallestByte => sbyte.MinValue;
     /// <summary>The decimals of 10.0 / 3.</summary>
     protected virtual int QuotientScale => 10;
+    /// <summary>How many ticks the last decimal of a second has.</summary>
+    protected virtual int SmallestTicks => 1;
+    /// <summary>Whether a time keeps the offset that it came with.</summary>
+    protected virtual bool KeepsOffsets => true;
+    /// <summary>Whether LIKE without ESCAPE takes a backslash as one.</summary>
+    protected virtual bool BackslashEscapes => false;
 
     /// <summary>Lets the same tests run through a server.</summary>
     protected virtual string Through(string text) => text;
@@ -189,9 +195,9 @@ public class EntityFrameworkTests
         var e = new Everything
         {
             Id = Guid.NewGuid(), Byte = 255, SByte = SmallestByte, Short = -5, UShort = ushort.MaxValue, UInt = uint.MaxValue, ULong = ulong.MaxValue, Float = 1.5f,
-            Double = -2.25e10, Char = 'é', Date = new(2024, 2, 29), Time = new TimeOnly(1, 2, 3).Add(TimeSpan.FromTicks(1234567)),
-            Span = new TimeSpan(-1, 2, 3, 4, 5), Local = new DateTime(2024, 2, 29, 1, 2, 3).AddTicks(7654321),
-            Zoned = new DateTimeOffset(2024, 2, 29, 1, 2, 3, TimeSpan.FromHours(-5)).AddTicks(7654321), Precise = 123456789012345678.0123456789m, Tags = ["a", "b'c"]
+            Double = -2.25e10, Char = 'é', Date = new(2024, 2, 29), Time = new TimeOnly(1, 2, 3).Add(TimeSpan.FromTicks(1234567 / SmallestTicks * SmallestTicks)),
+            Span = new TimeSpan(-1, 2, 3, 4, 5), Local = new DateTime(2024, 2, 29, 1, 2, 3).AddTicks(7654321 / SmallestTicks * SmallestTicks),
+            Zoned = new DateTimeOffset(2024, 2, 29, 1, 2, 3, TimeSpan.FromHours(KeepsOffsets ? -5 : 0)).AddTicks(7654321 / SmallestTicks * SmallestTicks), Precise = 123456789012345678.0123456789m, Tags = ["a", "b'c"]
         };
         await using (var db = Open())
         {
@@ -290,7 +296,7 @@ public class EntityFrameworkTests
         await Is(1, i => string.IsNullOrWhiteSpace(i.Code));
         await Is(1, i => string.IsNullOrEmpty(i.Code));
         await Is(1, i => i.Code + "!" == "A-1!");
-        await Is(1, i => EF.Functions.Like(i.Notes, "a\\b"));
+        await Is(BackslashEscapes ? 0 : 1, i => EF.Functions.Like(i.Notes, "a\\b"));
         await Is(1, i => string.Compare(i.Code, "A-1") > 0 && i.Amount == 20);
         await Is(4, i => i.Id.ToString() != "");
         CollectionAssert.AreEquivalent(new[] { "one/A-1", "one/A-2", "one/", "two/ b_3 " }, await db.Items.Select(i => i.Batch!.Name + "/" + i.Code).ToListAsync());

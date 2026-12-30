@@ -66,7 +66,7 @@ internal static partial class PostgreSqlFunctions
         {
             "text" => SqlType.Clob, "int" => SqlType.Integer, "bigint" => SqlType.BigInt, "smallint" => SqlType.SmallInt, "numeric" => SqlType.Numeric, "float" => SqlType.Double, "real" => SqlType.Real,
             "bool" => SqlType.Boolean, "date" => SqlType.Date, "time" => SqlType.Time with { Scale = 6 }, "timestamp" => SqlType.Timestamp with { Scale = 6 }, "timestamptz" => SqlType.TimestampTz with { Scale = 6 },
-            "interval" => SqlType.Interval, "uuid" => SqlType.Uuid, "bytea" => SqlType.VarBinary, "json" => SqlType.Json, "jsonb" => SqlType.Jsonb,
+            "regclass" => new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegClass }, "regtype" => new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegType }, "interval" => SqlType.Interval, "uuid" => SqlType.Uuid, "bytea" => SqlType.VarBinary, "json" => SqlType.Json, "jsonb" => SqlType.Jsonb,
             _ => throw Err.Internal(s)
         };
     }
@@ -517,6 +517,12 @@ internal static partial class PostgreSqlFunctions
 
     // ---- The rest
 
+    private static SqlValue Try(Func<SqlValue> look)
+    {
+        try { return look(); }
+        catch (DnpDbException) { return SqlValue.Null; }
+    }
+
     private static void Others()
     {
         foreach (var type in new[] { "timestamp", "timestamptz", "interval" }) Add($"to_char({type},text) text", (c, v, _) => S(PostgreSqlFormat.Date(v[0], v[1].AsString, c.Zone)));
@@ -527,7 +533,8 @@ internal static partial class PostgreSqlFunctions
         Add("version() text", _ => S("PostgreSQL 18.0 (DnPDB)"));
         foreach (var name in new[] { "current_user", "session_user", "current_role", "user", "system_user" }) Add(name + "() text", _ => S("postgres"));
         foreach (var name in new[] { "current_catalog", "current_database" }) Add(name + "() text", (c, _, _) => S(c.Session.Database.Name));
-        Add("current_schema() text", (c, _, _) => S(c.Session.Schema));
+        Add("current_schema() text", (c, _, _) => c.Session.Schema is { Length: > 0 } s ? S(s) : SqlValue.Null);
+        Add("current_schemas(bool) text[]", (c, v, _) => SqlValue.Array([.. (v[0].IsTrue ? c.Session.Path.Prepend("pg_catalog") : c.Session.Path).Where(s => s == "pg_catalog" || c.Root.Catalog.Schema(s) != null).Select(S)]));
         Add("pg_backend_pid() int", _ => N(Environment.ProcessId));
         Add("gen_random_uuid() uuid", (_, _, _) => SqlValue.Uuid(Guid.NewGuid()), isVolatile: true);
         Add("uuidv4() uuid", (_, _, _) => SqlValue.Uuid(Guid.NewGuid()), isVolatile: true);
@@ -537,6 +544,45 @@ internal static partial class PostgreSqlFunctions
         Add("num_nonnulls(...any) int", v => N(v.Count(x => !x.IsNull)), strict: false);
         Add("current_setting(text|bool) text", (c, v, _) => c.Session.Setting(v[0].AsString) is { } s ? S(s) : v.Length > 1 && v[1].IsTrue ? SqlValue.Null : throw Err.Make("42704", $"There is no setting \"{v[0].AsString}\"."));
         Add("set_config(text,text,bool) text", (c, v, _) => { c.Session.Configure(v[0].AsString.ToLowerInvariant(), v[1].IsNull ? null : v[1].AsString, v[2].IsTrue); return S(c.Session.Setting(v[0].AsString) ?? ""); }, strict: false, isVolatile: true);
+        // What EF Core's provider for DnPDB writes, in ISO SQL or of its own
+        foreach (var type in new[] { "int", "bigint" })
+        {
+            Add($"bitand({type},{type}) {type}", v => N(v[0].Bits & v[1].Bits));
+            Add($"bitor({type},{type}) {type}", v => N(v[0].Bits | v[1].Bits));
+            Add($"bitxor({type},{type}) {type}", v => N(v[0].Bits ^ v[1].Bits));
+            Add($"bitnot({type}) {type}", v => N(~v[0].Bits));
+        }
+        Add("iso_interval(int) interval", v => SqlValue.Interval(0, (int)v[0].Bits, 0));
+        Add("iso_interval(interval) interval", v => v[0]);
+        Add("round_half_even(numeric|int) numeric", v => D(Math.Round(v[0].AsDecimal, v.Length > 1 ? (int)v[1].Bits : 0, MidpointRounding.ToEven)));
+        Add("round_half_even(float|int) float", v => F(Math.Round(v[0].AsDouble, v.Length > 1 ? (int)v[1].Bits : 0, MidpointRounding.ToEven)));
+        Add("random_uuid() uuid", (_, _, _) => SqlValue.Uuid(Guid.NewGuid()), isVolatile: true);
+        Add("nextval(regclass) bigint", (c, v, _) => PostgreSqlCatalog.Next(c, v[0]), isVolatile: true);
+        Add("currval(regclass) bigint", (c, v, _) => PostgreSqlCatalog.Current(c, v[0]), isVolatile: true);
+        Add("setval(regclass,bigint|bool) bigint", (c, v, _) => PostgreSqlCatalog.Set(c, v[0], v[1].Bits, v.Length < 3 || v[2].IsTrue), isVolatile: true);
+        Add("lastval() bigint", (c, _, _) => PostgreSqlCatalog.Last(c), isVolatile: true);
+        Add("pg_get_serial_sequence(text,text) text", (c, v, _) => PostgreSqlCatalog.OwnedBy(c, v[0].AsString, v[1].AsString));
+        Add("to_regclass(text) regclass", (c, v, _) => Try(() => PostgreSqlCatalog.Look(new Binder(c.Root, c.Session.SearchPath, [], false), v[0].AsString, Variant.RegClass)));
+        Add("to_regtype(text) regtype", (c, v, _) => Try(() => PostgreSqlCatalog.Look(new Binder(c.Root, c.Session.SearchPath, [], false), v[0].AsString, Variant.RegType)));
+        Add("format_type(bigint,int) text", (c, v, _) => PostgreSqlCatalog.TypeOf(c, v[0], v[1]), strict: false);
+        Add("pg_get_indexdef(bigint) text", (c, v, _) => PostgreSqlCatalog.IndexText(c, v[0].Bits));
+        Add("pg_get_indexdef(bigint,int,bool) text", (c, v, _) => PostgreSqlCatalog.IndexText(c, v[0].Bits, (int)v[1].Bits));
+        Add("pg_get_constraintdef(bigint|bool) text", (c, v, _) => PostgreSqlCatalog.ConstraintText(c, v[0].Bits));
+        Add("pg_get_viewdef(bigint|bool) text", (c, v, _) => PostgreSqlCatalog.ViewText(c, v[0].Bits));
+        Add("pg_get_expr(text,bigint|bool) text", v => v[0]);
+        Add("pg_get_userbyid(bigint) text", _ => S("postgres"));
+        Add("pg_table_is_visible(bigint) bool", (c, v, _) => PostgreSqlCatalog.Visible(c, v[0].Bits));
+        Add("pg_type_is_visible(bigint) bool", _ => SqlValue.True);
+        foreach (var name in new[] { "pg_relation_size", "pg_table_size", "pg_total_relation_size" }) Add(name + "(regclass) bigint", (c, v, _) => PostgreSqlCatalog.Size(c, v[0].Bits));
+        Add("pg_database_size(text) bigint", _ => N(8192));
+        foreach (var name in new[] { "obj_description(bigint|text)", "col_description(bigint,int)", "shobj_description(bigint,text)" }) Add(name + " text", _ => SqlValue.Null);
+        foreach (var name in new[] { "has_table_privilege", "has_schema_privilege", "has_database_privilege", "has_sequence_privilege" }) { Add(name + "(any,text) bool", _ => SqlValue.True); Add(name + "(any,any,text) bool", _ => SqlValue.True); }
+        foreach (var name in new[] { "pg_advisory_lock", "pg_advisory_xact_lock", "pg_notify" }) Add(name + (name == "pg_notify" ? "(text,text) text" : "(bigint|int) text"), (_, _, _) => S(""), isVolatile: true);
+        foreach (var name in new[] { "pg_try_advisory_lock", "pg_try_advisory_xact_lock", "pg_advisory_unlock" }) Add(name + "(bigint|int) bool", (_, _, _) => SqlValue.True, isVolatile: true);
+        Add("enum_first(anyelement) anyelement", (_, _, t) => t[0].Enum is { } e ? e[0] : SqlValue.Null, strict: false);
+        Add("enum_last(anyelement) anyelement", (_, _, t) => t[0].Enum is { } e ? e[e.Values.Length - 1] : SqlValue.Null, strict: false);
+        Add("enum_range(anyelement) anyarray", (_, _, t) => t[0].Enum is { } e ? SqlValue.Array([.. e.Values.Select((_, i) => e[i])]) : SqlValue.Null, strict: false);
+        Add("enum_range(anyelement,anyelement) anyarray", (_, v, t) => t[0].Enum is { } e ? SqlValue.Array([.. e.Values.Select((_, i) => e[i]).Where(x => (v[0].IsNull || x.Bits >= v[0].Bits) && (v[1].IsNull || x.Bits <= v[1].Bits))]) : SqlValue.Null, strict: false);
         Add("pg_sleep(float) text", (c, v, _) => { if (c.Cancel.WaitHandle.WaitOne(TimeSpan.FromSeconds(Math.Max(0, v[0].AsDouble)))) throw Ctx.Cancelled(); return S(""); }, isVolatile: true);
     }
 }

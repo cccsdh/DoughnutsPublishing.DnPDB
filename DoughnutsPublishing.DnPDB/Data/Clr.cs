@@ -17,7 +17,7 @@ internal static class Clr
         SqlTypeCode.Numeric or SqlTypeCode.DecFloat => typeof(decimal),
         SqlTypeCode.Real => typeof(float),
         SqlTypeCode.Double => typeof(double),
-        SqlTypeCode.Char or SqlTypeCode.VarChar or SqlTypeCode.Clob or SqlTypeCode.Json => typeof(string),
+        SqlTypeCode.Char or SqlTypeCode.VarChar or SqlTypeCode.Clob or SqlTypeCode.Json or SqlTypeCode.Enum => typeof(string),
         SqlTypeCode.Binary or SqlTypeCode.VarBinary or SqlTypeCode.Blob => typeof(byte[]),
         SqlTypeCode.Date => typeof(DateOnly),
         SqlTypeCode.Time => typeof(TimeOnly),
@@ -46,7 +46,7 @@ internal static class Clr
         },
         Kind.Decimal => v.AsDecimal,
         Kind.Double => t.Code == SqlTypeCode.Real ? (object)(float)v.AsDouble : v.AsDouble,
-        Kind.String or Kind.Json => v.AsString,
+        Kind.String or Kind.Json or Kind.Enum => v.AsString,
         Kind.Binary => v.AsBytes.Clone(), // the stored bytes must not change
         Kind.Date => v.AsDate,
         Kind.Time => new TimeOnly(v.Bits),
@@ -81,6 +81,8 @@ internal static class Clr
         if (type == typeof(object)) return ToObject(v, t);
         type = Nullable.GetUnderlyingType(type) ?? type;
         if (type.IsEnum && v.Kind == Kind.Integer) return Enum.ToObject(type, v.Bits);
+        // The names of a database are often in snake_case
+        if (type.IsEnum && v.Kind == Kind.Enum && Enum.TryParse(type, v.AsString.Replace("_", "").Replace(" ", "").Replace("-", ""), true, out var named)) return named!;
         var code = Type.GetTypeCode(type);
         switch (v.Kind)
         {
@@ -98,7 +100,7 @@ internal static class Clr
                     whole = d;
                 }
                 return System.Convert.ChangeType(whole, code, CultureInfo.InvariantCulture);
-            case Kind.String or Kind.Json:
+            case Kind.String or Kind.Json or Kind.Enum:
                 if (code == TypeCode.String) return v.AsString;
                 if (code == TypeCode.Char && v.AsString.Length == 1) return v.AsString[0];
                 if (type == typeof(char[])) return v.AsString.ToCharArray();

@@ -38,11 +38,14 @@ internal sealed partial class Parser
         List<Expr>? keys = null;
         Expr? keysWhere = null, where = null;
         string? constraint = null;
+        var texts = new List<string>();
         if (TrySymbol("("))
         {
             keys = Separated(() =>
             {
-                var e = ParseExpr();
+                var source = Source(ParseExpr);
+                var e = source.E;
+                texts.Add(source.Sql);
                 // The operator class of an index
                 if (Current.Kind is TokenKind.Word && IsName) _i++;
                 return e is CollateExpr c ? c.E : e;
@@ -52,13 +55,13 @@ internal sealed partial class Parser
         }
         else if (Try("ON", "CONSTRAINT")) constraint = Name("a constraint name");
         Expect("DO");
-        if (Try("NOTHING")) return new ConflictClause(keys, keysWhere, constraint, null, null) { Pos = position };
+        if (Try("NOTHING")) return new ConflictClause(keys, keysWhere, constraint, null, null) { Pos = position, Texts = texts };
         if (keys == null && constraint == null) throw Err.Syntax("ON CONFLICT DO UPDATE needs to know which columns or constraint.", position);
         Expect("UPDATE");
         Expect("SET");
         var set = ParseAssignments();
         if (Try("WHERE")) where = ParseExpr();
-        return new ConflictClause(keys, keysWhere, constraint, set, where) { Pos = position };
+        return new ConflictClause(keys, keysWhere, constraint, set, where) { Pos = position, Texts = texts };
     }
 
     private ChangeStatement PgUpdate()

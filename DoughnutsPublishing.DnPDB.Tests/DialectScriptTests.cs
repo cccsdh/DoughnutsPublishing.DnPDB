@@ -44,6 +44,12 @@ public class PostgreSqlScriptTests
     [TestMethod]
     [DynamicData(nameof(Cases))]
     public void Script(string file, string name) => SqlScriptTests.RunCase(Memory, file, name);
+
+    /// <summary>What pg_dump wrote from a PostgreSQL database, and what that database answers.</summary>
+    [TestMethod]
+    [DataRow("copy")]
+    [DataRow("inserts")]
+    public void Dump(string how) => SqlScriptTests.RunCase(Memory, "postgresql/dump/questions.sql", "Questions", $"postgresql/dump/shop-{how}.sql");
 }
 
 [TestClass]
@@ -60,6 +66,15 @@ public class EntityFrameworkOnSqlServerTests : EntityFrameworkTests
     // TINYINT has no sign there
     protected override sbyte SmallestByte => 0;
     protected override int QuotientScale => 6;
+}
+
+[TestClass]
+public class EntityFrameworkOnPostgreSqlTests : EntityFrameworkTests
+{
+    protected override DnpDialect Dialect => DnpDialect.PostgreSql;
+    protected override int SmallestTicks => 10;
+    protected override bool KeepsOffsets => false;
+    protected override bool BackslashEscapes => true;
 }
 
 [TestClass]

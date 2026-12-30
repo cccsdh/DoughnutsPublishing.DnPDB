@@ -38,6 +38,9 @@ internal sealed class PostgreSql(string connection, string database) : IDatabase
                 while (r.Read()) rows.Add(string.Join(" | ", Enumerable.Range(0, r.FieldCount).Select(i => Text(r, i))));
             }
             while (r.NextResult());
+            r.Close();
+            // The driver reads the types only once
+            if (System.Text.RegularExpressions.Regex.IsMatch(sql, @"\b(TYPE|DOMAIN)\b")) _db!.ReloadTypes();
             return any ? rows.Count == 0 ? "rows" : "rows\n" + string.Join("\n", rows) : $"count {r.RecordsAffected}";
         }
         catch (PostgresException ex) { return $"error {ex.SqlState} {ex.MessageText}"; }

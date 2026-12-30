@@ -23,7 +23,7 @@ internal static class Convert
             case SqlTypeCode.VarChar or SqlTypeCode.Clob when v.Kind == Kind.String && (to.Length < 0 || v.AsString.Length <= to.Length):
             case SqlTypeCode.Boolean when v.Kind == Kind.Boolean:
             // The binder made them what they have to be
-            case SqlTypeCode.Interval or SqlTypeCode.Array when v.Kind is Kind.Interval or Kind.Array:
+            case SqlTypeCode.Interval or SqlTypeCode.Array or SqlTypeCode.Enum when v.Kind is Kind.Interval or Kind.Array or Kind.Enum:
                 return v;
         }
         return To(v, to, null, zone, true, column);

@@ -3,7 +3,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 internal enum SqlTypeCode : byte
 {
     Null, Boolean, TinyInt, SmallInt, Integer, BigInt, Numeric, DecFloat, Real, Double, Char, VarChar, Clob, Binary, VarBinary, Blob,
-    Date, Time, Timestamp, TimestampTz, IntervalYM, IntervalDT, Uuid, Json, Interval, Array
+    Date, Time, Timestamp, TimestampTz, IntervalYM, IntervalDT, Uuid, Json, Interval, Array, Enum
 }
 
 internal enum IntervalField : byte { Year, Month, Day, Hour, Minute, Second }
@@ -34,13 +34,28 @@ internal enum Variant : byte
     Citext,
     Inet,
     /// <summary>An array whose values are the fields of a row.</summary>
-    Row
+    Row,
+    /// <summary>The number of something in the catalog, which is shown as its name: a table, or a type.</summary>
+    RegClass, RegType, RegProc
+}
+
+/// <summary>The values of a type made with CREATE TYPE, each with the number by which it sorts. Two are the same type if their names are.</summary>
+internal sealed record EnumDef(string Schema, string Name, (string Label, long Order)[] Values)
+{
+    /// <summary>What is between two values, so that others can come between them.</summary>
+    public const long Step = 1L << 32;
+    public bool Equals(EnumDef? other) => other != null && Schema == other.Schema && Name == other.Name;
+    public override int GetHashCode() => HashCode.Combine(Schema, Name);
+    public SqlValue this[int i] => SqlValue.Enum(Values[i].Order, Values[i].Label);
+    public SqlValue? Find(string label) => Array.FindIndex(Values, v => v.Label == label) is >= 0 and var i ? SqlValue.Enum(Values[i].Order, label) : null;
 }
 
 /// <summary>
 /// A declared or derived type. <c>Length</c> is the length of strings, the precision of numbers and the digits of an interval's
 /// leading field, or -1 without a limit. <c>Scale</c> is the number of decimals, also of seconds.
 /// </summary>
+internal sealed record WantedType(ObjectName Name, string? Column, int Pos);
+
 internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0, IntervalField From = default, IntervalField To = default)
 {
     public const int MaxPrecision = 28;
@@ -50,6 +65,12 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
     public SqlType? Element { get; init; }
     /// <summary>The columns of a row.</summary>
     public Col[]? Fields { get; init; }
+    /// <summary>The values that an enum has.</summary>
+    public EnumDef? Enum { get; init; }
+    /// <summary>The name of a type that the catalog must know, or that a table has: with a column, the type of that.</summary>
+    public WantedType? Wanted { get; init; }
+    /// <summary>The domain it was made with.</summary>
+    public string? Domain { get; init; }
     public static SqlType ArrayOf(SqlType element) => new(SqlTypeCode.Array) { Element = element };
 
     public static readonly SqlType
@@ -90,6 +111,7 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
         SqlTypeCode.Uuid => Kind.Uuid,
         SqlTypeCode.Interval => Kind.Interval,
         SqlTypeCode.Array => Kind.Array,
+        SqlTypeCode.Enum => Kind.Enum,
         _ => Kind.Json
     };
 
@@ -105,6 +127,7 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
         SqlTypeCode.Blob => "BINARY LARGE OBJECT",
         SqlTypeCode.TimestampTz => "TIMESTAMP WITH TIME ZONE",
         SqlTypeCode.IntervalYM or SqlTypeCode.IntervalDT => "INTERVAL",
+        SqlTypeCode.Enum => Enum?.Name ?? Variant.ToString().ToLowerInvariant(),
         SqlTypeCode.Array => Element == null ? "RECORD" : Element.Name + " ARRAY",
         _ => Code.ToString().ToUpperInvariant()
     };

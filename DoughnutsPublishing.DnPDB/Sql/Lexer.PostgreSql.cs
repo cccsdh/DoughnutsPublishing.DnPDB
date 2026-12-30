@@ -7,11 +7,43 @@ internal static partial class Lexer
 {
     private const string OperatorCharacters = "+-*/<>=~!@#%^&|`?";
 
+    // Whether the statement that ends here is COPY ... FROM stdin
+    private static bool Copies(List<Token> tokens)
+    {
+        var from = tokens.FindLastIndex(t => t is { Kind: TokenKind.Symbol, Text: ";" }) + 1;
+        if (from >= tokens.Count || tokens[from] is not { Kind: TokenKind.Word, Text: "COPY" }) return false;
+        for (var i = from; i + 1 < tokens.Count; i++) if (tokens[i] is { Kind: TokenKind.Word, Text: "FROM" } && tokens[i + 1] is { Kind: TokenKind.Word, Text: "STDIN" }) return true;
+        return false;
+    }
+
     /// <summary>What PostgreSQL writes in its own way: $1, $$text$$, E'text', numbers, and operators of any characters. True when it added a token.</summary>
     private static bool Postgres(string sql, ref int i, List<Token> tokens)
     {
         var (c, start) = (sql[i], i);
         var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
+        if (c == ';' && Copies(tokens))
+        {
+            // The data of COPY ... FROM stdin follows, up to a line with \.
+            tokens.Add(new(TokenKind.Symbol, ";", i, ++i));
+            var end = sql.IndexOf('\n', i);
+            var first = end < 0 ? sql.Length : end + 1;
+            var line = first;
+            for (; line < sql.Length; line = end + 1)
+            {
+                end = sql.IndexOf('\n', line) is >= 0 and var n ? n : sql.Length;
+                if (sql.AsSpan(line, end - line).TrimEnd('\r') is "\\.") break;
+            }
+            var data = sql[first..Math.Min(line, sql.Length)];
+            tokens.Add(new(TokenKind.String, data, i, i = line < sql.Length ? Math.Min(end + 1, sql.Length) : sql.Length));
+            tokens.Add(new(TokenKind.Symbol, ";", i, i));
+            return true;
+        }
+        // Commands of psql, such as \connect, stand on a line of their own
+        if (c == '\\' && (tokens.Count == 0 || tokens[^1] is { Kind: TokenKind.Symbol, Text: ";" } || sql.LastIndexOf('\n', i) is var before && sql.AsSpan(before + 1, i - before - 1).IsWhiteSpace()))
+        {
+            i = sql.IndexOf('\n', i) is >= 0 and var end ? end + 1 : sql.Length;
+            return true;
+        }
         if (c == '$')
         {
             if (char.IsAsciiDigit(next))

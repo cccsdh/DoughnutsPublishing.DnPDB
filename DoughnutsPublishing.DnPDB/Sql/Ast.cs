@@ -58,7 +58,12 @@ internal sealed record ArrayQueryExpr(Query Query) : Expr;
 /// <summary>a[n], and a[from:to] with Slice, where either side can be missing.</summary>
 internal sealed record IndexExpr(Expr E, Expr? From, Expr? To, bool Slice) : Expr { public override IEnumerable<Expr> Kids => [E, .. From == null ? [] : new[] { From }, .. To == null ? [] : new[] { To }]; }
 /// <summary>value op ANY (array), or ALL.</summary>
-internal sealed record AnyArrayExpr(Expr E, string Op, bool All, bool Not, Expr Array) : Expr { public override IEnumerable<Expr> Kids => [E, Array]; }
+internal sealed record AnyArrayExpr(Expr E, string Op, bool All, bool Not, Expr Array) : Expr
+{
+    /// <summary>Whether one parameter can stand for a list of one.</summary>
+    public bool One { get; init; }
+    public override IEnumerable<Expr> Kids => [E, Array];
+}
 internal sealed record FunctionExpr(string Name, List<Expr> Args) : Expr
 {
     /// <summary>The name as it was written, with its schema, for functions of a database's own.</summary>
@@ -191,7 +196,12 @@ internal abstract record ChangeStatement : Statement
     public ConflictClause? Conflict { get; init; }
 }
 /// <summary>ON CONFLICT: which keys or constraint, and what to set; nothing without Set.</summary>
-internal sealed record ConflictClause(List<Expr>? Keys, Expr? KeysWhere, string? Constraint, List<Assignment>? Set, Expr? Where) { public int Pos { get; init; } }
+internal sealed record ConflictClause(List<Expr>? Keys, Expr? KeysWhere, string? Constraint, List<Assignment>? Set, Expr? Where)
+{
+    public int Pos { get; init; }
+    /// <summary>The keys as they were written, to find an index on an expression.</summary>
+    public List<string> Texts { get; init; } = [];
+}
 internal sealed record OutputClause(List<SelectItem> Items, ObjectName? Into, List<string>? Columns);
 internal sealed record InsertStatement(ObjectName Table, List<string>? Columns, Query? Source, bool? OverridingSystem) : ChangeStatement;
 /// <summary>With an operator, the value is one side of it and the column the other, as in a += 1.</summary>
@@ -214,7 +224,11 @@ internal sealed record MergeClause(bool Matched, Expr? Condition, List<Assignmen
     /// <summary>DO NOTHING.</summary>
     public bool Nothing { get; init; }
 }
-internal sealed record TruncateStatement(ObjectName Table, bool RestartIdentity) : Statement;
+internal sealed record TruncateStatement(ObjectName Table, bool RestartIdentity) : Statement
+{
+    public List<ObjectName>? Also { get; init; }
+    public bool Cascade { get; init; }
+}
 
 internal sealed record SequenceOptions
 {
@@ -226,6 +240,8 @@ internal sealed record SequenceOptions
     public bool Cycle { get; init; }
     public bool Restart { get; init; }
     public long? RestartWith { get; init; }
+    /// <summary>In PostgreSQL, the name that an identity column gives its sequence.</summary>
+    public string? Sequence { get; init; }
     /// <summary>Whether the numbers go over the whole range of the type, and start at its end if no start is given.</summary>
     public bool Full { get; init; }
 }
@@ -243,12 +259,29 @@ internal sealed record ColumnSpec(string Name, SqlType Type)
     public SourceExpr? Generated { get; init; }
     public SequenceOptions? Identity { get; init; }
     public bool IdentityAlways { get; init; }
+    /// <summary>Whether it takes its numbers from a sequence of its own: SERIAL.</summary>
+    public bool Serial { get; init; }
+    /// <summary>LIKE: the table whose columns stand here.</summary>
+    public ObjectName? Like { get; init; }
+    public HashSet<string> Including { get; init; } = [];
     public List<ConstraintSpec> Constraints { get; init; } = [];
 }
 
 internal enum RefAction : byte { NoAction, Restrict, Cascade, SetNull, SetDefault }
-internal abstract record ConstraintSpec { public string? Name { get; set; } }
-internal sealed record KeySpec(bool Primary, List<string> Columns, bool NullsDistinct) : ConstraintSpec;
+internal abstract record ConstraintSpec
+{
+    public string? Name { get; set; }
+    public bool Deferrable { get; set; }
+    public bool Deferred { get; set; }
+    /// <summary>Whether it was written behind a column.</summary>
+    public string? Column { get; set; }
+}
+internal sealed record KeySpec(bool Primary, List<string> Columns, bool NullsDistinct) : ConstraintSpec
+{
+    public List<string>? Include { get; init; }
+    /// <summary>The index that becomes the constraint.</summary>
+    public string? Index { get; init; }
+}
 internal sealed record CheckSpec(SourceExpr Condition) : ConstraintSpec;
 /// <summary>An index that is defined with its table.</summary>
 internal sealed record IndexSpec(List<string> Columns, bool Unique, SourceExpr? Filter, bool ExcludeNulls) : ConstraintSpec;
@@ -259,6 +292,11 @@ internal sealed record CreateTableStatement(ObjectName Name, List<ColumnSpec> Co
     public Query? As { get; init; }
     public List<string>? AsColumns { get; init; }
     public bool WithData { get; init; }
+    /// <summary>The text of the query, for a materialized view.</summary>
+    public string? Materialized { get; init; }
+    public bool OwnSession { get; init; }
+    /// <summary>What COMMIT does to a temporary table: PRESERVE, DELETE or DROP.</summary>
+    public string OnCommit { get; init; } = "PRESERVE";
 }
 internal sealed record CreateViewStatement(ObjectName Name, List<string>? Columns, Query Query, string Sql, bool Replace) : Statement
 {
@@ -269,14 +307,46 @@ internal sealed record CreateIndexStatement(string Name, ObjectName Table, List<
     /// <summary>Whether rows with NULL are left out of the check that values are unique.</summary>
     public bool ExcludeNulls { get; init; }
     public SourceExpr? Filter { get; init; }
+    /// <summary>In PostgreSQL, what it is on: columns or expressions, with what stands behind them.</summary>
+    public List<IndexKey>? Keys { get; init; }
+    public List<string>? Include { get; init; }
+    public string Method { get; init; } = "btree";
 }
-internal sealed record CreateSequenceStatement(ObjectName Name, SequenceOptions Options, bool IfNotExists) : Statement;
-internal sealed record AlterSequenceStatement(ObjectName Name, SequenceOptions Options, HashSet<string> Given) : Statement;
+internal sealed record IndexKey(SourceExpr E, string Options);
+/// <summary>CREATE TYPE ... AS ENUM.</summary>
+internal sealed record CreateEnumStatement(ObjectName Name, List<string> Labels) : Statement;
+/// <summary>ALTER TYPE: adds a value, before or after another one if given, or renames one.</summary>
+internal sealed record AlterEnumStatement(ObjectName Name, string Label, string? NewName, string? Neighbour, bool Before, bool IfNotExists) : Statement;
+internal sealed record CreateDomainStatement(ObjectName Name, SqlType Type, bool NotNull, SourceExpr? Default, List<(string? Name, SourceExpr Condition)> Checks) : Statement;
+/// <summary>What: SET NOT NULL, DROP NOT NULL, SET DEFAULT, DROP DEFAULT, ADD or DROP.</summary>
+internal sealed record AlterDomainStatement(ObjectName Name, string What, string? Constraint, SourceExpr? E, bool IfExists) : Statement;
+internal sealed record RefreshStatement(ObjectName Name, bool WithData) : Statement;
+internal sealed record CreateSequenceStatement(ObjectName Name, SequenceOptions Options, bool IfNotExists) : Statement
+{
+    public (ObjectName Table, string Column)? Owner { get; init; }
+    public bool OwnSession { get; init; }
+}
+internal sealed record AlterSequenceStatement(ObjectName Name, SequenceOptions Options, HashSet<string> Given) : Statement
+{
+    public bool IfExists { get; init; }
+    /// <summary>OWNED BY, or null for NONE.</summary>
+    public (ObjectName Table, string Column)? Owner { get; init; }
+}
 internal sealed record CreateSchemaStatement(string Name, bool IfNotExists) : Statement;
-internal sealed record DropStatement(string Kind, ObjectName Name, bool IfExists, bool Cascade) : Statement { public ObjectName? On { get; init; } }
-internal sealed record RenameStatement(string Kind, ObjectName Name, string To) : Statement;
+internal sealed record DropStatement(string Kind, ObjectName Name, bool IfExists, bool Cascade) : Statement
+{
+    public ObjectName? On { get; init; }
+    public List<ObjectName>? Also { get; init; }
+    /// <summary>The types that say which function of a name is meant.</summary>
+    public List<SqlType>? Types { get; init; }
+}
+internal sealed record RenameStatement(string Kind, ObjectName Name, string To) : Statement
+{
+    public bool IfExists { get; init; }
+    public List<SqlType>? Types { get; init; }
+}
 /// <summary>Without a schema, to that of the session.</summary>
-internal sealed record MoveStatement(string Kind, ObjectName Name, string? Schema) : Statement;
+internal sealed record MoveStatement(string Kind, ObjectName Name, string? Schema) : Statement { public bool IfExists { get; init; } }
 
 internal abstract record AlterAction;
 internal sealed record AddColumn(ColumnSpec Column, bool IfNotExists) : AlterAction;
@@ -287,18 +357,25 @@ internal sealed record EnableConstraints(List<string>? Names, bool On, bool Chec
 /// <summary>Without a name, the primary key.</summary>
 internal sealed record DropConstraint(string? Name, bool IfExists, bool Cascade) : AlterAction;
 internal sealed record RenameColumn(string From, string To) : AlterAction;
-internal enum ColumnChange : byte { Type, SetDefault, DropDefault, SetNotNull, DropNotNull, DropIdentity, AddIdentity, RestartIdentity, DropExpression, Reseed }
+internal sealed record RenameConstraint(string From, string To) : AlterAction;
+internal sealed record DeferConstraint(string Name, bool Deferrable, bool Deferred) : AlterAction;
+internal sealed record EnableTrigger(string? Name, bool On) : AlterAction;
+internal enum ColumnChange : byte { Type, SetDefault, DropDefault, SetNotNull, DropNotNull, DropIdentity, AddIdentity, RestartIdentity, DropExpression, Reseed, SetIdentity }
 internal sealed record AlterColumn(string Name, ColumnChange Change) : AlterAction
 {
     public SqlType? Type { get; init; }
     public SourceExpr? Default { get; init; }
+    /// <summary>What to make the new values of.</summary>
+    public SourceExpr? Using { get; init; }
+    public HashSet<string>? Given { get; init; }
+    public bool IfExists { get; init; }
     public string? ConstraintName { get; init; }
     /// <summary>What a change of the type says about NULL.</summary>
     public bool? Nullable { get; init; }
     public SequenceOptions? Identity { get; init; }
     public bool Always { get; init; }
 }
-internal sealed record AlterTableStatement(ObjectName Name, List<AlterAction> Actions) : Statement;
+internal sealed record AlterTableStatement(ObjectName Name, List<AlterAction> Actions) : Statement { public bool IfExists { get; init; } }
 
 // ---- Programs of statements
 

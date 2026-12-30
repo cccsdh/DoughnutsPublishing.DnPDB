@@ -328,7 +328,7 @@ internal sealed class XLike : X
         get
         {
             if (_regex || _dialect.IgnoresCase || Pattern is not XConst { Value.Kind: Kind.String } p || _escape is not (null or XConst { Value.Kind: Kind.String })) return null;
-            var (text, any) = Pieces(p.Value.AsString, (_escape as XConst)?.Value.AsString);
+            var (text, any) = Pieces(p.Value.AsString, (_escape as XConst)?.Value.AsString, _dialect.Postgres);
             var n = 0;
             while (n < text.Length && !any[n]) n++;
             return n == 0 ? null : text[..n];
@@ -373,7 +373,7 @@ internal sealed class XLike : X
     }
 
     // The characters of the pattern, and which of them are % (true) or _ (true, kept as such in the text)
-    private static (string Text, bool[] Wild) Pieces(string pattern, string? escape)
+    private static (string Text, bool[] Wild) Pieces(string pattern, string? escape, bool any)
     {
         if (escape is { Length: not 1 }) throw Err.Make("22019", "The escape of LIKE must be one character.");
         var text = new System.Text.StringBuilder();
@@ -383,7 +383,7 @@ internal sealed class XLike : X
             var ch = pattern[i];
             if (escape != null && ch == escape[0])
             {
-                if (++i == pattern.Length || pattern[i] is not ('%' or '_') && pattern[i] != escape[0]) throw Err.Make("22025", "In LIKE, the escape character must stand before %, _ or itself.");
+                if (++i == pattern.Length || !any && pattern[i] is not ('%' or '_') && pattern[i] != escape[0]) throw Err.Make("22025", "In LIKE, the escape character must stand before %, _ or itself.");
                 text.Append(pattern[i]);
                 wild.Add(false);
             }
@@ -462,9 +462,9 @@ internal sealed class XLike : X
         static string Escaped(char c) => $"\\u{(int)c:x4}";
     }
 
-    private static Func<string, bool> Like(string pattern, string? escape)
+    private Func<string, bool> Like(string pattern, string? escape)
     {
-        var (p, wild) = Pieces(pattern, escape);
+        var (p, wild) = Pieces(pattern, escape, _dialect.Postgres);
         var count = wild.Count(w => w);
         if (count == 0) return s => s == p;
         bool leading = wild[0] && p[0] == '%', trailing = wild[^1] && p[^1] == '%';

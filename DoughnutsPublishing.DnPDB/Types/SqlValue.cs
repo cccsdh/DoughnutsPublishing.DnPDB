@@ -8,7 +8,9 @@ internal enum Kind : byte
     /// <summary>An interval of PostgreSQL, which keeps months, days and time apart.</summary>
     Interval,
     /// <summary>A list of values of one type.</summary>
-    Array
+    Array,
+    /// <summary>A name with a number, by which it sorts: a value of an enum, or something in the catalog.</summary>
+    Enum
 }
 
 /// <summary>
@@ -54,6 +56,7 @@ internal readonly struct SqlValue
     /// <summary>The time is in the struct, and months and days are referenced if there are any.</summary>
     public static SqlValue Interval(int months, int days, long ticks) => new(Kind.Interval, ticks, months == 0 && days == 0 ? null : new Calendar(months, days));
     public static SqlValue Array(SqlValue[] items) => new(Kind.Array, 0, items);
+    public static SqlValue Enum(long order, string label) => new(Kind.Enum, order, label);
     public static SqlValue Uuid(Guid v) => new(Kind.Uuid, 0, v);
     public static SqlValue Json(string v) => new(Kind.Json, 0, v);
 
@@ -117,6 +120,18 @@ internal readonly struct SqlValue
 
     /// <summary>Compares two values that are not null. NULL sorts below everything; use <see cref="Order"/> for that.</summary>
     public static int Compare(in SqlValue a, in SqlValue b)
+    {
+        // The most usual ones first, and the others apart: every sort and index goes through here
+        if (a.Kind == b.Kind)
+        {
+            if (a.Kind == Kind.String && (a._extra | b._extra) == 0) return string.CompareOrdinal(a.AsString, b.AsString);
+            if (a.Kind == Kind.Integer) return a._bits.CompareTo(b._bits);
+        }
+        return CompareOthers(a, b);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static int CompareOthers(in SqlValue a, in SqlValue b)
     {
         if (a.Kind == b.Kind)
         {
@@ -190,7 +205,10 @@ internal readonly struct SqlValue
     }
 
     /// <summary>Equal numbers have equal hashes, whatever their type.</summary>
-    public int Hash()
+    public int Hash() => Kind == Kind.String && _extra == 0 ? AsString.GetHashCode() : Kind == Kind.Integer ? _bits.GetHashCode() : HashOthers();
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private int HashOthers()
     {
         switch (Kind)
         {

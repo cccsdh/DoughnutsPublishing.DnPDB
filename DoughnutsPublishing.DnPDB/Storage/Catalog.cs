@@ -8,9 +8,17 @@ internal sealed record ColumnDef(string Name, SqlType Type)
     /// <summary>The expression of a generated column.</summary>
     public string? Generated { get; init; }
     public IdentityDef? Identity { get; init; }
+    /// <summary>The domain whose checks its values must pass.</summary>
+    public string? Domain { get; init; }
+    /// <summary>Whether it only holds the values of an index on an expression.</summary>
+    public bool Hidden { get; init; }
 }
 
-internal sealed record IdentityDef(long Start, long Increment, long Min, long Max, bool Cycle, bool Always);
+internal sealed record IdentityDef(long Start, long Increment, long Min, long Max, bool Cycle, bool Always)
+{
+    /// <summary>The name by which functions such as setval know it.</summary>
+    public string? Sequence { get; init; }
+}
 
 internal sealed record CheckDef(string Name, string Sql) { public bool Disabled { get; init; } }
 internal sealed record IndexDef(string Name, int[] Columns, bool Unique)
@@ -23,14 +31,31 @@ internal sealed record IndexDef(string Name, int[] Columns, bool Unique)
     public string? Filter { get; init; }
     /// <summary>Whether a foreign key can refer to it.</summary>
     public bool IsKey => Unique && Filter == null;
+    /// <summary>For PostgreSQL's own description: btree and the like, what stands behind each column, and columns that only come along.</summary>
+    public string Method { get; init; } = "btree";
+    public string[]? Options { get; init; }
+    public int[] Include { get; init; } = [];
+    /// <summary>Whether values may be there twice until the statement or, if deferred, the transaction ends.</summary>
+    public bool Deferrable { get; init; }
+    public bool Deferred { get; init; }
 }
-internal sealed record ForeignDef(string Name, int[] Columns, int Target, int[] TargetColumns, RefAction OnDelete, RefAction OnUpdate) { public bool Disabled { get; init; } }
+internal sealed record ForeignDef(string Name, int[] Columns, int Target, int[] TargetColumns, RefAction OnDelete, RefAction OnUpdate)
+{
+    public bool Disabled { get; init; }
+    public bool Deferrable { get; init; }
+    /// <summary>Whether it is looked at when the transaction ends, unless SET CONSTRAINTS says otherwise.</summary>
+    public bool Deferred { get; init; }
+}
 
 internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] Columns)
 {
     public IndexDef[] Indexes { get; init; } = [];
     public CheckDef[] Checks { get; init; } = [];
     public ForeignDef[] Foreign { get; init; } = [];
+
+    /// <summary>The query of a materialized view.</summary>
+    public string? Materialized { get; init; }
+    public TriggerDef[] Triggers { get; init; } = [];
 
     /// <summary>The whole-number primary key that serves as row id, or -1. Rows then need no separate primary key index.</summary>
     public int RowIdColumn { get; init; } = -1;
@@ -39,11 +64,13 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
     public int IdentityColumn => Array.FindIndex(Columns, c => c.Identity != null);
     public Dialect Dialect { get; init; } = Dialect.Iso;
     public StringComparer Names => Dialect.Names;
+    /// <summary>The columns that a user sees.</summary>
+    public IEnumerable<ColumnDef> Shown => Columns.Where(c => !c.Hidden);
     public int Find(string name) => Array.FindIndex(Columns, c => Names.Equals(c.Name, name));
     public string FullName => $"{Schema}.{Name}";
 
     public static int ChooseRowId(ColumnDef[] columns, IndexDef[] indexes) =>
-        Array.Find(indexes, i => i.Primary) is { Columns: [var only] } && columns[only].Type.IsInteger ? only : -1;
+        Array.Find(indexes, i => i.Primary) is { Columns: [var only], Deferrable: false } && columns[only].Type.IsInteger ? only : -1;
 
     // Bound defaults, checks and generated columns. Records copy fields, so a changed definition must start without them.
     private TableRules? _rules;
@@ -57,14 +84,25 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
     {
         (Id, Schema, Name, Columns) = (other.Id, other.Schema, other.Name, other.Columns);
         (Indexes, Checks, Foreign, RowIdColumn, Dialect) = (other.Indexes, other.Checks, other.Foreign, other.RowIdColumn, other.Dialect);
+        (Materialized, Triggers) = (other.Materialized, other.Triggers);
     }
 }
 
 internal sealed record ViewDef(string Schema, string Name, string[]? Columns, string Sql)
 {
-    private Query? _query;
-    public Query Query(Dialect dialect) => _query ??= Parser.ParseQuery(Sql, dialect);
+    /// <summary>Where names without a schema are looked for, if not in the schema of the view.</summary>
+    public string? Path { get; init; }
+    public TriggerDef[] Triggers { get; init; } = [];
+    // With its text, since a changed copy gets this too
+    private (string Sql, Query Query)? _query;
+    public Query Query(Dialect dialect) => _query is { } q && q.Sql == Sql ? q.Query : (_query = (Sql, Parser.ParseQuery(Sql, dialect))).Value.Query;
 }
+
+/// <summary>A trigger is kept as the statement that made it.</summary>
+internal sealed record TriggerDef(string Name, string Sql) { public bool Disabled { get; init; } }
+
+/// <summary>A type with fewer values than the one it is made of. In its checks, VALUE is the value.</summary>
+internal sealed record DomainDef(string Schema, string Name, SqlType Type, bool NotNull, string? Default, CheckDef[] Checks);
 
 /// <summary>A procedure is kept as the statement that made it.</summary>
 internal sealed record ProcedureDef(string Schema, string Name, string Sql)
@@ -76,6 +114,8 @@ internal sealed record ProcedureDef(string Schema, string Name, string Sql)
 internal sealed record SequenceDef(string Schema, string Name, SqlType Type, long Start, long Increment, long Min, long Max, bool Cycle, SequenceState State)
 {
     public long Take() => State.Take(Increment, Min, Max, Cycle, Name);
+    /// <summary>The column it goes away with.</summary>
+    public (int Table, string Column)? Owner { get; init; }
 }
 
 /// <summary>
@@ -153,15 +193,27 @@ internal sealed class Catalog
 
     /// <summary>The name of a schema as it was created; null if there is none.</summary>
     public string? Schema(string name) => Schemas.FirstOrDefault(s => Dialect.Same(s, name));
-    public bool IsInformation(string schema) => Dialect.Same(schema, Information);
+    public bool IsInformation(string schema) => Dialect.LowerNames ? schema == "information_schema" : Dialect.Same(schema, Information);
 
     public bool IsEmpty => _objects.Count == 0 && Schemas.Count == 1;
     public object? Find(string schema, string name) => _objects.GetValueOrDefault((schema, name));
+    /// <summary>Types have names of their own, next to those of tables.</summary>
+    public static string TypeName(string name) => "\0type:" + name;
+    public object? FindType(string schema, string name) => Find(schema, TypeName(name));
+    public IEnumerable<EnumDef> Enums => _objects.Values.OfType<EnumDef>().OrderBy(e => (e.Schema, e.Name));
+    public IEnumerable<DomainDef> Domains => _objects.Values.OfType<DomainDef>().OrderBy(d => (d.Schema, d.Name));
     public IEnumerable<TableDef> Tables => _objects.Values.OfType<TableDef>().OrderBy(t => t.Id);
     public IEnumerable<ViewDef> Views => _objects.Values.OfType<ViewDef>().OrderBy(v => (v.Schema, v.Name));
     public IEnumerable<SequenceDef> Sequences => _objects.Values.OfType<SequenceDef>().OrderBy(s => (s.Schema, s.Name));
 
     public IEnumerable<ProcedureDef> Procedures => _objects.Values.OfType<ProcedureDef>().OrderBy(p => (p.Schema, p.Name));
+
+    /// <summary>Everything in a schema, with the kind that DROP knows it by.</summary>
+    public IEnumerable<(string Kind, string Name)> InSchema(string schema) => _objects.Where(o => Dialect.Same(o.Key.Item1, schema)).Select(o => o.Value switch
+    {
+        TableDef t => (t.Materialized != null ? "MATERIALIZED VIEW" : "TABLE", o.Key.Item2), ViewDef => ("VIEW", o.Key.Item2), SequenceDef => ("SEQUENCE", o.Key.Item2),
+        EnumDef e => ("TYPE", e.Name), DomainDef d => ("TYPE", d.Name), _ => ("", o.Key.Item2)
+    });
 
     private Dictionary<int, TableDef>? _byId;
     public TableDef Table(int id) => (_byId ??= Tables.ToDictionary(t => t.Id))[id];

@@ -40,7 +40,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         var tables = new Dictionary<(string Schema, string Name), DatabaseTable>();
         var wanted = new Filter(options);
 
-        foreach (var r in Query(connection, "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA <> 'INFORMATION_SCHEMA' ORDER BY 1, 2"))
+        foreach (var r in Query(connection, "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE UPPER(TABLE_SCHEMA) NOT IN ('INFORMATION_SCHEMA', 'PG_CATALOG') ORDER BY 1, 2"))
         {
             var (schema, name) = (r.Text(0), r.Text(1));
             if (name == HistoryRepository.DefaultTableName || !wanted.Has(schema, name)) continue;
@@ -52,7 +52,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
 
         foreach (var r in Query(connection, """
             SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, IS_IDENTITY, GENERATION_EXPRESSION
-            FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA <> 'INFORMATION_SCHEMA' ORDER BY 1, 2, ORDINAL_POSITION
+            FROM INFORMATION_SCHEMA.COLUMNS WHERE UPPER(TABLE_SCHEMA) NOT IN ('INFORMATION_SCHEMA', 'PG_CATALOG') ORDER BY 1, 2, ORDINAL_POSITION
             """))
         {
             if (!tables.TryGetValue((r.Text(0), r.Text(1)), out var table)) continue;

@@ -58,6 +58,13 @@ internal sealed partial class Parser
         return p.Current.Kind == TokenKind.End ? e : throw p.Unexpected();
     }
 
+    public static SqlType ParseType(string sql, Dialect dialect)
+    {
+        var p = new Parser(sql, dialect, false);
+        var t = p.ParseType();
+        return p.Current.Kind == TokenKind.End ? t : throw p.Unexpected();
+    }
+
     public static Query ParseQuery(string sql, Dialect dialect)
     {
         var p = new Parser(sql, dialect, false);
@@ -476,6 +483,15 @@ internal sealed partial class Parser
         var items = _dialect.Postgres && Is("FROM") ? [new SelectItem(new LiteralExpr(SqlValue.Null, SqlType.Null), null, false, null, Current.Start)] : Separated(ParseSelectItem);
         ObjectName? into = null;
         if (_dialect.TSql && Try("INTO")) { into = QualifiedName("a table name"); _writes = true; }
+        else if (_dialect.Postgres && Try("INTO"))
+        {
+            var own = Try("TEMPORARY") || Try("TEMP");
+            if (!own) Try("UNLOGGED");
+            Try("TABLE");
+            into = QualifiedName("a table name");
+            if (own) into = into with { Schema = "pg_temp" };
+            _writes = true;
+        }
         if (Is("INTO")) throw Err.Syntax("ISO SQL creates a table from a query with CREATE TABLE name AS (query) WITH DATA.", Current.Start);
         var from = Try("FROM") ? Separated(ParseTableRef) : [];
         var where = Try("WHERE") ? ParseExpr() : null;

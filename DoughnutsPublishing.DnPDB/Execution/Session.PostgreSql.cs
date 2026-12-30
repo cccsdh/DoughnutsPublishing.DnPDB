@@ -115,6 +115,8 @@ internal sealed partial class Session
 
     private ImmutableDictionary<string, string> _settings = Defaults;
 
+    public IEnumerable<string> Settings => _settings.Keys.Order(StringComparer.Ordinal);
+
     public string? Setting(string name)
     {
         name = name.ToLowerInvariant();
@@ -146,12 +148,40 @@ internal sealed partial class Session
     private void Apply()
     {
         Zone = PostgreSqlFunctions.Zone(_settings["timezone"]);
-        Schema = Path().FirstOrDefault(s => Current.Catalog.Schema(s) != null || Current.Catalog.IsInformation(s)) ?? "";
+        _path = [.. _settings["search_path"].Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Select(s => s[0] == '"' ? s.Trim('"').Replace("\"\"", "\"") : s.ToLowerInvariant()).Select(s => s == "$user" ? "postgres" : s).Where(s => s.Length > 0)];
+        _searchPath = string.Concat(_path.Select(s => s + "\0"));
+        if (_searchPath.Length == 0) _searchPath = "\0";
         _level = _settings["default_transaction_isolation"] switch { "serializable" => IsolationLevel.Serializable, "repeatable read" => IsolationLevel.RepeatableRead, _ => IsolationLevel.ReadCommitted };
     }
 
     /// <summary>The schemas in which names without one are looked for.</summary>
-    public IEnumerable<string> Path() => _settings["search_path"].Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim('"')).Select(s => s == "$user" ? "postgres" : s);
+    public string[] Path => _path;
+    private string[] _path = ["postgres", "public"];
+    private string _searchPath = "postgres\0public\0";
+    private string CurrentSchema => Array.Find(_path, s => Current.Catalog.Schema(s) != null) ?? "";
+
+    // ---- Constraints that wait for the end of the transaction
+
+    public bool IsDeferred(string name, bool normally) => _tx != null && (_tx.Deferred.TryGetValue(name, out var said) ? said : _tx.AllDeferred ?? normally);
+    public void Defer(string name, Action<Writer> check) => _tx!.Checks.Add((name, check));
+
+    private void CheckDeferred(Func<string, bool> which)
+    {
+        var now = _tx!.Checks.FindAll(k => which(k.Name));
+        if (now.Count == 0) return;
+        _tx.Checks.RemoveAll(k => which(k.Name));
+        var root = _temporary == null ? Current : Current.With(_temporary);
+        var w = new Writer(new Ctx { Root = root, Session = this, Params = [], Rows = [], Cache = [], Now = _tx.Now ?? DateTimeOffset.UtcNow });
+        foreach (var (_, check) in now) check(w);
+    }
+
+    // What COMMIT does before the changes count
+    private void FinishPg()
+    {
+        try { CheckDeferred(_ => true); }
+        catch (DnpDbException) { Rollback(); throw; }
+        if (!ReferenceEquals(_settings, _tx!.After)) { _settings = _tx.After; Apply(); }
+    }
 
     private void SetPg(SetStatement s)
     {
@@ -193,7 +223,21 @@ internal sealed partial class Session
                 if (_tx != null) _tx.After = Defaults;
                 Apply();
                 break;
-            case "CONSTRAINTS": break;
+            case "CONSTRAINTS":
+            {
+                var (names, deferred) = ((List<string>?, bool))s.Value!;
+                foreach (var n in names ?? [])
+                {
+                    var known = Current.Catalog.Tables.SelectMany(t => t.Foreign.Where(f => f.Name == n).Select(f => f.Deferrable).Concat(t.Indexes.Where(i => i.Constraint && i.Name == n).Select(i => i.Deferrable))).ToList();
+                    if (known.Count == 0) throw Err.Make("42704", $"There is no constraint {n}.");
+                    if (!known.Contains(true)) throw Err.Make("42809", $"Constraint {n} is not deferrable.");
+                    if (_tx != null) _tx.Deferred[n] = deferred;
+                }
+                if (_tx == null) break;
+                if (names == null) { _tx.Deferred.Clear(); _tx.AllDeferred = deferred; }
+                if (!deferred) CheckDeferred(n => names == null || names.Contains(n));
+                break;
+            }
             default: Set(s); break;
         }
     }

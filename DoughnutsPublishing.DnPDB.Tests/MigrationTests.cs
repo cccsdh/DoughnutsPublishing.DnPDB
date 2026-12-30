@@ -75,6 +75,7 @@ public class MigrationTests
     [DataRow("File=")]
     [DataRow("Dialect=DB2;Database=")]
     [DataRow("Dialect=SQLSERVER;Database=")]
+    [DataRow("Dialect=POSTGRESQL;Database=")]
     public async Task Migrate_UpDownAndUp(string kind)
     {
         var text = kind + (kind == "File=" ? Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".db") : Guid.NewGuid().ToString());

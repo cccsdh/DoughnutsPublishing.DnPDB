@@ -4,6 +4,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 internal sealed class TableRules
 {
     private readonly X?[] _defaults;
+    private readonly (int Column, DomainRules Rules)[] _domains = [];
     private readonly (int Column, X Value)[] _generated;
     private readonly (string Name, X Condition)[] _checks;
     private readonly int _caches;
@@ -15,7 +16,7 @@ internal sealed class TableRules
         var slot = b.NewSlot();
         var row = RowOf(t, slot);
         var nothing = new Scope(null, null) { Place = "DEFAULT" };
-        _defaults = Array.ConvertAll(t.Columns, c => c.Default == null ? null : Valued(b.Bind(Parser.ParseExpression(c.Default, dialect), nothing), c, "default"));
+        _defaults = Array.ConvertAll(t.Columns, c => c.Default == null ? null : Valued(Normal(Parser.ParseExpression(c.Default, dialect)), c, "default"));
         _generated = [.. t.Columns.Select((c, i) => (c, i)).Where(p => p.c.Generated != null).Select(p => (p.i, Valued(b.Bind(Parser.ParseExpression(p.c.Generated!, dialect), row), p.c, "expression")))];
         _checks = Array.ConvertAll(Array.FindAll(t.Checks, k => !k.Disabled), k =>
         {
@@ -23,8 +24,18 @@ internal sealed class TableRules
             if (x.Type.Code is not (SqlTypeCode.Boolean or SqlTypeCode.Null)) throw Err.Make("42804", $"The check {k.Name} must be a condition, not {x.Type}.");
             return (k.Name, Plain(x));
         });
+        if (Array.Exists(t.Columns, c => c.Domain != null))
+        {
+            _domains = [.. t.Columns.Select((c, i) => (c, i)).Where(p => p.c.Domain != null).Select(p => (p.i, DomainRules.Of(p.c.Domain!, root)))];
+            foreach (var (i, rules) in _domains) _defaults[i] ??= rules.Default;
+        }
         _caches = b.Caches;
 
+        X Normal(Expr e)
+        {
+            try { return b.Bind(e, nothing); }
+            catch (DnpDbException ex) when (dialect.Postgres && ex.SqlState == "42703") { throw Err.Unsupported("A column in a DEFAULT"); }
+        }
         X Valued(X x, ColumnDef c, string what)
         {
             if (dialect.Postgres) return Plain(b.AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"The {what} of column {c.Name} is {PostgreSqlText.NameOf(x.Type)}, but the column is {PostgreSqlText.NameOf(c.Type)}."));
@@ -39,17 +50,20 @@ internal sealed class TableRules
         new(null, null) { Sources = [new Source(t.Name, null, slot, Array.ConvertAll(t.Columns, c => new Col(c.Name, c.Type)))], Place = "a definition" };
 
     /// <summary>The type of an expression over a row.</summary>
-    public static SqlType TypeOf(TableDef t, string sql)
+    public static SqlType TypeOf(TableDef t, string sql, Root? root = null)
     {
-        var b = new Binder(Root.Empty(t.Dialect), t.Schema, [], false);
-        return b.Bind(Parser.ParseExpression(sql, t.Dialect), RowOf(t, b.NewSlot())).Type;
+        var b = new Binder(root ?? Root.Empty(t.Dialect), t.Schema, [], false) { Hints = t };
+        var x = b.Bind(Parser.ParseExpression(sql, t.Dialect), RowOf(t, b.NewSlot()));
+        if (!t.Dialect.Postgres) return x.Type;
+        if (x.Volatile) throw Err.Make("42P17", "An index can only be on what is always the same for a row.");
+        return PostgreSqlText.IsUnknown(x.Type) ? SqlType.Clob : x.Type;
     }
 
     /// <summary>A condition on a row alone, such as that of an index.</summary>
     public static Func<SqlValue[], bool> Test(TableDef t, string sql)
     {
         var root = Root.Empty(t.Dialect);
-        var b = new Binder(root, t.Schema, [], false);
+        var b = new Binder(root, t.Schema, [], false) { Hints = t };
         var x = b.Condition(Parser.ParseExpression(sql, t.Dialect), RowOf(t, b.NewSlot()), "the condition of an index");
         return row => x.Eval(new Ctx { Root = root, Session = null!, Params = [], Rows = [row], Cache = new object?[b.Caches], Now = default }).IsTrue;
     }
@@ -72,6 +86,7 @@ internal sealed class TableRules
         rules.Root.Catalog.Dialect.Own(row);
         for (var i = 0; i < t.Columns.Length; i++)
             if (!t.Columns[i].Nullable && row[i].IsNull) throw Err.Make("23502", $"Column \"{t.Columns[i].Name}\" of table \"{t.Name}\" cannot be NULL.");
+        foreach (var (column, domain) in _domains) domain.Check(rules, row[column]);
         foreach (var (name, x) in _checks)
             if (x.Eval(rules).IsFalse) throw Err.Make("23513", $"The row violates check constraint \"{name}\" of table \"{t.Name}\".");
     }
@@ -92,7 +107,41 @@ internal sealed class Writer(Ctx c)
             data.Insert(row);
             Log(t, row, false);
         }
-        foreach (var f in t.Foreign) if (!f.Disabled) _checks.Add(() => CheckTargets(t, f, rows));
+        foreach (var f in t.Foreign) if (!f.Disabled) Later(f, () => CheckTargets(t, f, rows), w => w.CheckTargets(t, f, w.Still(t, rows)));
+        Keys(t, rows);
+    }
+
+    // At the end of the statement, or if the constraint is deferred, of the transaction
+    private void Later(ForeignDef f, Action now, Action<Writer> late)
+    {
+        if (f.Deferrable && c.Session.IsDeferred(f.Name, f.Deferred)) c.Session.Defer(f.Name, late);
+        else _checks.Add(now);
+    }
+
+    private void Keys(TableDef t, List<SqlValue[]> rows)
+    {
+        for (var i = 0; i < t.Indexes.Length; i++)
+        {
+            if (t.Indexes[i] is not { Unique: true, Deferrable: true } index) continue;
+            var at = i;
+            if (c.Session.IsDeferred(index.Name, index.Deferred)) c.Session.Defer(index.Name, w => w.CheckAlone(t, at, w.Still(t, rows)));
+            else _checks.Add(() => CheckAlone(t, at, Still(t, rows)));
+        }
+    }
+
+    private void CheckAlone(TableDef t, int index, List<SqlValue[]> rows)
+    {
+        if (rows.Count > 0) foreach (var row in rows) c.Root.Table(t.Id).CheckAlone(index, row);
+    }
+
+    // Rows as they are now, without those that are gone
+    private List<SqlValue[]> Still(TableDef t, List<SqlValue[]> rows)
+    {
+        var found = new List<SqlValue[]>();
+        if (!c.Root.Catalog.Tables.Any(x => x.Id == t.Id) && t.Id >= 0) return found;
+        var data = c.Root.Table(t.Id);
+        foreach (var row in rows) if (data.Rows.TryGet(row[^1].Bits, out var now)) found.Add(now);
+        return found;
     }
 
     public void Delete(TableDef t, List<SqlValue[]> rows)
@@ -123,8 +172,9 @@ internal sealed class Writer(Ctx c)
         {
             if (f.Disabled) continue;
             var moved = changes.Where(p => Differs(p.Old, p.New, f.Columns)).Select(p => p.New).ToList();
-            if (moved.Count > 0) _checks.Add(() => CheckTargets(t, f, moved));
+            if (moved.Count > 0) Later(f, () => CheckTargets(t, f, moved), w => w.CheckTargets(t, f, w.Still(t, moved)));
         }
+        if (Array.Exists(t.Indexes, i => i.Deferrable)) Keys(t, changes.ConvertAll(p => p.New));
         foreach (var (child, f) in c.Root.Catalog.ReferencesTo(t.Id))
         {
             if (f.Disabled) continue;
@@ -157,7 +207,7 @@ internal sealed class Writer(Ctx c)
         switch (action)
         {
             case RefAction.NoAction:
-                _checks.Add(() => Refuse(keys.Keys.Where(k => !HasKey(parent, f, k)).ToList()));
+                Later(f, () => Refuse(keys.Keys.Where(k => !HasKey(parent, f, k)).ToList()), w => w.RefuseLost(parent, child, f, keys.Keys.Where(k => !w.HasKey(parent, f, k)).ToList()));
                 return;
             case RefAction.Restrict:
                 Refuse([.. keys.Keys]);
@@ -178,11 +228,13 @@ internal sealed class Writer(Ctx c)
             return (old, row);
         }));
 
-        void Refuse(List<SqlValue[]> lost)
-        {
-            if (lost.Count > 0 && Children(child, f, lost) is { Count: > 0 } left)
-                throw Err.Make("23503", $"Rows of table \"{child.Name}\" still refer to ({string.Join(", ", Pick(left[0], f.Columns))}) in table \"{parent.Name}\" (foreign key \"{f.Name}\").");
-        }
+        void Refuse(List<SqlValue[]> lost) => RefuseLost(parent, child, f, lost);
+    }
+
+    private void RefuseLost(TableDef parent, TableDef child, ForeignDef f, List<SqlValue[]> lost)
+    {
+        if (lost.Count > 0 && Children(child, f, lost) is { Count: > 0 } left)
+            throw Err.Make("23503", $"Rows of table \"{child.Name}\" still refer to ({string.Join(", ", Pick(left[0], f.Columns))}) in table \"{parent.Name}\" (foreign key \"{f.Name}\").");
     }
 
     private List<SqlValue[]> Children(TableDef child, ForeignDef f, ICollection<SqlValue[]> keys)

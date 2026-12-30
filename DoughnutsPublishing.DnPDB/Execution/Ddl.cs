@@ -1,7 +1,7 @@
 namespace DoughnutsPublishing.DnPDB.Engine;
 
 /// <summary>Definitions. Each statement gives a new version of the database, so DDL takes part in transactions like anything else.</summary>
-internal sealed class Ddl(Ctx c, Root? temporary = null)
+internal sealed partial class Ddl(Ctx c, Root? temporary = null)
 {
     // Temporary tables have a catalog of their own
     private Root _root = temporary ?? c.Root;
@@ -12,6 +12,7 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
     public (Root Root, int Rows) Run(Statement s)
     {
         var rows = 0;
+        if (IsPg && RunPg(s) is { } done) return (_root, done);
         switch (s)
         {
             case CreateSchemaStatement x:
@@ -47,6 +48,8 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
     {
         if (temporary != null) return Catalog.Dialect.DefaultSchema;
         var schema = n.Schema ?? c.Session.Schema;
+        if (schema.Length == 0) throw Err.Make("3F000", "No schema of the search_path exists, so there is none to create in.");
+        if (IsPg && schema == "pg_catalog") throw Err.Make("42501", "pg_catalog cannot be changed.");
         if (Catalog.IsInformation(schema)) throw Err.Make("42501", "INFORMATION_SCHEMA cannot be changed.");
         if (Catalog.Dialect.ImplicitSchemas && Catalog.Schema(schema) == null) _root = _root.WithCatalog(Catalog.WithSchema(schema));
         return Catalog.Schema(schema) ?? throw Err.Make("3F000", $"There is no schema {schema}.");
@@ -54,6 +57,7 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
 
     private T? Find<T>(ObjectName n) where T : class =>
         temporary != null ? Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name) as T :
+        IsPg && n.Schema == null ? c.Session.Path.Select(s => Catalog.Find(s, n.Name)).FirstOrDefault(o => o != null) as T :
         (n.Schema != null ? Catalog.Find(n.Schema, n.Name) : Catalog.Find(c.Session.Schema, n.Name) ?? Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name)) as T;
 
     private TableDef Table(ObjectName n) => Find<TableDef>(n) ?? throw Binder.NoTable(Catalog, n);
@@ -118,15 +122,15 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
     /// <summary>Views are kept as text, so whether they still work shows when they are bound.</summary>
     private void CheckViews(bool cascade)
     {
-        // Here a view may refer to what is not there
-        if (Catalog.Dialect.TSql) return;
+        // Here a view may refer to what is not there, and a temporary table is in no view
+        if (Catalog.Dialect.TSql || IsPg && temporary != null) return;
         var broken = true;
         while (broken)
         {
             broken = false;
             foreach (var v in Catalog.Views)
             {
-                try { new Binder(_root, v.Schema, [], false).Query(v.Query(Catalog.Dialect), null, null); }
+                try { new Binder(_root, v.Path ?? v.Schema, [], false).Query(v.Query(Catalog.Dialect), null, null); }
                 catch (DnpDbException ex)
                 {
                     if (!cascade) throw Err.Make("2BP01", $"View {v.Schema}.{v.Name} depends on this: {ex.Message}");
@@ -162,25 +166,16 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
 
     private int CreateTableAs(CreateTableStatement s, string schema)
     {
-        var b = new Binder(c.Root, c.Session.Schema, c.Types, false);
+        var b = new Binder(c.Root, c.Session.SearchPath, c.Types, false);
         var q = b.Query(s.As!, null, null);
-        if (s.AsColumns != null && s.AsColumns.Count != q.Cols.Length) throw Err.Make("42811", $"The query has {q.Cols.Length} column(s), but {s.AsColumns.Count} name(s) are given.");
-        var columns = q.Cols.Select((x, i) => new ColumnDef(s.AsColumns?[i] ?? x.Name, Storable(x))).ToArray();
+        if (IsPg && s.AsColumns != null && s.AsColumns.Count < q.Cols.Length) s = s with { AsColumns = [.. s.AsColumns, .. q.Cols.Skip(s.AsColumns.Count).Select(x => x.Name)] };
+        if (s.AsColumns != null && s.AsColumns.Count != q.Cols.Length) throw Err.Make(IsPg ? "42601" : "42811", $"The query has {q.Cols.Length} column(s), but {s.AsColumns.Count} name(s) are given.");
+        var columns = q.Cols.Select((x, i) => new ColumnDef(s.AsColumns?[i] ?? x.Name, IsPg ? x.Type.IsNull || PostgreSqlText.IsUnknown(x.Type) ? SqlType.Clob : x.Type : Storable(x))).ToArray();
         if (Catalog.Dialect.TSql && Array.Exists(columns, x => x.Name.Length == 0)) throw Err.Make("42601", "Every column of SELECT INTO needs a name.");
         if (columns.Select(x => x.Name).Distinct(Names).Count() != columns.Length) throw Err.Make("42701", "Two columns have the same name.");
         var t = new TableDef(NewId, schema, s.Name.Name, columns) { Dialect = Catalog.Dialect };
-        var rows = new List<SqlValue[]>();
-        if (s.WithData)
-        {
-            var run = new Ctx { Root = c.Root, Session = c.Session, Params = c.Params, Rows = new SqlValue[]?[b.Slots], Cache = new object?[b.Caches], Now = c.Now, Cancel = c.Cancel };
-            foreach (var _ in q.Op.Run(run)) rows.Add(Catalog.Dialect.Own([.. run.Rows[q.Slot]!.Select((v, i) => Convert.Store(v, columns[i].Type, columns[i].Name, c.Zone)), SqlValue.Null]));
-        }
-        Put(t, token =>
-        {
-            var data = new TableData(t, token, null);
-            foreach (var r in rows) data.Insert(r);
-            return data;
-        });
+        var rows = s.WithData ? Read(b, q, columns) : [];
+        Fill(t, rows);
         return rows.Count;
 
         static SqlType Storable(Col x) => x.Type.Code switch
@@ -191,6 +186,28 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
             _ => x.Type
         };
     }
+
+    private List<SqlValue[]> Read(Binder b, Bound_ q, ColumnDef[] columns)
+    {
+        var rows = new List<SqlValue[]>();
+        var run = new Ctx { Root = c.Root, Session = c.Session, Params = c.Params, Rows = new SqlValue[]?[b.Slots], Cache = new object?[b.Caches], Now = c.Now, Cancel = c.Cancel };
+        foreach (var _ in q.Op.Run(run)) rows.Add(Catalog.Dialect.Own([.. run.Rows[q.Slot]!.Select((v, i) => Convert.Store(v, columns[i].Type, columns[i].Name, c.Zone)), SqlValue.Null]));
+        return rows;
+    }
+
+    private List<SqlValue[]> RowsOf(Query query, ColumnDef[] columns, string schema)
+    {
+        var b = new Binder(c.Root, schema, [], false);
+        return Read(b, b.Query(query, null, null), columns);
+    }
+
+    // Puts a table in place with just these rows
+    private void Fill(TableDef t, List<SqlValue[]> rows) => Put(t, token =>
+    {
+        var data = new TableData(t, token, null);
+        foreach (var r in rows) data.Insert(r);
+        return data;
+    });
 
     /// <summary>Gives columns that only have an expression its type.</summary>
     private static TableDef Typed(TableDef t)
@@ -264,6 +281,7 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
 
     private TableDef With(TableDef t, ConstraintSpec s)
     {
+        if (IsPg && s is KeySpec or CheckSpec && IsPg) return WithPg(t, s);
         if (s.Name != null && HasName(t, s.Name)) throw Err.Make("42710", $"Table {t.Name} has a constraint or index {s.Name} already.");
         switch (s)
         {
@@ -285,15 +303,15 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
             {
                 var columns = Columns(t, f.Columns);
                 var target = Find<TableDef>(f.Target) is { } found ? found.Id == t.Id ? t : found : throw Binder.NoTable(Catalog, f.Target);
-                var targets = f.TargetColumns != null ? Columns(target, f.TargetColumns) : target.PrimaryKey?.Columns ?? throw Err.Make("42830", $"Table {target.Name} has no primary key to refer to.");
+                var targets = f.TargetColumns != null ? Columns(target, f.TargetColumns) : target.PrimaryKey?.Columns ?? throw Err.Make(IsPg ? "42704" : "42830", $"Table {target.Name} has no primary key to refer to.");
                 if (targets.Length != columns.Length) throw Err.Make("42830", "The foreign key and what it refers to differ in length.");
                 if (!Array.Exists(target.Indexes, i => i.IsKey && i.Columns.Length == targets.Length && i.Columns.All(targets.Contains)))
                     throw Err.Make("42830", $"The columns ({string.Join(", ", targets.Select(i => target.Columns[i].Name))}) of table {target.Name} have no primary key or unique constraint.");
                 for (var i = 0; i < columns.Length; i++)
                     if (t.Columns[columns[i]].Type.Kind != target.Columns[targets[i]].Type.Kind)
                         throw Err.Make("42804", $"Column {t.Columns[columns[i]].Name} is {t.Columns[columns[i]].Type}, but {target.Name}.{target.Columns[targets[i]].Name} is {target.Columns[targets[i]].Type}.");
-                var name = f.Name ?? NewName(t, $"FK_{t.Name}_{string.Join('_', f.Columns)}");
-                return t with { Foreign = [.. t.Foreign, new ForeignDef(name, columns, target.Id, targets, f.OnDelete, f.OnUpdate)] };
+                var name = f.Name ?? (IsPg ? FreeName(t, $"{t.Name}_{Joined(f.Columns)}_fkey") : NewName(t, $"FK_{t.Name}_{string.Join('_', f.Columns)}"));
+                return t with { Foreign = [.. t.Foreign, new ForeignDef(name, columns, target.Id, targets, f.OnDelete, f.OnUpdate) { Deferrable = f.Deferrable, Deferred = f.Deferred }] };
             }
             default: throw Err.Internal(s.GetType().Name);
         }
@@ -324,14 +342,22 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
     private void CreateView(CreateViewStatement s)
     {
         var schema = SchemaOf(s.Name);
+        if (IsPg && Catalog.Find(schema, s.Name.Name) is var taken && !(s.Replace && taken is ViewDef) && IsTaken(schema, s.Name.Name)) throw Err.Make(s.Replace && taken != null ? "42809" : "42P07", $"{s.Name.Name} exists already.");
         if (s.MustExist && Find<ViewDef>(s.Name) == null) throw Err.Make("42P01", $"There is no view {s.Name}.");
         if (!(s.Replace && Catalog.Find(schema, s.Name.Name) is ViewDef)) IsFree(schema, s.Name.Name, false);
-        var q = new Binder(_root, schema, [], false).Query(s.Query, null, null);
+        var q = new Binder(_root, IsPg ? c.Session.SearchPath : schema, [], false).Query(s.Query, null, null);
+        if (IsPg && s.Columns != null && s.Columns.Count < q.Cols.Length) s = s with { Columns = [.. s.Columns, .. q.Cols.Skip(s.Columns.Count).Select(x => x.Name)] };
         if (s.Columns != null && s.Columns.Count != q.Cols.Length) throw Err.Make("42811", $"The query has {q.Cols.Length} column(s), but {s.Columns.Count} name(s) are given.");
         var names = s.Columns ?? [.. q.Cols.Select(x => x.Name)];
         if (names.Distinct(Names).Count() != names.Count) throw Err.Make("42701", "Two columns of the view have the same name.");
+        var old = Catalog.Find(schema, s.Name.Name) as ViewDef;
+        if (IsPg && old != null)
+        {
+            var before = new Binder(_root, old.Path ?? schema, [], false).Query(old.Query(Catalog.Dialect), null, null).Cols;
+            if (before.Length > names.Count || before.Where((x, i) => old.Columns![i] != names[i] || !Equals(x.Type, q.Cols[i].Type)).Any()) throw Err.Make("42P16", $"CREATE OR REPLACE can only add columns to view {s.Name.Name}, not change those it has.");
+        }
         // The names are fixed now, so that SELECT * keeps its meaning only as long as the tables do
-        _root = _root.WithCatalog(Catalog.With(schema, s.Name.Name, new ViewDef(schema, s.Name.Name, [.. names], s.Sql)));
+        _root = _root.WithCatalog(Catalog.With(schema, s.Name.Name, new ViewDef(schema, s.Name.Name, [.. names], s.Sql) { Path = IsPg && c.Session.SearchPath != $"{schema}\0" ? c.Session.SearchPath : null, Triggers = old?.Triggers ?? [] }));
         if (s.Replace) CheckViews(false);
     }
 
@@ -430,7 +456,8 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
     private void Add(TableDef t, AddColumn a)
     {
         if (t.Find(a.Column.Name) >= 0) { if (a.IfNotExists) return; throw Err.Make("42701", $"Table {t.Name} has a column {a.Column.Name} already."); }
-        var column = Define(a.Column);
+        if (IsPg) a = a with { Column = a.Column with { Type = Known(a.Column.Type) } };
+        var column = IsPg ? DefinePg(t, a.Column) : Define(a.Column);
         if (column.Type.Code == SqlTypeCode.Null) column = column with { Type = TableRules.TypeOf(t with { Columns = Array.FindAll(t.Columns, o => o.Generated == null) }, column.Generated!) };
         if (column.Identity != null && t.IdentityColumn >= 0) throw Err.Make("42P16", "A table can have only one identity column.");
         var at = t.Columns.Length;
@@ -464,21 +491,28 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
             if (Array.Find(t.Foreign, f => f.Columns.Contains(at)) is { } key) throw InUse($"foreign key {key.Name}");
             if (Array.Find(t.Checks, k => Uses(k.Sql, a.Name)) is { } condition) throw InUse($"check {condition.Name}");
         }
+        if (IsPg && a.Cascade)
+            foreach (var x in t.Columns.Where(x => x.Generated != null && x.Name != a.Name && Uses(x.Generated, a.Name)).Select(x => x.Name).ToList())
+            {
+                AlterPg(Catalog.Table(t.Id), new DropColumn(x, true, true));
+                t = Catalog.Table(t.Id);
+                at = t.Find(a.Name);
+            }
         // What uses only this column goes with it; what uses others too needs CASCADE
         foreach (var i in t.Indexes)
-            if (i.Constraint && i.Columns.Contains(at) && (i.Columns.Length > 1 || IsTarget(t, i)) && !a.Cascade) throw InUse($"constraint {i.Name}");
-        foreach (var f in t.Foreign) if (f.Columns.Length > 1 && f.Columns.Contains(at) && !a.Cascade) throw InUse($"foreign key {f.Name}");
+            if (i.Constraint && i.Columns.Contains(at) && (i.Columns.Length > 1 && !IsPg || IsTarget(t, i)) && !a.Cascade) throw InUse($"constraint {i.Name}");
+        foreach (var f in t.Foreign) if (f.Columns.Length > 1 && !IsPg && f.Columns.Contains(at) && !a.Cascade) throw InUse($"foreign key {f.Name}");
         if (a.Cascade) DropReferences(t, f => f.TargetColumns.Contains(at));
         t = Catalog.Table(t.Id);
         var checks = t.Checks.Where(k => !Uses(k.Sql, a.Name)).ToArray();
-        if (Array.Find(t.Checks, k => Uses(k.Sql, a.Name) && t.Columns.Any(x => !Same(x.Name, a.Name) && Uses(k.Sql, x.Name))) is { } check && !a.Cascade) throw InUse($"check {check.Name}");
+        if (Array.Find(t.Checks, k => Uses(k.Sql, a.Name) && t.Columns.Any(x => !Same(x.Name, a.Name) && Uses(k.Sql, x.Name))) is { } check && !a.Cascade && !IsPg) throw InUse($"check {check.Name}");
         if (Array.Find(t.Columns, x => x.Generated != null && !Same(x.Name, a.Name) && Uses(x.Generated, a.Name)) is { } g) throw InUse($"generated column {g.Name}");
         int Moved(int i) => i > at ? i - 1 : i;
         int[] Shift(int[] columns) => Array.ConvertAll(columns, Moved);
         var def = Keyed(t with
         {
             Columns = [.. t.Columns.Where((_, i) => i != at)], Checks = checks,
-            Indexes = [.. t.Indexes.Where(i => !i.Columns.Contains(at)).Select(i => i with { Columns = Shift(i.Columns) })],
+            Indexes = [.. t.Indexes.Where(i => !i.Columns.Contains(at) && !i.Include.Contains(at)).Select(i => i with { Columns = Shift(i.Columns), Include = Shift(i.Include) })],
             Foreign = [.. t.Foreign.Where(f => !f.Columns.Contains(at)).Select(f => f with { Columns = Shift(f.Columns), TargetColumns = f.Target == t.Id ? Shift(f.TargetColumns) : f.TargetColumns })]
         });
         Rebuild(t, def, row => [.. row[..at], .. row[(at + 1)..]]);
@@ -490,7 +524,8 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
         DnpDbException InUse(string what) => Err.Make("2BP01", $"Column {a.Name} of table {t.Name} is used by {what}.");
     }
 
-    private bool Uses(string sql, string column) => Lexer.Read(sql, Catalog.Dialect).Exists(k => k.Kind is TokenKind.Word or TokenKind.Quoted && Same(k.Text, column));
+    private bool Uses(string sql, string column) => Lexer.Read(sql, Catalog.Dialect).Exists(k => Named(k, column));
+    private bool Named(in Token k, string name) => k.Kind == TokenKind.Quoted && Same(k.Text, name) || k.Kind == TokenKind.Word && Same(Catalog.Dialect.LowerNames ? k.Text.ToLowerInvariant() : k.Text, name);
 
     private bool IsTarget(TableDef t, IndexDef i) =>
         Catalog.ReferencesTo(t.Id).Exists(r => r.Key.TargetColumns.Length == i.Columns.Length && r.Key.TargetColumns.All(i.Columns.Contains)
@@ -541,7 +576,7 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
         string Replace(string sql)
         {
             foreach (var k in Lexer.Read(sql, Catalog.Dialect).AsEnumerable().Reverse())
-                if (k.Kind is TokenKind.Word or TokenKind.Quoted && Same(k.Text, a.From)) sql = sql[..k.Start] + Quote(a.To) + sql[k.End..];
+                if (Named(k, a.From)) sql = sql[..k.Start] + Quote(a.To) + sql[k.End..];
             return sql;
         }
     }
@@ -605,6 +640,7 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
                 Rebuild(t, t with { }, identity: new SequenceState(a.Identity!.RestartWith ?? x.Identity.Start));
                 break;
             case ColumnChange.Type:
+                if (IsPg) { ChangeTypePg(t, a, at); break; }
                 if (!Convert.CanCast(x.Type, a.Type!)) throw Err.Make("42846", $"{x.Type} cannot be converted to {a.Type}.");
                 var changed = x with { Type = a.Type!, Identity = x.Identity == null ? null : Widen(x.Identity, x.Type, a.Type!) };
                 foreach (var f in t.Foreign.Where(f => f.Columns.Contains(at)).Select(f => (f, Catalog.Table(f.Target).Columns[f.TargetColumns[Array.IndexOf(f.Columns, at)]].Type))
@@ -630,12 +666,13 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
                 break;
         }
 
-        static IdentityDef Widen(IdentityDef i, SqlType from, SqlType to)
-        {
-            var (_, _, oldMax) = Range(from, new SequenceOptions());
-            var (_, _, max) = Range(to, new SequenceOptions());
-            return i with { Max = i.Max == oldMax ? max : Math.Min(i.Max, max) };
-        }
+    }
+
+    private static IdentityDef Widen(IdentityDef i, SqlType from, SqlType to)
+    {
+        var (_, _, oldMax) = Range(from, new SequenceOptions());
+        var (_, _, max) = Range(to, new SequenceOptions());
+        return i with { Max = i.Max == oldMax ? max : Math.Min(i.Max, max) };
     }
 
     // ---- RENAME, SET SCHEMA, DROP, TRUNCATE
@@ -688,6 +725,40 @@ internal sealed class Ddl(Ctx c, Root? temporary = null)
         if (Same(t.Schema, schema)) return;
         IsFree(schema, t.Name, false);
         Replace(t, t with { Schema = schema });
+    }
+
+    private void ChangeTypePg(TableDef t, AlterColumn a, int at)
+    {
+        var (x, type) = (t.Columns[at], a.Type!);
+        if (Array.Find(t.Columns, o => !o.Hidden && o.Generated != null && Uses(o.Generated, x.Name)) is { } made) throw Err.Make("0A000", $"Column {x.Name} is used by generated column {made.Name}.");
+        var changed = x with { Type = type with { Domain = null }, Domain = type.Domain, Identity = x.Identity == null ? null : Widen(x.Identity, x.Type, type) };
+        // The new value is an expression of the old row
+        var b = new Binder(_root, c.Session.SearchPath, [], false);
+        var slot = b.NewSlot();
+        var scope = new Scope(null, null) { Sources = [new Source(t.Name, t.Schema, slot, Array.ConvertAll(t.Columns, o => new Col(o.Name, o.Type)))], Place = "USING" };
+        var value = a.Using == null ? new XCol(slot, at, x.Type, x.Name) : b.Bind(a.Using.E, scope);
+        value = b.AssignedPg(value, changed.Type) ?? throw Err.Make("42804", $"Column {x.Name} is {PostgreSqlText.NameOf(x.Type)}, which becomes {PostgreSqlText.NameOf(type)} only with USING.");
+        if (x.Default != null)
+        {
+            var normal = b.Bind(Parser.ParseExpression(x.Default, Catalog.Dialect), new Scope(null, null) { Place = "DEFAULT" });
+            if (b.AssignedPg(b.AssignedPg(normal, x.Type)!, changed.Type) == null) throw Err.Make("42804", $"The default of column {x.Name} cannot become {PostgreSqlText.NameOf(type)}.");
+        }
+        var run = At(_root);
+        run.Rows = new SqlValue[]?[b.Slots];
+        run.Cache = new object?[b.Caches];
+        var def = Keyed(t with { Columns = [.. t.Columns.Select((o, i) => i == at ? changed : o)] });
+        foreach (var i in def.Indexes) if (i.Columns.Contains(at) && i.Method == "btree") CheckSortable(changed);
+        var rules = def.Rules(_root);
+        var rc = rules.Begin(At(_root));
+        Rebuild(t, def, row =>
+        {
+            var next = (SqlValue[])row.Clone();
+            run.Rows[slot] = row;
+            next[at] = Convert.Store(value.Eval(run), changed.Type, x.Name, c.Zone);
+            rules.Finish(rc, def, next);
+            return next;
+        });
+        CheckViews(false);
     }
 
     private void CheckDefaults()

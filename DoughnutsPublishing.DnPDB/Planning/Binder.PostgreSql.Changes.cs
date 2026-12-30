@@ -75,7 +75,7 @@ internal sealed partial class Binder
         }
         else if (conflict.Keys is { } keys)
         {
-            var wanted = keys.Select(k => k is ColumnExpr c ? ColumnOf(t, c.Name, conflict.Pos) : HiddenColumn(t, k)).ToHashSet();
+            var wanted = keys.Select((k, i) => k is ColumnExpr c ? ColumnOf(t, c.Name, conflict.Pos) : Ddl.HiddenColumn(t, conflict.Texts[i])).ToHashSet();
             indexes = [.. Enumerable.Range(0, t.Indexes.Length).Where(i => t.Indexes[i].Unique && wanted.SetEquals(t.Indexes[i].Columns) && (t.Indexes[i].Filter == null || conflict.KeysWhere != null))];
             if (indexes.Length == 0) throw Err.Make("42P10", "There is no unique constraint or index on just these columns.", conflict.Pos);
         }
@@ -94,8 +94,6 @@ internal sealed partial class Binder
         return new UpsertPlan(t, source, slot, columns, s.OverridingSystem == false, indexes, set, where, existing, proposed) { Output = Returning(s, t, []) };
     }
 
-    // The column that an index on an expression has; none yet
-    private int HiddenColumn(TableDef t, Expr e) => throw Err.Make("42P10", "There is no unique index on this expression.", e.Pos);
 
     // WITH x AS (INSERT ... RETURNING ...)
     private Cte_ WithChange(Cte w, Scope? outer, Cte_? ctes)
@@ -141,9 +139,9 @@ internal sealed partial class Binder
         {
             if (s.Sources.Find(f => Same(f.Alias, name)) is not { } source) continue;
             if (source.Scalar) return s.Group is not { Below: false } ? source.Column(0) : Grouped(source.Column(0), s, -1);
-            var type = new SqlType(SqlTypeCode.Array) { Variant = Variant.Row, Fields = source.Cols };
-            if (s.Group is not { Below: false }) return new XRow(source.Slot, source.Cols.Length, type, name);
-            return new XCall("ROW", type, [.. source.Cols.Select((_, i) => Grouped(source.Column(i), s, -1))], (_, v) => SqlValue.Array((SqlValue[])v.Clone()), strict: false);
+            var type = new SqlType(SqlTypeCode.Array) { Variant = Variant.Row, Fields = Array.FindAll(source.Cols, c => !c.Hidden) };
+            if (s.Group is not { Below: false } && type.Fields.Length == source.Cols.Length) return new XRow(source.Slot, source.Cols.Length, type, name);
+            return new XCall("ROW", type, [.. source.Cols.Select((_, i) => i).Where(i => !source.Cols[i].Hidden).Select(i => s.Group is { Below: false } ? Grouped(source.Column(i), s, -1) : source.Column(i))], (_, v) => SqlValue.Array((SqlValue[])v.Clone()), strict: false);
         }
         return null;
     }

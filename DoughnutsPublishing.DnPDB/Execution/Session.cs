@@ -179,7 +179,7 @@ internal sealed class Database(string name, Store? store, Root root)
 
     public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict)
     {
-        var key = new PlanKey(s, schema + "\0" + string.Create(types.Length, types, (span, t) => { for (var i = 0; i < span.Length; i++) span[i] = (char)('A' + (int)(t[i].Element ?? t[i]).Code + (t[i].Element == null ? 0 : 64) + ((int)t[i].Variant << 8)); }));
+        var key = new PlanKey(s, schema + (root.Temporary == null ? "\0" : "\u0001") + string.Create(types.Length, types, (span, t) => { for (var i = 0; i < span.Length; i++) span[i] = (char)('A' + (int)(t[i].Element ?? t[i]).Code + (t[i].Element == null ? 0 : 64) + ((int)t[i].Variant << 8)); }));
         if (_plans.TryGetValue(key, out var known) && known.Fits(root)) return known;
         var plan = Plan.Make(s, root, schema, types, strict);
         if (_plans.Count > 2000) _plans.Clear();
@@ -311,6 +311,10 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         /// <summary>The settings to go back to with ROLLBACK, and with COMMIT.</summary>
         public ImmutableDictionary<string, string> Before = Defaults, After = Defaults;
         public DateTimeOffset? Now;
+        /// <summary>Checks that wait for COMMIT, and what SET CONSTRAINTS said about them.</summary>
+        public readonly List<(string Name, Action<Writer> Check)> Checks = [];
+        public readonly Dictionary<string, bool> Deferred = [];
+        public bool? AllDeferred;
     }
 
     private Tx? _tx;
@@ -321,6 +325,8 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     /// <summary>The table that takes values for its identity column, for SET IDENTITY_INSERT.</summary>
     public int? IdentityInsert;
     public readonly Dictionary<(string Schema, string Name), long> LastNumbers = [];
+    /// <summary>The sequence that gave the last number.</summary>
+    public (string Schema, string Name)? LastSequence;
     private bool _locked;
     private IsolationLevel _level = IsolationLevel.ReadCommitted;
     private IsolationLevel? _nextLevel;
@@ -328,7 +334,10 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     public Database Database => database;
     public bool Strict => strict;
     public Dialect Dialect => database.Dialect;
-    public string Schema { get; private set; } = database.Dialect.DefaultSchema;
+    private string _schema = database.Dialect.DefaultSchema;
+    public string Schema { get => Dialect.Postgres ? CurrentSchema : _schema; private set => _schema = value; }
+    /// <summary>Where names without a schema are looked for: one schema, or several with a \0 behind each.</summary>
+    public string SearchPath => Dialect.Postgres ? _searchPath : _schema;
     public TimeZoneInfo Zone { get; private set; } = database.Dialect.Postgres ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
     public bool InTransaction => _tx != null && !_implicit;
     public bool Broken => false;
@@ -351,7 +360,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     {
         if (_tx == null) return;
         if (Doomed && Dialect.Postgres) { Rollback(); return; }
-        if (!ReferenceEquals(_settings, _tx.After) && Dialect.Postgres) { _settings = _tx.After; Apply(); }
+        if (Dialect.Postgres) FinishPg();
         try { if (_tx.Work != null) database.Commit(_tx.Work, _tx.Log); }
         finally { End(); }
     }
@@ -477,21 +486,21 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
             case ExplainStatement e:
             {
                 if (e.Inner is not (QueryStatement or InsertStatement or UpdateStatement or DeleteStatement or MergeStatement)) throw Err.Unsupported("EXPLAIN of this statement");
-                var text = Plan.Make(e.Inner, Current, Schema, types, strict).Explain();
+                var text = Plan.Make(e.Inner, Current, SearchPath, types, strict).Explain();
                 var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => new[] { SqlValue.Str(l) });
                 return new StatementResult(-1, [new Col("PLAN", SqlType.VarChar, false)], lines.GetEnumerator());
             }
         }
         if (s.Writes || s.Temporary) return Write(s, values, types, deadline, cancel);
         var root = _temporary == null ? Current : Current.With(_temporary);
-        var plan = database.PlanFor(s, root, Schema, types, strict);
+        var plan = database.PlanFor(s, root, SearchPath, types, strict);
         var context = Context(root, plan, values, deadline, cancel);
         return new StatementResult(-1, plan.Cols, Rows(plan, context), d => context.Deadline = d, t => context.Cancel = t);
     }
 
     private StatementResult Changed(Statement s, Root root, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel, Root? before = null)
     {
-        var plan = database.PlanFor(s, root, Schema, types, strict);
+        var plan = database.PlanFor(s, root, SearchPath, types, strict);
         var c = Context(root, plan, values, deadline, cancel);
         if (plan.First.Length > 0)
         {

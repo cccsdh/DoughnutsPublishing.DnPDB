@@ -64,7 +64,7 @@ internal sealed class TableData
             if (Indexes[i] is not { } tree) continue;
             var index = Def.Indexes[i];
             var key = KeyOf(index, row);
-            if (index.Unique && !(index.NullsDistinct && HasNull(key))) CheckUnique(tree, i, key, row);
+            if (index.Unique && !index.Deferrable && !(index.NullsDistinct && HasNull(key))) CheckUnique(tree, i, key, row);
             tree.Set(key, id);
         }
         Rows.Set(id, row);
@@ -92,6 +92,16 @@ internal sealed class TableData
                 if (Rows.TryGet(c.Value, out other) && (filter == null || filter(other))) return other;
         }
         return null;
+    }
+
+    /// <summary>Whether another row has the same key; for constraints that are looked at later.</summary>
+    public void CheckAlone(int i, SqlValue[] row)
+    {
+        var key = KeyOf(Def.Indexes[i], row);
+        if (Def.Indexes[i].NullsDistinct && HasNull(key)) return;
+        var c = Indexes[i]!.Seek(key[..^1]);
+        var n = 0;
+        while (c.Next() && StartsWith(c.Key, key, key.Length - 1)) if (++n > 1) throw Duplicate(Def.Indexes[i], row);
     }
 
     private void CheckUnique(CowTree<SqlValue[], long, KeyComparer> tree, int i, SqlValue[] key, SqlValue[] row)
@@ -135,7 +145,7 @@ internal sealed class TableData
             foreach (var row in added)
             {
                 var key = KeyOf(index, row);
-                if (index.Unique && !(index.NullsDistinct && HasNull(key))) CheckUnique(tree, i, key, row);
+                if (index.Unique && !index.Deferrable && !(index.NullsDistinct && HasNull(key))) CheckUnique(tree, i, key, row);
                 tree.Set(key, row[^1].Bits);
             }
         }

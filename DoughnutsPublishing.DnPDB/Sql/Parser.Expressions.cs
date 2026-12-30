@@ -335,7 +335,8 @@ internal sealed partial class Parser
         var items = Separated(ParseExpr);
         ExpectSymbol(")");
         if (items.Count > 1) return new RowExpr(items) { Pos = position };
-        return IsIntervalField() && !_dialect.Postgres ? new IntervalOfExpr(items[0], IntervalQualifier()) { Pos = position } : items[0];
+        if (IsIntervalField() && _dialect.Postgres) { PostgresInterval(); return new FunctionExpr("ISO_INTERVAL", items) { Pos = position }; }
+        return IsIntervalField() ? new IntervalOfExpr(items[0], IntervalQualifier()) { Pos = position } : items[0];
     }
 
     private CaseExpr ParseCase()

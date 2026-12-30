@@ -4,6 +4,8 @@ internal sealed record Col(string Name, SqlType Type, bool Nullable = true)
 {
     /// <summary>The table column it comes from, if any.</summary>
     public (string Schema, string Table, string Column)? Origin { get; init; }
+    /// <summary>Whether * leaves it out.</summary>
+    public bool Hidden { get; init; }
 }
 
 /// <summary>A query ready to run. Its rows appear in one slot.</summary>
@@ -102,12 +104,12 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     public bool UsesTemporary { get; private set; }
 
     public T? Find<T>(ObjectName name) where T : class =>
-        _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
+        _dialect.Postgres ? FindPg(name) as T : _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
         (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? root.Catalog.Find(_dialect.DefaultSchema, name.Name)) as T;
 
     public TableDef Table(ObjectName name, int position = -1)
     {
-        if (Find<TableDef>(name) is { } t) return t;
+        if (Find<TableDef>(name) is { } t) return t.Materialized == null ? t : throw Err.Make("42809", $"The materialized view {name} only changes with REFRESH.", position);
         if (Find<ViewDef>(name) != null) throw Err.Make("42809", $"{name} is a view, and cannot be changed.", position);
         throw NoTable(root.Catalog, name, position);
     }
@@ -426,7 +428,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (sources.Count == 0) throw Err.Make("42P01", $"There is no {string.Join('.', item.Qualifier!)} in FROM.", item.Pos);
             foreach (var f in sources)
                 for (var i = 0; i < f.Cols.Length; i++)
-                    if (item.Qualifier != null || !f.Hidden.Contains(f.Cols[i].Name)) Add(f.Cols[i].Name, f.Column(i), f.Cols[i], item.Pos);
+                    if (!f.Cols[i].Hidden && (item.Qualifier != null || !f.Hidden.Contains(f.Cols[i].Name))) Add(f.Cols[i].Name, f.Column(i), f.Cols[i], item.Pos);
         }
         return (items, [.. cols]);
 
@@ -530,7 +532,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         static From Leaf(Source s, LeafRel rel) => new(rel, [s], []);
     }
 
-    private static Col[] ColsOf(TableDef t) => Array.ConvertAll(t.Columns, c => new Col(c.Name, c.Type, c.Nullable) { Origin = (t.Schema, t.Name, c.Name) });
+    private static Col[] ColsOf(TableDef t) => Array.ConvertAll(t.Columns, c => new Col(c.Name, c.Type, c.Nullable) { Origin = (t.Schema, t.Name, c.Name), Hidden = c.Hidden });
 
     private From Named(NamedTable n, Scope? outer, Cte_? ctes)
     {
@@ -557,14 +559,14 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (_views.Contains(name)) throw Err.Make("42P19", $"The view {name} refers to itself.", n.Pos);
             _views.Add(name);
             // A view does not depend on the schema of the session
-            var b = new Binder(root, v.Schema, [], false) { _slots = _slots, _caches = _caches }.Inline(this, v.Query(_dialect));
+            var b = new Binder(root, v.Path ?? v.Schema, [], false) { _slots = _slots, _caches = _caches }.Inline(this, v.Query(_dialect));
             _views.RemoveAt(_views.Count - 1);
             var cols = Rename(Rename(b.Cols, v.Columns, v.Name), n.Columns, alias);
             return new From(new LeafRel(b.Slot, null, b.Op), [new Source(alias, n.Alias == null ? v.Schema : null, b.Slot, cols)], []);
         }
         if (root.Catalog.IsInformation(n.Name.Schema ?? schema) && Information.Find(n.Name.Name, _dialect) is { } view)
             return new From(new LeafRel(slot, null, new Computed(slot, view.Name, RowsOf(view))), [new Source(alias, n.Alias == null ? Catalog.Information : null, slot, Rename(view.Cols, n.Columns, alias))], []);
-        if (_dialect.Views?.Invoke(n.Name.Schema ?? schema, n.Name.Name) is { } own)
+        if (_dialect.Views?.Invoke(n.Name.Schema ?? (_dialect.Postgres ? "pg_catalog" : schema), n.Name.Name) is { } own)
             return new From(new LeafRel(slot, null, new Computed(slot, own.Name, RowsOf(own))), [new Source(alias, n.Alias == null ? n.Name.Schema : null, slot, Rename(own.Cols, n.Columns, alias))], []);
         throw NoTable(root.Catalog, n.Name, n.Pos);
     }

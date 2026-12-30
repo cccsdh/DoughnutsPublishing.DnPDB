@@ -30,11 +30,12 @@ public class SqlScriptTests
     [DynamicData(nameof(Cases))]
     public void Script(string file, string name) => RunCase(Memory, file, name);
 
-    internal static void RunCase(string connection, string file, string name)
+    internal static void RunCase(string connection, string file, string name, string? before = null)
     {
         var lines = File.ReadAllLines(Path.Combine(Folder, file)).SkipWhile(l => l != "## " + name).Skip(1).TakeWhile(l => !l.StartsWith("## "));
         using var db = new DnpDbConnection(connection);
         db.Open();
+        if (before != null && Run(db, File.ReadAllText(Path.Combine(Folder, before))) is var made && made.StartsWith("error")) Assert.Fail(made);
         var failures = new StringBuilder();
         foreach (var block in Blocks(lines))
         {

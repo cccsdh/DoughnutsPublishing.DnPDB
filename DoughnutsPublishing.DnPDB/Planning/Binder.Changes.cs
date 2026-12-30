@@ -21,7 +21,7 @@ internal sealed partial class Binder
 
     private static int[] Targets(TableDef t, List<string>? names, int position)
     {
-        if (names == null) return [.. Enumerable.Range(0, t.Columns.Length)];
+        if (names == null) return [.. Enumerable.Range(0, t.Columns.Length).Where(i => !t.Columns[i].Hidden)];
         var columns = names.Select(n => ColumnOf(t, n, position)).ToArray();
         if (columns.Distinct().Count() != columns.Length) throw Err.Make("42701", "A column is named twice.", position);
         return columns;

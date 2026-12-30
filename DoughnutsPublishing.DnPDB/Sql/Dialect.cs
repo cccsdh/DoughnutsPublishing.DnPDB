@@ -39,7 +39,7 @@ namespace DoughnutsPublishing.DnPDB.Engine
 
         public static readonly Dialect PostgreSql = new(DnpDialect.PostgreSql, "POSTGRESQL")
         {
-            Postgres = true, LowerNames = true, DefaultSchema = "public", NullsHigh = true, Strings = SqlValue.Linguistic, RemembersNumbers = true
+            Postgres = true, LowerNames = true, DefaultSchema = "public", NullsHigh = true, Strings = SqlValue.Linguistic, RemembersNumbers = true, IdentityStays = true, Views = PostgreSqlCatalog.Find
         };
 
         private static readonly Dialect[] All = [Iso, Db2, SqlServer, PostgreSql];

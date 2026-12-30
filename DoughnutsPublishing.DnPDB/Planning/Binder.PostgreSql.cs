@@ -34,9 +34,11 @@ internal sealed partial class Binder
     public X ToPg(X x, SqlType to, bool assigned = false)
     {
         var from = x.Type;
+        if (to.Wanted != null || to.Element?.Wanted != null) to = Known(to);
         if (from == to || to.IsNull) return x;
         if (from.IsNull || x is XConst { Value.IsNull: true }) return new XConst(SqlValue.Null, to);
         if (PostgreSqlText.IsUnknown(to)) return x;
+        if (to.Code == SqlTypeCode.Enum && to.Enum == null) return Registered(x, to);
         if (from.IsString && to.IsString && from.Code != SqlTypeCode.Char && to.Code != SqlTypeCode.Char && to.Variant is Variant.None && (to.Length < 0 || from.Length >= 0 && from.Length <= to.Length))
             return x switch { XConst k => new XConst(k.Value, to), XCol c => new XCol(c.Slot, c.Ordinal, to, c.Name), _ => new XUnary("::" + PostgreSqlText.NameOf(to), to, x, v => v) };
         if (assigned && x is XConst { Value: var given } && Checks(to)) Fits(given, to);
@@ -64,8 +66,17 @@ internal sealed partial class Binder
     /// <summary>Into a column or variable; without a name, null is given back for what does not go.</summary>
     public X? AssignedPg(X x, SqlType to) => PostgreSqlText.Conversion(x.Type, to) <= 1 ? ToPg(x, to, true) : null;
 
-    private X CastPg(X x, SqlType to, int position) =>
-        PostgreSqlText.Conversion(x.Type, to) == 3 ? throw Err.Make("42846", $"{PostgreSqlText.NameOf(x.Type)} cannot be converted to {PostgreSqlText.NameOf(to)}.", position) : ToPg(x, to);
+    private X CastPg(X x, SqlType to, int position)
+    {
+        to = Known(to);
+        var domain = to.Domain;
+        if (domain != null) to = to with { Domain = null };
+        if (PostgreSqlText.Conversion(x.Type, to) == 3) throw Err.Make("42846", $"{PostgreSqlText.NameOf(x.Type)} cannot be converted to {PostgreSqlText.NameOf(to)}.", position);
+        x = ToPg(x, to);
+        if (domain == null) return x;
+        var rules = DomainRules.Of(domain, root);
+        return new XCall("::" + domain, to, [x], (c, v) => { rules.Check(c, v[0]); return v[0]; }, strict: false);
+    }
 
     // CHAR(n) has its blanks only in tables and comparisons
     public X Trimmed(X x) => x.Type.Code == SqlTypeCode.Char ? ToPg(x, SqlType.Clob) : x;
@@ -90,7 +101,7 @@ internal sealed partial class Binder
         }
         if (a.Code == SqlTypeCode.Json && (a.Variant != Variant.Jsonb || b.Variant != Variant.Jsonb)) throw No();
         if (a == b) return (l, r);
-        var together = a.IsDateTime && b.IsDateTime || PostgreSqlText.IsInterval(a) && PostgreSqlText.IsInterval(b) || a.Code == b.Code;
+        var together = a.IsDateTime && b.IsDateTime || PostgreSqlText.IsInterval(a) && PostgreSqlText.IsInterval(b) || a.Code == b.Code || a.Code == SqlTypeCode.Enum && a.Enum == null && b.IsInteger || b.Code == SqlTypeCode.Enum && b.Enum == null && a.IsInteger;
         if (!together || PostgreSqlText.Common(a, b) is not { } type) throw No();
         return (ToPg(l, type), ToPg(r, type));
 
@@ -111,6 +122,7 @@ internal sealed partial class Binder
     {
         X x = Bind(e.E, scope), array = Bind(e.Array, scope);
         if (PostgreSqlText.IsUnknown(array.Type) || array.Type.IsNull) array = ToPg(array, SqlType.ArrayOf(PostgreSqlText.IsUnknown(x.Type) || x.Type.IsNull ? SqlType.Clob : Open(x.Type)));
+        if (e.One && array.Type.Code != SqlTypeCode.Array) array = new XCall("ARRAY", SqlType.ArrayOf(array.Type), [array], (_, v) => SqlValue.Array([v[0]]), strict: false);
         if (array.Type.Element is not { } element) throw Err.Make("42809", $"ANY and ALL take an array or a query, not {PostgreSqlText.NameOf(array.Type)}.", e.Pos);
         // The test runs for each element, which stands in a slot of its own
         var slot = NewSlot();

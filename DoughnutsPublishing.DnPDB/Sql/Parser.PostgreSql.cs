@@ -20,9 +20,26 @@ internal sealed partial class Parser
     {
         var position = Current.Start;
         if (Current.Kind is not (TokenKind.Word or TokenKind.Quoted)) throw Unexpected("a type");
-        if (IsSymbolAt(1, ".") && Peek(2).Kind is TokenKind.Word or TokenKind.Quoted && Current.Text is "PG_CATALOG" or "pg_catalog" or "PUBLIC" or "public") _i += 2;
+        string? schema = null, column = null;
+        if (IsSymbolAt(1, ".") && Peek(2).Kind is TokenKind.Word or TokenKind.Quoted)
+        {
+            schema = NameOf(Current);
+            _i += 2;
+            if (IsSymbol(".") || IsSymbolAt(1, ".") && Peek(2).Kind is TokenKind.Word or TokenKind.Quoted) { column = NameOf(_tokens[_i]); _i += 2; }
+        }
         var t = _tokens[_i++];
-        var type = PostgresType(t.Kind == TokenKind.Quoted && t.Text == "char" ? "\"char\"" : t.Text.ToUpperInvariant(), position) ?? throw Err.Make("42704", $"There is no type {NameOf(t)}.", position);
+        var type = schema is null or "pg_catalog" || column == null && t.Kind == TokenKind.Word ? PostgresType(t.Kind == TokenKind.Quoted && t.Text == "char" ? "\"char\"" : t.Text.ToUpperInvariant(), position) : null;
+        if (type == null)
+        {
+            // An enum, a domain, or the type of something else: table.column%TYPE
+            var name = column != null ? new WantedType(new ObjectName(schema, column), NameOf(t), position) : new WantedType(new ObjectName(schema, NameOf(t)), null, position);
+            if (IsSymbol("%") && Peek() is { Kind: TokenKind.Word, Text: "TYPE" or "ROWTYPE" } what)
+            {
+                _i += 2;
+                if (what.Text == "TYPE") name = column != null ? name : schema == null ? name with { Column = "" } : new WantedType(new ObjectName(null, schema), NameOf(t), position);
+            }
+            type = SqlType.Null with { Wanted = name };
+        }
         while (true)
         {
             if (TrySymbol("[")) { if (Current.Kind == TokenKind.Number) _i++; ExpectSymbol("]"); }
@@ -59,13 +76,25 @@ internal sealed partial class Parser
             case "CHAR" or "CHARACTER" or "BPCHAR" or "NCHAR" or "NATIONAL":
                 if (name == "NATIONAL" && !Try("CHARACTER")) Expect("CHAR");
                 if (Try("VARYING")) return Text(SqlTypeCode.VarChar, -1);
+                if (Try("LARGE", "OBJECT")) return SqlType.Clob;
                 return name == "BPCHAR" && !IsSymbol("(") ? SqlType.Clob : Text(SqlTypeCode.Char, 1);
             case "VARCHAR": return Text(SqlTypeCode.VarChar, -1);
-            case "TEXT" or "NAME" or "REGCLASS" or "REGTYPE" or "REGPROC" or "REGPROCEDURE" or "CIDR" or "MACADDR": return SqlType.Clob;
+            case "TEXT" or "NAME" or "CIDR" or "MACADDR": return SqlType.Clob;
+            case "REGCLASS": return new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegClass };
+            case "REGTYPE": return new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegType };
+            case "REGPROC" or "REGPROCEDURE": return new SqlType(SqlTypeCode.Enum) { Variant = Variant.RegProc };
             case "\"char\"": return SqlType.Clob;
             case "INET": return SqlType.Clob with { Variant = Variant.Inet };
             case "CITEXT": return SqlType.VarChar with { Variant = Variant.Citext };
             case "BYTEA": return SqlType.VarBinary;
+            // Those of ISO SQL, which EF Core writes
+            case "VARBINARY" or "BLOB" or "BINARY":
+                if (name == "BINARY" && !Try("VARYING")) Try("LARGE", "OBJECT");
+                One(0);
+                return SqlType.VarBinary;
+            case "CLOB" or "NCLOB": return SqlType.Clob;
+            case "DECFLOAT": return SqlType.Numeric;
+            case "TINYINT": return SqlType.SmallInt;
             case "UUID": return SqlType.Uuid;
             case "JSON": return SqlType.Json;
             case "JSONB": return SqlType.Jsonb;
@@ -113,8 +142,16 @@ internal sealed partial class Parser
         if (!IsIntervalField()) return SqlType.Interval;
         var from = Enum.Parse<IntervalField>(_tokens[_i++].Text, ignoreCase: true);
         var to = from;
+        // ISO SQL, and so EF Core, writes DAY(8) TO SECOND(7)
+        if (from != IntervalField.Second && TrySymbol("(")) { Size(); ExpectSymbol(")"); }
         if (Is("TO") && IsIntervalField(1)) { _i++; to = Enum.Parse<IntervalField>(_tokens[_i++].Text, ignoreCase: true); }
-        if (to == IntervalField.Second && TrySymbol("(")) { digits = Size(); ExpectSymbol(")"); }
+        if (to == IntervalField.Second && TrySymbol("("))
+        {
+            digits = Size();
+            // Another one from ISO SQL, where SECOND(18, 7) counts beyond 59
+            if (TrySymbol(",")) { Size(); ExpectSymbol(")"); return SqlType.Interval with { Scale = 7 }; }
+            ExpectSymbol(")");
+        }
         return PostgreSqlDates.IntervalOf(from, to, digits);
     }
 
@@ -164,11 +201,12 @@ internal sealed partial class Parser
             return Comparisons.TryGetValue(op, out var known) ? new QuantifiedExpr(left, known, all, query) { Pos = position } : new AnyArrayExpr(left, op, all, not, new ArrayQueryExpr(query) { Pos = position }) { Pos = position };
         }
         ExpectSymbol("(");
+        var inside = IsSymbol("(");
         var array = ParseExpr();
         // Dapper writes a list for a connection that it does not know: = ANY((@ids1, @ids2))
         if (array is RowExpr list && list.Items.TrueForAll(i => i is ParamExpr)) array = new ArrayExpr(list.Items) { Pos = position };
         ExpectSymbol(")");
-        return new AnyArrayExpr(left, op, all, not, array) { Pos = position };
+        return new AnyArrayExpr(left, op, all, not, array) { Pos = position, One = inside && array is ParamExpr };
     }
 
     private Expr PgRange()
@@ -177,8 +215,14 @@ internal sealed partial class Parser
         while (true)
         {
             var position = Current.Start;
-            var not = Is("NOT") && Peek() is { Kind: TokenKind.Word, Text: "BETWEEN" or "IN" or "LIKE" or "ILIKE" or "SIMILAR" };
+            var not = Is("NOT") && Peek() is { Kind: TokenKind.Word, Text: "BETWEEN" or "IN" or "LIKE" or "ILIKE" or "LIKE_REGEX" or "SIMILAR" };
             if (not) _i++;
+            if (Try("LIKE_REGEX"))
+            {
+                var pattern = PgOther();
+                left = new LikeExpr(left, pattern, Try("FLAG") ? PgOther() : null, not, true) { Pos = position };
+                continue;
+            }
             if (Try("BETWEEN"))
             {
                 var symmetric = Try("SYMMETRIC");
@@ -388,7 +432,10 @@ internal sealed partial class Parser
                 // The fields come after the string
                 _i++;
                 var text = _tokens[_i++].Text;
-                return Typed(text, PostgresInterval());
+                // In ISO SQL, which gives DAY a number of digits, the sign is for all fields
+                var iso = text.StartsWith('-') && IsIntervalField() && IsSymbolAt(1, "(") && !Is("SECOND");
+                var literal = Typed(iso ? text[1..] : text, PostgresInterval());
+                return iso ? new NegateExpr(literal) { Pos = t.Start } : literal;
             }
             var type = ParseType();
             return Typed(_tokens[_i++].Text, type);
@@ -494,6 +541,7 @@ internal sealed partial class Parser
     private Expr PgCall(ObjectName called, int position)
     {
         var name = called.Schema is null or "pg_catalog" ? called.Name.ToUpperInvariant() : "";
+        if (name is "NEXTVAL" or "SETVAL") _writes = true;
         ExpectSymbol("(");
         FunctionExpr call;
         switch (name)
@@ -503,7 +551,10 @@ internal sealed partial class Parser
                 if (Current.Kind is not (TokenKind.Word or TokenKind.String)) throw Unexpected("a field");
                 var field = _tokens[_i++].Text.ToLowerInvariant();
                 Expect("FROM");
-                call = new FunctionExpr("EXTRACT", [new LiteralExpr(SqlValue.Str(field), SqlType.Clob), ParseExpr()]) { Pos = position };
+                var from = ParseExpr();
+                field = field switch { "iso_day_of_week" => "isodow", "day_of_week" => "dow", "day_of_year" => "doy", _ => field };
+                if (from is CastExpr { Type: { Code: SqlTypeCode.Interval, Scale: 7 } }) field = "epoch";
+                call = new FunctionExpr("EXTRACT", [new LiteralExpr(SqlValue.Str(field), SqlType.Clob), from]) { Pos = position };
                 break;
             }
             case "TRIM":
@@ -590,7 +641,7 @@ internal sealed partial class Parser
                     if (Try("ORDER", "BY")) order = ParseSortList();
                 }
                 if (name == "NEXTVAL" || name == "SETVAL") _writes = true;
-                call = new FunctionExpr(name, args) { Pos = position, Star = star, Distinct = distinct, WithinGroup = order, Called = called, Names = names, Variadic = variadic };
+                call = new FunctionExpr(name == "LISTAGG" ? "STRING_AGG" : name, args) { Pos = position, Star = star, Distinct = distinct, WithinGroup = order, Called = called, Names = names, Variadic = variadic };
                 break;
             }
         }
@@ -641,10 +692,11 @@ internal sealed partial class Parser
         if (Current.Kind != TokenKind.Word) return null;
         var t = Current;
         if (StartsChange) return PgChange(null);
+        if (PgDefinition() is { } definition) return definition;
         if (Is("WITH"))
         {
             var q = ParseQueryExpression();
-            return q.Body is ValuesBody { Rows.Count: 0 } ? StartsChange ? PgChange(q.With) : throw Unexpected("a statement") : new QueryStatement(q);
+            return q.Body is ValuesBody { Rows.Count: 0 } ? StartsChange ? PgChange(q.With) : throw Unexpected("a statement") : OfQuery(q);
         }
         switch (t.Text)
         {
