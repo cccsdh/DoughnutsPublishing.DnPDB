@@ -292,7 +292,7 @@ public sealed class DnpServer : IDisposable
             }
             // Known only now
             m.Writer.Flush();
-            m.First(_session?.InTransaction == true);
+            m.First((byte)((_session?.InTransaction == true ? 1 : 0) | (int)(_session?.Dialect.Modes ?? 0) << 1));
             _stream.Write(m.Finish().Span);
         }
 
@@ -349,7 +349,9 @@ public sealed class DnpServer : IDisposable
 
         private void Execute(BinaryReader r, Wire.Message m, CancellationToken cancel)
         {
-            var script = Database.ScriptFor(r.ReadString(), Session.Strict, Session.Dialect);
+            var text = r.ReadString();
+            // As the client read it, since a statement of the same text can have changed that
+            var script = Database.ScriptFor(text, Session.Strict, Session.Dialect.With((LexModes)r.ReadByte()));
             var index = r.ReadInt32();
             var deadline = Deadline(r.ReadInt32());
             var types = new SqlType[r.Read7BitEncodedInt()];

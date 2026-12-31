@@ -82,7 +82,7 @@ internal sealed partial class Binder
             }
             foreach (var source in s.Sources)
             {
-                if (e.Parts.Length > 1 && !Same(source.Alias, e.Parts[^2]) || e.Parts.Length > 2 && !Same(source.Schema, e.Parts[^3])) continue;
+                if (e.Parts.Length > 1 && !Same(source.Alias, e.Parts[^2]) || e.Parts.Length > 2 && !root.Catalog.SameSchema(source.Schema, e.Parts[^3])) continue;
                 if (e.Parts.Length == 1 && source.Hidden.Contains(e.Name)) continue;
                 for (var i = 0; i < source.Cols.Length; i++)
                 {

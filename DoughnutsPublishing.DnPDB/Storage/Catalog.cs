@@ -238,25 +238,36 @@ internal sealed class Catalog
     public IReadOnlyCollection<string> Schemas { get; }
     public int NextTableId { get; }
     public Dialect Dialect { get; }
+    // In MySQL, the name of the database, which is that of its first schema. It is not in the file.
+    private readonly string? _called;
 
-    private Catalog(Dialect dialect, Dictionary<(string, string), object> objects, IReadOnlyCollection<string> schemas, int nextTableId)
+    private Catalog(Dialect dialect, Dictionary<(string, string), object> objects, IReadOnlyCollection<string> schemas, int nextTableId, string? called = null)
     {
+        _called = called;
         Dialect = dialect;
         _objects = objects;
         Schemas = schemas;
         NextTableId = nextTableId;
     }
 
-    public static Catalog Empty(Dialect dialect) => new(dialect, new(new NamePairs(dialect.Names)), [dialect.DefaultSchema], 0);
+    public static Catalog Empty(Dialect dialect) => new(dialect, new(new NamePairs(dialect.Names, null, "")), [dialect.DefaultSchema], 0);
 
-    private sealed class NamePairs(StringComparer names) : IEqualityComparer<(string Schema, string Name)>
+    /// <summary>The same definitions in a database with a name.</summary>
+    public Catalog Named(string name) => name == _called ? this : new(Dialect, new(_objects, new NamePairs(Dialect.Names, name, Dialect.DefaultSchema)), Schemas, NextTableId, name);
+    /// <summary>The name of a schema for users.</summary>
+    public string Shown(string schema) => _called != null && schema == Dialect.DefaultSchema ? _called : schema;
+    public bool SameSchema(string? a, string? b) => Dialect.Same(Real(a), Real(b));
+    private string? Real(string? schema) => _called != null && schema != null && Dialect.Same(schema, _called) ? Dialect.DefaultSchema : schema;
+
+    private sealed class NamePairs(StringComparer names, string? called, string first) : IEqualityComparer<(string Schema, string Name)>
     {
-        public bool Equals((string Schema, string Name) x, (string Schema, string Name) y) => names.Equals(x.Name, y.Name) && names.Equals(x.Schema, y.Schema);
-        public int GetHashCode((string Schema, string Name) x) => HashCode.Combine(names.GetHashCode(x.Schema), names.GetHashCode(x.Name));
+        public bool Equals((string Schema, string Name) x, (string Schema, string Name) y) => names.Equals(x.Name, y.Name) && names.Equals(Real(x.Schema), Real(y.Schema));
+        public int GetHashCode((string Schema, string Name) x) => HashCode.Combine(names.GetHashCode(Real(x.Schema)), names.GetHashCode(x.Name));
+        private string Real(string schema) => called != null && names.Equals(schema, called) ? first : schema;
     }
 
     /// <summary>The name of a schema as it was created; null if there is none.</summary>
-    public string? Schema(string name) => Schemas.FirstOrDefault(s => Dialect.Same(s, name));
+    public string? Schema(string name) => Schemas.FirstOrDefault(s => Dialect.Same(s, Real(name)));
     public bool IsInformation(string schema) => Dialect.LowerNames ? schema == "information_schema" : Dialect.Same(schema, Information);
 
     public bool IsEmpty => _objects.Count == 0 && Schemas.Count == 1;
@@ -286,6 +297,9 @@ internal sealed class Catalog
         EnumDef e => ("TYPE", e.Name), DomainDef d => ("TYPE", d.Name), RoutineSet r => ("ROUTINE", r.Name), _ => ("", o.Key.Item2)
     });
 
+    /// <summary>What is in a schema, under the names it has here.</summary>
+    public List<(string Key, object Definition)> Keys(string schema) => [.. _objects.Where(o => Dialect.Same(o.Key.Item1, schema)).Select(o => (o.Key.Item2, o.Value))];
+
     private Dictionary<int, TableDef>? _byId;
     public TableDef Table(int id) => (_byId ??= Tables.ToDictionary(t => t.Id))[id];
 
@@ -308,15 +322,15 @@ internal sealed class Catalog
     }
 
     public Catalog With(string schema, string name, object definition) =>
-        new(Dialect, new(_objects, _objects.Comparer) { [(schema, name)] = definition }, Schemas, definition is TableDef t ? Math.Max(NextTableId, Root.At(t.Id) + 1) : NextTableId);
+        new(Dialect, new(_objects, _objects.Comparer) { [(schema, name)] = definition }, Schemas, definition is TableDef t ? Math.Max(NextTableId, Root.At(t.Id) + 1) : NextTableId, _called);
 
     public Catalog Without(string schema, string name)
     {
         var objects = new Dictionary<(string, string), object>(_objects, _objects.Comparer);
         objects.Remove((schema, name));
-        return new(Dialect, objects, Schemas, NextTableId);
+        return new(Dialect, objects, Schemas, NextTableId, _called);
     }
 
-    public Catalog WithSchema(string name) => new(Dialect, _objects, [.. Schemas, name], NextTableId);
-    public Catalog WithoutSchema(string name) => new(Dialect, _objects, [.. Schemas.Where(s => !Dialect.Same(s, name))], NextTableId);
+    public Catalog WithSchema(string name) => new(Dialect, _objects, [.. Schemas, name], NextTableId, _called);
+    public Catalog WithoutSchema(string name) => new(Dialect, _objects, [.. Schemas.Where(s => !Dialect.Same(s, name))], NextTableId, _called);
 }

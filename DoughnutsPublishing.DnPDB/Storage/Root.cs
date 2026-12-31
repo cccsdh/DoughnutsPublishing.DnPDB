@@ -259,6 +259,9 @@ internal sealed class Root
 
     public static Root Empty(Dialect dialect) => new(Catalog.Empty(dialect), [], null);
 
+    /// <summary>The same version, in a database with a name.</summary>
+    public Root Named(string name) => Catalog.Named(name) is var named && ReferenceEquals(named, Catalog) ? this : new(named, _tables, Log) { Truncated = Truncated, Temporary = Temporary };
+
     /// <summary>A copy that can be changed while others read this one.</summary>
     public Root Fork(List<(int, SqlValue[], bool)>? log) => new(Catalog, (TableData?[])_tables.Clone(), log) { Truncated = Truncated && log != null };
 

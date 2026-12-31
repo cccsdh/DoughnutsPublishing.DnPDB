@@ -4,7 +4,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 internal sealed class XNumber : X
 {
     public readonly X Condition;
-    public XNumber(X condition) => (Condition, Type, Slots, Volatile, HasSubquery) = (condition, SqlType.BigInt, condition.Slots, condition.Volatile, condition.HasSubquery);
+    public XNumber(X condition) => (Condition, Type, Slots, Volatile, HasSubquery) = (condition, SqlType.BigInt with { Length = 1 }, condition.Slots, condition.Volatile, condition.HasSubquery);
     public override SqlValue Eval(Ctx c) => Condition.Eval(c) is { IsNull: false } v ? SqlValue.Int(v.Bits) : SqlValue.Null;
     public override string ToString() => Condition.ToString()!;
 }
@@ -81,7 +81,7 @@ internal sealed partial class Binder
     /// <summary>What Bind gives: no conditions, and strings that know how they compare.</summary>
     private static X ValueMy(X x)
     {
-        if (x.Type.Code == SqlTypeCode.Boolean) return x is XConst b ? new XConst(b.Value.IsNull ? b.Value : SqlValue.Int(b.Value.Bits), SqlType.BigInt) : new XNumber(x);
+        if (x.Type.Code == SqlTypeCode.Boolean) return x is XConst b ? new XConst(b.Value.IsNull ? b.Value : SqlValue.Int(b.Value.Bits), SqlType.BigInt with { Length = 1 }) : new XNumber(x);
         if (!x.Type.IsString || x is XCol or XParam or XMarked or XCoalesce) return x;
         var mark = MySqlText.MarkOf(x.Type);
         return x is XConst c ? new XConst(c.Value.Marked(mark), c.Type) : new XMarked(x, mark);

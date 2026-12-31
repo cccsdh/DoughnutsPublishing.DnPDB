@@ -74,6 +74,51 @@ internal sealed partial class Parser
         return new JoinTable(JoinKind.Inner, left, right, null, Try("USING") ? NameList() : null, false) { Pos = position };
     }
 
+    private FunctionTable MyJsonTable()
+    {
+        var position = Current.Start;
+        _i += 2;
+        var value = MyExpr();
+        ExpectSymbol(",");
+        var path = Word();
+        var columns = Columns();
+        ExpectSymbol(")");
+        if (!Try("AS") && !IsAlias) throw Err.Make("42000", "Every table function must have an alias.", position).As(3667);
+        return new FunctionTable("JSON_TABLE", [value, new LiteralExpr(SqlValue.Str(path), SqlType.VarChar)], null, Name(), null) { Pos = position, Json = columns };
+
+        string Word() => Current.Kind == TokenKind.String ? _tokens[_i++].Text : throw Unexpected("a text");
+
+        List<JsonColumn> Columns()
+        {
+            Expect("COLUMNS");
+            ExpectSymbol("(");
+            var list = Separated(Column);
+            ExpectSymbol(")");
+            return list;
+        }
+
+        JsonColumn Column()
+        {
+            if (Is("NESTED") && (IsAt(1, "PATH") || Peek().Kind == TokenKind.String)) { _i++; Try("PATH"); return new JsonColumn("", null, Word(), Columns()); }
+            var name = Name("a column name");
+            if (TryWords("FOR", "ORDINALITY")) return new JsonColumn(name, null, "", null);
+            var type = MySqlType();
+            var exists = Try("EXISTS");
+            Expect("PATH");
+            var at = Word();
+            (bool, string?) empty = default, error = default;
+            while (Is("NULL") || Is("ERROR") || Is("DEFAULT"))
+            {
+                var word = _tokens[_i++].Text;
+                var choice = (word == "ERROR", word == "DEFAULT" ? Word() : null);
+                Expect("ON");
+                if (Try("EMPTY")) empty = choice;
+                else { Expect("ERROR"); error = choice; }
+            }
+            return new JsonColumn(name, type, at, null) { Exists = exists, Empty = empty, Error = error };
+        }
+    }
+
     // Whether the condition of the join before stands behind the one of the next: a table, ON, a condition and ON again
     private bool ClosesTwice()
     {
@@ -147,6 +192,30 @@ internal sealed partial class Parser
             }
             case "SET": _i++; return MySet();
             case "USE": _i++; return new SetStatement("SCHEMA", Name("a database name"));
+            case "SHOW": _i++; return MyShow();
+            case "DESCRIBE" or "DESC" or "EXPLAIN":
+            {
+                _i++;
+                while (Is("ANALYZE") || Is("EXTENDED") || Is("FORMAT")) if (_tokens[_i++].Text == "FORMAT") { ExpectSymbol("="); _i++; }
+                if (IsSymbol("(") || StartsQuery() || Is("INSERT") || Is("REPLACE") || Is("UPDATE") || Is("DELETE")) return new ExplainStatement(ParseStatement());
+                var table = QualifiedName("a table name");
+                var like = Current.Kind == TokenKind.String ? _tokens[_i++].Text : IsName ? Name() : null;
+                return Shown("COLUMNS", table, null, like, null, t.Start);
+            }
+            // These also give rows, though nothing is done
+            case "ANALYZE" or "OPTIMIZE" or "CHECK" or "REPAIR":
+            {
+                _i++;
+                if (!Try("LOCAL")) Try("NO_WRITE_TO_BINLOG");
+                if (!Try("TABLES")) Expect("TABLE");
+                var table = QualifiedName("a table name");
+                if (IsSymbol(",")) throw Err.Unsupported($"{t.Text} of several tables", t.Start);
+                MySkip();
+                return Shown(t.Text, table, null, null, null, t.Start);
+            }
+            // The transaction ends, and the rest has no effect
+            case "LOCK" when IsAt(1, "TABLES") || IsAt(1, "TABLE"): MySkip(); _writes = true; return new NoStatement();
+            case "UNLOCK" or "GRANT" or "REVOKE" or "FLUSH" or "RESET" or "INSTALL" or "UNINSTALL": MySkip(); return new NoStatement();
             // Runs expressions for what they do
             case "DO":
             {
@@ -156,6 +225,42 @@ internal sealed partial class Parser
             }
         }
         return null;
+    }
+
+    private static QueryStatement Shown(string kind, ObjectName? of, string? db, string? like, Expr? where, int position) =>
+        new(new Query(new SelectBody { Items = [new SelectItem(null, null, true, null, position)], From = [new ShowTable(kind, of, db, like) { Pos = position }], Where = where }));
+
+    private QueryStatement MyShow()
+    {
+        var position = Current.Start;
+        ObjectName? of = null;
+        string? db = null, like = null;
+        Expr? where = null;
+        var full = false;
+        while (Is("FULL") || Is("EXTENDED") || Is("GLOBAL") || Is("SESSION") || Is("LOCAL") || Is("STORAGE")) full |= _tokens[_i++].Text == "FULL";
+        string kind;
+        if (Try("CREATE"))
+        {
+            kind = Try("SCHEMA") ? "DATABASE" : _tokens[_i++].Text;
+            IfNotExists();
+            if (kind is not ("TABLE" or "VIEW" or "DATABASE" or "PROCEDURE" or "FUNCTION" or "TRIGGER")) throw Err.Unsupported("SHOW CREATE " + kind, position);
+            return Shown("CREATE " + kind, QualifiedName("a name"), null, null, null, position);
+        }
+        if (Is("COUNT") && IsSymbolAt(1, "(")) { _i += 4; return Shown("COUNT " + _tokens[_i++].Text, null, null, null, null, position); }
+        kind = TryWords("TABLE", "STATUS") ? "TABLE STATUS" : TryWords("PROCEDURE", "STATUS") ? "PROCEDURE STATUS" : TryWords("FUNCTION", "STATUS") ? "FUNCTION STATUS" : TryWords("CHARACTER", "SET") ? "CHARACTER SET" : _tokens[_i++].Text;
+        kind = kind switch { "FIELDS" => "COLUMNS", "INDEXES" or "KEYS" => "INDEX", "SCHEMAS" => "DATABASES", "CHARSET" => "CHARACTER SET", _ => kind };
+        if (full && kind is "TABLES" or "COLUMNS" && full) kind = "FULL " + kind;
+        if (kind is "COLUMNS" or "FULL COLUMNS" or "INDEX")
+        {
+            if (!Try("FROM")) Expect("IN");
+            of = QualifiedName("a table name");
+        }
+        if (kind == "GRANTS") MySkip();
+        if (Try("FROM") || Try("IN")) db = Name("a database name");
+        if (Try("LIKE")) like = Current.Kind == TokenKind.String ? _tokens[_i++].Text : throw Unexpected("a text");
+        else if (Try("WHERE")) where = ParseExpr();
+        else if (kind is "WARNINGS" or "ERRORS" && Try("LIMIT")) MySkip();
+        return Shown(kind, of, db, like, where, position);
     }
 
     private QueryStatement Asking(Expr e) => new(new Query(new SelectBody { Items = [new SelectItem(e, "value", false, null, e.Pos)], From = [] })) { Assigns = _assigns, Writes = _writes };

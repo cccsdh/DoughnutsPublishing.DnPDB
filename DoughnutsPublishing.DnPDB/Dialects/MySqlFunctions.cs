@@ -236,6 +236,7 @@ internal static class MySqlFunctions
                 var left = f.Name == "LPAD";
                 return Call(OfText(0), [T(0), I(1), T(2)], v =>
                 {
+                    if (v[2].AsString.Length == 0 && v[1].Bits > v[0].AsString.Length) return v[0];
                     var (s, n, by) = (v[0].AsString, v[1].Bits, v[2].AsString);
                     if (n < 0) return SqlValue.Null;
                     Limit(n);
@@ -363,7 +364,7 @@ internal static class MySqlFunctions
                     MySqlRegex.Find(v[0], v[1], v.Length > 2 ? v[2].Bits : 1, v.Length > 3 ? v[3].Bits : 1, v.Length > 5 ? v[5].AsString : null) is { } m ? SqlValue.Int(m.Index + 1 + (v.Length > 4 && v[4].Bits == 1 ? m.Length : 0)) : SqlValue.Int(0));
 
             // ---- The session
-            case "DATABASE" or "SCHEMA": Need(0); return Session(SqlType.VarChar, c => SqlValue.Str(c.Session.Schema));
+            case "DATABASE" or "SCHEMA": Need(0); return Session(SqlType.VarChar, c => SqlValue.Str(c.Root.Catalog.Shown(c.Session.Schema)));
             case "VERSION": Need(0); return new XConst(SqlValue.Str("9.7.0"), SqlType.VarChar);
             case "USER" or "CURRENT_USER" or "SESSION_USER" or "SYSTEM_USER": return new XConst(SqlValue.Str("root@localhost"), SqlType.VarChar);
             case "CURRENT_ROLE": return new XConst(SqlValue.Str("NONE"), SqlType.VarChar);
@@ -376,9 +377,11 @@ internal static class MySqlFunctions
             case "FOUND_ROWS": Need(0); return Session(SqlType.BigInt, c => SqlValue.Int(c.Session.FoundRows));
             case "SLEEP": Need(1); return new XCall("SLEEP", SqlType.BigInt, [N(0)], (c, v) => { c.Cancel.WaitHandle.WaitOne(TimeSpan.FromSeconds(Math.Clamp(v[0].AsDouble, 0, 86400))); return SqlValue.Int(0); }, true, true);
             case "BENCHMARK": Need(2); return new XConst(SqlValue.Int(0), SqlType.BigInt);
-            case "GET_LOCK": Need(2); return new XCall("GET_LOCK", SqlType.BigInt, [T(0)], (_, _) => SqlValue.Int(1), true, true);
-            case "RELEASE_LOCK": Need(1); return new XCall("RELEASE_LOCK", SqlType.BigInt, [T(0)], (_, _) => SqlValue.Int(1), true, true);
-            case "IS_FREE_LOCK": Need(1); return new XCall("IS_FREE_LOCK", SqlType.BigInt, [T(0)], (_, _) => SqlValue.Int(1), true, true);
+            case "GET_LOCK": Need(2); return new XCall("GET_LOCK", SqlType.BigInt, [T(0), N(1)], (c, v) => SqlValue.Int(c.Session.TakeName(v[0].AsString, v[1].AsDouble, c) ? 1 : 0), true, true);
+            case "RELEASE_LOCK": Need(1); return new XCall("RELEASE_LOCK", SqlType.BigInt, [T(0)], (c, v) => c.Session.LeaveName(v[0].AsString) is { } left ? SqlValue.Int(left ? 1 : 0) : SqlValue.Null, true, true);
+            case "RELEASE_ALL_LOCKS": Need(0); return new XCall("RELEASE_ALL_LOCKS", SqlType.BigInt, [], (c, _) => SqlValue.Int(c.Session.LeaveNames()), true, true);
+            case "IS_FREE_LOCK": Need(1); return new XCall("IS_FREE_LOCK", SqlType.BigInt, [T(0)], (c, v) => SqlValue.Int(c.Session.HolderOf(v[0].AsString) == null ? 1 : 0), true, true);
+            case "IS_USED_LOCK": Need(1); return new XCall("IS_USED_LOCK", SqlType.BigInt, [T(0)], (c, v) => c.Session.HolderOf(v[0].AsString) is { } id ? SqlValue.Int(id) : SqlValue.Null, true, true);
         }
         return MySqlDates.Bind(b, f, a) ?? MySqlJson.Bind(b, f, a);
 

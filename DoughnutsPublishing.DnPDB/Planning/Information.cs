@@ -4,7 +4,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 /// knows no indexes, and constraint names here are only unique within a table.</summary>
 internal sealed record Information(string Name, Col[] Cols, Func<Ctx, IEnumerable<SqlValue[]>> Rows)
 {
-    public static Information? Find(string name, Dialect dialect) => dialect.Postgres ? PostgreSqlCatalog.InInformation(name) : Array.Find(All, v => dialect.Same(v.Name, name));
+    public static Information? Find(string name, Dialect dialect) => dialect.Postgres ? PostgreSqlCatalog.InInformation(name) : dialect.MySql ? MySqlCatalog.Find(name) : Array.Find(All, v => dialect.Same(v.Name, name));
     /// <summary>The views but some, with their names in lower case.</summary>
     public static IEnumerable<Information> Lower(string[] without) => All.Where(v => !without.Contains(v.Name)).Select(v => new Information(v.Name.ToLowerInvariant(), Array.ConvertAll(v.Cols, c => c with { Name = c.Name.ToLowerInvariant(), Type = c.Type.IsString ? SqlType.Clob : c.Type }), v.Rows));
 

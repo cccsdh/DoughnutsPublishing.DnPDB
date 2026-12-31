@@ -31,6 +31,8 @@ internal sealed class Link : IDisposable
     public bool Broken { get; private set; }
     /// <summary>Whether the session had a transaction after the last request.</summary>
     public bool InTransaction { get; private set; }
+    /// <summary>How the session reads text, after SET sql_mode of MySQL.</summary>
+    public LexModes Modes { get; private set; }
 
     // ---- Connecting
 
@@ -203,7 +205,8 @@ internal sealed class Link : IDisposable
 
     private BinaryReader Answer(BinaryReader r)
     {
-        InTransaction = r.ReadBoolean();
+        var state = r.ReadByte();
+        (InTransaction, Modes) = ((state & 1) != 0, (LexModes)(state >> 1));
         return r.ReadBoolean() ? r : throw r.ReadError();
     }
 
@@ -239,10 +242,11 @@ internal sealed class RemoteSession : ISession
     private readonly Link _link;
     private StatementResult? _ready;
 
-    private RemoteSession(Target target, Link link, bool strict, Dialect dialect) => (_target, _link, Strict, Dialect) = (target, link, strict, dialect);
+    private RemoteSession(Target target, Link link, bool strict, Dialect dialect) => (_target, _link, Strict, _dialect) = (target, link, strict, dialect);
 
     public bool Strict { get; }
-    public Dialect Dialect { get; }
+    private readonly Dialect _dialect;
+    public Dialect Dialect => _dialect.With(_link.Modes);
     public bool InTransaction => _link.InTransaction;
     public bool Broken => _link.Broken;
 
@@ -313,6 +317,7 @@ internal sealed class RemoteSession : ISession
     private static Action<BinaryWriter> Arguments(Script script, int index, SqlValue[] values, SqlType[] types, long deadline) => w =>
     {
         w.Write(script.Text);
+        w.Write((byte)script.Dialect.Modes);
         w.Write(index);
         w.Write(Left(deadline));
         w.Write7BitEncodedInt(types.Length);

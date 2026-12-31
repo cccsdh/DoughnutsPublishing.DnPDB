@@ -266,6 +266,67 @@ internal static class MySqlJson
         }
     }
 
+    // ---- JSON_TABLE
+
+    public static X Given(Binder b, X x) => x.Type.Code == SqlTypeCode.Json ? x : new XCall("JSON", SqlType.Jsonb, [b.TextMy(x)], (_, v) => Read(v[0].AsString, true, 3141));
+
+    public static Col[] Columns(List<JsonColumn> list) => [.. list.SelectMany(c => c.Nested != null ? Columns(c.Nested) : [new Col(c.Name, c.Type ?? new SqlType(SqlTypeCode.Integer) { Variant = Variant.Unsigned })])];
+
+    public static IEnumerable<SqlValue[]> Rows(Ctx c, SqlValue v, string path, List<JsonColumn> columns)
+    {
+        if (v.IsNull) yield break;
+        using var d = Parse(v.AsString, 3141);
+        foreach (var row in Of(d.RootElement, path, columns, Columns(columns).Length)) yield return row;
+
+        List<SqlValue[]> Of(JsonElement e, string at, List<JsonColumn> list, int width)
+        {
+            var rows = new List<SqlValue[]>();
+            var number = 0;
+            foreach (var one in Find(e, PathOf(SqlValue.Str(at)).Steps))
+            {
+                number++;
+                var row = new SqlValue[width];
+                // The rows of nested columns follow one another, with NULL in the others
+                var below = new List<(int At, SqlValue[] Values)>();
+                var i = 0;
+                foreach (var x in list)
+                {
+                    if (x.Nested == null) { row[i++] = x.Type == null ? SqlValue.Int(number) : Cell(one, x, x.Type); continue; }
+                    var n = Columns(x.Nested).Length;
+                    foreach (var r in Of(one, x.Path, x.Nested, n)) below.Add((i, r));
+                    i += n;
+                }
+                if (below.Count == 0) { rows.Add(row); continue; }
+                foreach (var (from, values) in below)
+                {
+                    var full = (SqlValue[])row.Clone();
+                    values.CopyTo(full, from);
+                    rows.Add(full);
+                }
+            }
+            return rows;
+        }
+
+        SqlValue Cell(JsonElement e, JsonColumn x, SqlType type)
+        {
+            var found = Find(e, PathOf(SqlValue.Str(x.Path)).Steps).Take(2).ToList();
+            var text = x.Exists ? found.Count > 0 ? "1" : "0" : "";
+            if (!x.Exists)
+            {
+                if (found.Count == 0) return Otherwise(x.Empty, "22035", 3665, $"Missing value for JSON_TABLE column '{x.Name}'.");
+                if (type.Code == SqlTypeCode.Json) return SqlValue.Json(found.Count == 1 ? found[0].GetRawText() : $"[{string.Join(", ", Find(e, PathOf(SqlValue.Str(x.Path)).Steps).Select(f => f.GetRawText()))}]");
+                if (found.Count > 1 || found[0].ValueKind is JsonValueKind.Array or JsonValueKind.Object) return Otherwise(x.Error, "22034", 3666, $"The value for JSON_TABLE column '{x.Name}' is no scalar.");
+                if (found[0].ValueKind == JsonValueKind.Null) return SqlValue.Null;
+                text = found[0].ValueKind is JsonValueKind.True or JsonValueKind.False && type.IsNumber ? found[0].ValueKind == JsonValueKind.True ? "1" : "0" : Unquoted(found[0].GetRawText());
+            }
+            try { return Converted(text); }
+            catch (DnpDbException) { return Otherwise(x.Error, "22018", 3156, $"The value for JSON_TABLE column '{x.Name}' cannot be converted."); }
+
+            SqlValue Converted(string s) => MySqlText.To(SqlValue.Str(s), SqlType.VarChar, type, Fit.Strict, c.Zone).Marked(MySqlText.MarkOf(type));
+            SqlValue Otherwise((bool Fails, string? Text) choice, string state, int number, string message) => choice.Fails ? throw Err.Make(state, message).As(number) : choice.Text == null ? SqlValue.Null : Converted(choice.Text);
+        }
+    }
+
     // ---- Functions
 
     public static X? Bind(Binder b, FunctionExpr f, X[] a)

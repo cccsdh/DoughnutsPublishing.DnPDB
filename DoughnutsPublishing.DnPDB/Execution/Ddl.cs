@@ -59,7 +59,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
     private T? Find<T>(ObjectName n) where T : class =>
         temporary != null ? Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name) as T :
         IsPg && n.Schema == null ? c.Session.Path.Select(s => Catalog.Find(s, n.Name)).FirstOrDefault(o => o != null) as T :
-        (n.Schema != null ? Catalog.Find(n.Schema, n.Name) : Catalog.Find(c.Session.Schema, n.Name) ?? Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name)) as T;
+        (n.Schema != null ? Catalog.Find(n.Schema, n.Name) : Catalog.Find(c.Session.Schema, n.Name) ?? (Catalog.Dialect.MySql ? null : Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name))) as T;
 
     private TableDef Table(ObjectName n) => Find<TableDef>(n) ?? throw Binder.NoTable(Catalog, n);
 

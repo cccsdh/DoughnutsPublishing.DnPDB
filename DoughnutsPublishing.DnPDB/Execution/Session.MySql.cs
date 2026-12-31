@@ -62,6 +62,49 @@ internal sealed partial class Session
         }
     }
 
+    // ---- Names that sessions can hold, with GET_LOCK
+
+    public bool TakeName(string name, double seconds, Ctx c)
+    {
+        var until = seconds < 0 ? long.MaxValue : Environment.TickCount64 + (long)Math.Min(seconds * 1000, 1e12);
+        while (true)
+        {
+            lock (database.Names)
+            {
+                var held = database.Names.TryGetValue(name, out var now);
+                if (!held || now.Holder == this) { database.Names[name] = (this, now.Count + 1); return true; }
+            }
+            if (Environment.TickCount64 >= until) return false;
+            c.Tick();
+            Thread.Sleep(5);
+        }
+    }
+
+    /// <summary>Null if nobody holds the name, and false if another session does.</summary>
+    public bool? LeaveName(string name)
+    {
+        lock (database.Names)
+        {
+            if (!database.Names.TryGetValue(name, out var held)) return null;
+            if (held.Holder != this) return false;
+            if (held.Count == 1) database.Names.Remove(name);
+            else database.Names[name] = (this, held.Count - 1);
+            return true;
+        }
+    }
+
+    public int LeaveNames()
+    {
+        lock (database.Names)
+        {
+            var mine = database.Names.Where(n => n.Value.Holder == this).ToList();
+            foreach (var (name, _) in mine) database.Names.Remove(name);
+            return mine.Sum(n => n.Value.Count);
+        }
+    }
+
+    public long? HolderOf(string name) { lock (database.Names) return database.Names.TryGetValue(name, out var held) ? held.Holder.ConnectionId : null; }
+
     // ---- Settings
 
     private static readonly Dictionary<string, object> MySettings = new()
@@ -113,6 +156,20 @@ internal sealed partial class Session
         }
         return (global ? Known(name) : Own(name)) switch { long n => SqlValue.Int(n), decimal d => SqlValue.Dec(d), double d => SqlValue.Dec((decimal)d), var s => SqlValue.Str((string)s).Marked(SqlValue.MySql) };
     }
+
+    /// <summary>All settings by name, as SHOW VARIABLES gives them.</summary>
+    public IEnumerable<(string Name, string Value)> SettingsMy() => MySettings.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s =>
+        (s.Key, SettingMy(s.Key) is var v && s.Value is long && Switches.Contains(s.Key) ? v.Bits != 0 ? "ON" : "OFF" : MySqlText.Text(v, MySqlText.TypeOf(v))));
+
+    // The settings that are on or off
+    private static readonly HashSet<string> Switches =
+    [
+        "autocommit", "foreign_key_checks", "unique_checks", "sql_notes", "sql_warnings", "sql_safe_updates", "sql_auto_is_null", "big_tables", "sql_quote_show_create", "lower_case_file_system", "explicit_defaults_for_timestamp", "transaction_read_only",
+        "log_bin", "sql_log_bin", "log_bin_trust_function_creators", "innodb_strict_mode", "sql_require_primary_key", "sql_generate_invisible_primary_key"
+    ];
+
+    /// <summary>What went wrong with the last statement, for SHOW WARNINGS.</summary>
+    public DnpDbException? FailedMy { get; private set; }
 
     private string _mode = (string)MySettings["sql_mode"];
 
@@ -222,13 +279,13 @@ internal sealed partial class Session
             if (defines && !s.Temporary) Commit();
             else if (_tx == null && !AutoCommits && s is not NoStatement) Begin(null);
             var r = Execute(s, values, types, deadline, cancel);
-            if (r.Cols == null) { RowCount = Math.Max(0, r.Affected); return r; }
+            if (r.Cols == null) { FailedMy = null; RowCount = Math.Max(0, r.Affected); return r; }
             return new StatementResult(r.Affected, r.Cols, new WatchedMy(this, r), r.Extend, r.Watch) { Messages = r.Messages };
         }
         catch (DnpDbException ex)
         {
             RowCount = -1;
-            throw MySqlErrors.Translated(ex);
+            throw FailedMy = MySqlErrors.Translated(ex);
         }
     }
 

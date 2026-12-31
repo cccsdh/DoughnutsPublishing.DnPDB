@@ -17,6 +17,10 @@ internal sealed partial class Ddl
             case AlterTableStatement x: AlterMy(x); return 0;
             case DropStatement { Kind: "TABLE" or "VIEW" } x: DropMy(x); return 0;
             case TruncateStatement x: TruncateMy(x); return 0;
+            // The database of the connection is always there, and is only emptied
+            case CreateSchemaStatement x when Catalog.SameSchema(x.Name, Catalog.Dialect.DefaultSchema) && !Catalog.InSchema(Catalog.Dialect.DefaultSchema).Any(): return 0;
+            case CreateSchemaStatement { IfNotExists: false } x when Catalog.Schema(x.Name) != null || Catalog.IsInformation(x.Name): throw My(1007, "HY000", $"Can't create database '{x.Name}'; database exists.");
+            case DropStatement { Kind: "SCHEMA" } x: DropDatabase(x); return 0;
             default: return null;
         }
     }
@@ -27,7 +31,7 @@ internal sealed partial class Ddl
         if (c.Root.Temporary is not { } own) return false;
         return s switch { AlterTableStatement x => Has(x.Name), TruncateStatement x => Has(x.Table), DropStatement { Kind: "TABLE", Also: null or { Count: 0 } } x => Has(x.Name), _ => false };
 
-        bool Has(ObjectName n) => (n.Schema == null || Same(n.Schema, Catalog.Dialect.DefaultSchema)) && own.Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name) != null;
+        bool Has(ObjectName n) => (n.Schema == null || Catalog.SameSchema(n.Schema, Catalog.Dialect.DefaultSchema)) && own.Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name) != null;
     }
 
     private static DnpDbException My(int number, string state, string message) => Err.Make(state, message).As(number);
@@ -518,6 +522,21 @@ internal sealed partial class Ddl
         }
 
         DnpDbException Missing() => My(1091, "42000", $"Can't DROP '{a.Name}'; check that column/key exists.");
+    }
+
+    private void DropDatabase(DropStatement s)
+    {
+        if (Catalog.Schema(s.Name.Name) is not { } name) { if (s.IfExists) return; throw My(1008, "HY000", $"Can't drop database '{s.Name.Name}'; database doesn't exist."); }
+        var tables = Catalog.Tables.Where(t => t.Schema == name).ToList();
+        if (!c.Session.SkipsReferences && Catalog.Tables.SelectMany(t => t.Foreign.Select(f => (t, f))).FirstOrDefault(r => r.t.Schema != name && tables.Exists(t => t.Id == r.f.Target)) is { t: not null } used)
+            throw My(3730, "HY000", $"Cannot drop a table referenced by a foreign key constraint '{used.f.Name}' on table '{used.t.Name}'.");
+        foreach (var t in tables)
+        {
+            Left(t);
+            _root = _root.WithTable(Catalog.Without(t.Schema, t.Name), t, _ => null);
+        }
+        foreach (var (key, _) in Catalog.Keys(name)) _root = _root.WithCatalog(Catalog.Without(name, key));
+        if (name != Catalog.Dialect.DefaultSchema) _root = _root.WithCatalog(Catalog.WithoutSchema(name));
     }
 
     private void DropMy(DropStatement s)

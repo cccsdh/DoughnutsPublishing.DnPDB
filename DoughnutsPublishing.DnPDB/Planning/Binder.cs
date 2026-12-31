@@ -110,8 +110,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     public bool UsesTemporary { get; private set; }
 
     public T? Find<T>(ObjectName name) where T : class =>
-        _dialect.Postgres ? FindPg(name) as T : _dialect.MySql && root.Temporary != null && (name.Schema == null || Same(name.Schema, _dialect.DefaultSchema)) && Temporary(name.Name) is T own ? own : _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
-        (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? root.Catalog.Find(_dialect.DefaultSchema, name.Name)) as T;
+        _dialect.Postgres ? FindPg(name) as T : _dialect.MySql && root.Temporary != null && (name.Schema == null || root.Catalog.SameSchema(name.Schema, _dialect.DefaultSchema)) && Temporary(name.Name) is T own ? own : _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
+        (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? (_dialect.MySql ? null : root.Catalog.Find(_dialect.DefaultSchema, name.Name))) as T;
 
     public TableDef Table(ObjectName name, int position = -1)
     {
@@ -454,7 +454,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (scope.Sources.Count == 0) throw Err.Make("42601", "* needs a FROM.", item.Pos);
             if (item.Qualifier == null)
                 foreach (var (name, value) in scope.Merged) Add(name, value, null, item.Pos);
-            var sources = item.Qualifier == null ? scope.Sources : scope.Sources.FindAll(f => Same(f.Alias, item.Qualifier[^1]) && (item.Qualifier.Length == 1 || Same(f.Schema, item.Qualifier[^2])));
+            var sources = item.Qualifier == null ? scope.Sources : scope.Sources.FindAll(f => Same(f.Alias, item.Qualifier[^1]) && (item.Qualifier.Length == 1 || root.Catalog.SameSchema(f.Schema, item.Qualifier[^2])));
             if (sources.Count == 0) throw Err.Make("42P01", $"There is no {string.Join('.', item.Qualifier!)} in FROM.", item.Pos);
             foreach (var f in sources)
                 for (var i = 0; i < f.Cols.Length; i++)
@@ -503,6 +503,12 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         switch (t)
         {
             case FunctionTable f: return OfFunction(f, outer, ctes, before);
+            case ShowTable s:
+            {
+                var info = MySqlCatalog.Show(this, root.Catalog, schema, s);
+                var slot = NewSlot();
+                return Leaf(new Source(null, null, slot, info.Cols), new LeafRel(slot, null, new Computed(slot, s.Kind, RowsOf(info))));
+            }
             case PivotTable p: return Pivoted(p, outer, ctes, before);
             case UnpivotTable u: return Unpivoted(u, outer, ctes, before);
             case NamedTable n: return Named(n, outer, ctes);

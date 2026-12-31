@@ -52,7 +52,7 @@ internal static class MySqlText
         Kind.TimestampTz => new(SqlTypeCode.TimestampTz, -1, 6), Kind.IntervalDT => Time(6), Kind.Json => SqlType.Jsonb, Kind.Boolean => SqlType.BigInt, _ => SqlType.VarChar
     };
 
-    private static string Fraction(SqlType t) => t.Scale == 0 ? "" : $"({t.Scale})";
+    public static string Fraction(SqlType t) => t.Scale == 0 ? "" : $"({t.Scale})";
 
     /// <summary>The type as SHOW and information_schema write it.</summary>
     public static string NameOf(SqlType t) => t.Code switch
@@ -271,7 +271,7 @@ internal static class MySqlText
     {
         if (to.Code == SqlTypeCode.IntervalDT)
         {
-            if (Duration(s, out var t, out var rest) && !(whole && rest)) return Math.Abs(t) <= MaxTime ? SqlValue.Span(Rounded(t, to.Scale)) : null;
+            if (Duration(s, out var t, out var rest) && !(whole && rest)) return Math.Abs(t) <= MaxTime ? SqlValue.Span(Rounded(t, to.Scale)) : whole ? null : SqlValue.Span(Math.Sign(t) * MaxTime);
             return LooksDated(s) && DateTimeOf(s, out var at, out _, out _, zone) ? SqlValue.Span(Rounded(at % TimeSpan.TicksPerDay, to.Scale)) : null;
         }
         if (!DateTimeOf(s, out var ticks, out var timed, out var garbage, zone) || garbage && whole) return null;

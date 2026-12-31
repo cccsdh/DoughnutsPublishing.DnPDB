@@ -19,11 +19,14 @@ internal static partial class Lexer
         if (sql.StartsWith("/*m:") && sql.Length > 6) { modes = (LexModes)(sql[4] - '0'); i = 7; }
         // Whether the text of /*!40101 ... */ is being read
         var conditional = false;
+        // What ends a statement. Clients read DELIMITER themselves, and scripts are full of it.
+        var delimiter = ";";
         while (true)
         {
             i = SkipMySql(sql, i, ref conditional);
             if (i >= sql.Length) break;
             int start = i;
+            if (delimiter != ";" && string.CompareOrdinal(sql, i, delimiter, 0, delimiter.Length) == 0) { tokens.Add(new(TokenKind.Symbol, ";", start, i += delimiter.Length)); continue; }
             var c = sql[i];
             var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
             if (c == '\'' || c == '"' && (modes & LexModes.AnsiQuotes) == 0) { AddString(MySqlString(sql, ref i, modes), start); continue; }
@@ -64,8 +67,16 @@ internal static partial class Lexer
             }
             if (IsNamePart(c))
             {
-                while (i < sql.Length && IsNamePart(sql[i])) i++;
+                // $$ can stand right behind END
+                while (i < sql.Length && IsNamePart(sql[i]) && !(delimiter[0] == sql[i] && delimiter != ";" && string.CompareOrdinal(sql, i, delimiter, 0, delimiter.Length) == 0)) i++;
                 var word = sql[start..i].ToUpperInvariant();
+                if (word == "DELIMITER" && (tokens.Count == 0 || tokens[^1] is { Kind: TokenKind.Symbol, Text: ";" }))
+                {
+                    var end = sql.IndexOf('\n', i);
+                    if (end < 0) end = sql.Length;
+                    var given = sql[i..end].Trim();
+                    if (given.Length > 0 && !given.StartsWith('=')) { delimiter = given; i = end; continue; }
+                }
                 if (c == '_' && (word == "_BINARY" || Charsets.Contains(word)))
                 {
                     var at = SkipMySql(sql, i, ref conditional);

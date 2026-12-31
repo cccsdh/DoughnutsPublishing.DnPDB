@@ -7,11 +7,16 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 /// <summary>One database, shared by its connections.</summary>
 internal sealed class Database(string name, Store? store, Root root)
 {
-    private volatile Root _committed = root;
+    private volatile Root _committed = Called(root, name);
+
+    // A MySQL database has its name as a schema
+    private static Root Called(Root root, string name) => !root.Catalog.Dialect.MySql ? root : root.Named(name.Contains(':') && name.StartsWith(':') || name.Length == 0 || name == "MEMORY" ? root.Catalog.Dialect.DefaultSchema : System.IO.Path.GetFileNameWithoutExtension(name));
     private readonly SemaphoreSlim _writer = new(1, 1);
     private readonly ConcurrentDictionary<PlanKey, Plan> _plans = new();
 
     public string Name => name;
+    /// <summary>What GET_LOCK of MySQL holds: the session, and how often.</summary>
+    public Dictionary<string, (Session Holder, int Count)> Names { get; } = new(StringComparer.OrdinalIgnoreCase);
     public bool InFile => store != null;
     /// <summary>Stays the same as long as the database exists.</summary>
     public Dialect Dialect { get; } = root.Catalog.Dialect;
@@ -28,7 +33,7 @@ internal sealed class Database(string name, Store? store, Root root)
             lock (_following)
             {
                 if (store.IsCurrent) return _committed;
-                _committed = store.CatchUp(_committed);
+                _committed = Called(store.CatchUp(_committed), name);
                 store.Settle();
                 return _committed;
             }
@@ -73,7 +78,7 @@ internal sealed class Database(string name, Store? store, Root root)
             if (!(entered = enter())) throw TimedOut(milliseconds);
             lock (_following)
             {
-                _committed = store!.Begin(_committed);
+                _committed = Called(store!.Begin(_committed), name);
                 store.Settle();
             }
             _open = true;
@@ -676,6 +681,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     public void Dispose()
     {
+        if (Dialect.MySql) LeaveNames();
         Rollback();
         foreach (var name in _names) database.UnlockName(name);
         _names.Clear();

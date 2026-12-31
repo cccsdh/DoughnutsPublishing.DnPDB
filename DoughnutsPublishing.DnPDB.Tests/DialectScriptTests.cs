@@ -65,6 +65,10 @@ public class MySqlScriptTests
     [TestMethod]
     [DynamicData(nameof(Cases))]
     public void Script(string file, string name) => SqlScriptTests.RunCase(Memory, file, name);
+
+    /// <summary>What mysqldump wrote from a MySQL database, and what that database answers.</summary>
+    [TestMethod]
+    public void Dump() => SqlScriptTests.RunCase(Memory, "mysql/dump/questions.sql", "Questions", "mysql/dump/shop.sql");
 }
 
 [TestClass]

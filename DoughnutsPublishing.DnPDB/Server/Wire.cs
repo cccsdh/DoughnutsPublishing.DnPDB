@@ -49,7 +49,7 @@ internal static class Wire
         public void Cut(long length = 4) { _bytes.SetLength(length); _bytes.Position = length; }
 
         /// <summary>Replaces the first byte after the length.</summary>
-        public void First(bool value) => _bytes.GetBuffer()[4] = value ? (byte)1 : (byte)0;
+        public void First(byte value) => _bytes.GetBuffer()[4] = value;
 
         public ReadOnlyMemory<byte> Finish()
         {

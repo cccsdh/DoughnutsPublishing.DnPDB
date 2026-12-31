@@ -151,6 +151,11 @@ internal sealed partial class Binder
         if (_dialect.Postgres) return OfFunctionPg(f, outer, ctes, before);
         var scope = new Scope(outer, ctes) { Sources = [.. before.SelectMany(b => b.Sources)], Merged = [.. before.SelectMany(b => b.Merged)], Place = "FROM" };
         var args = f.Args.Select(a => Bind(a, scope)).ToArray();
+        if (f.Json != null)
+        {
+            var at = NewSlot();
+            return new From(new LeafRel(at, null, new Generator(at, f.Name, [MySqlJson.Given(this, args[0])], (c, v) => MySqlJson.Rows(c, v[0], ((LiteralExpr)f.Args[1]).Value.AsString, f.Json))), [new Source(f.Alias, null, at, MySqlJson.Columns(f.Json))], []);
+        }
         var (cols, rows) = SqlServerRows.Of(this, f, args);
         var slot = NewSlot();
         var op = new Generator(slot, f.Name, args, (_, v) => _dialect.MarksStrings ? rows(v).Select(_dialect.Own) : rows(v));
