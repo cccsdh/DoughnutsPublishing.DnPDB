@@ -6,6 +6,7 @@ internal sealed partial class Parser
 
     private Expr ParseExpr()
     {
+        if (_dialect.MySql) return MyExpr();
         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
         var left = ParseAnd();
         while (Is("OR")) left = new BinaryExpr(BinOp.Or, left, ParseAnd(_i++)) { Pos = left.Pos };
@@ -123,6 +124,7 @@ internal sealed partial class Parser
 
     private Expr ParseAdditive()
     {
+        if (_dialect.MySql) return MyBits();
         if (_dialect.Postgres) return PgOther();
         var left = ParseMultiplicative();
         // 1 DAY + d; without the +, DAY would be a name
@@ -336,7 +338,7 @@ internal sealed partial class Parser
         ExpectSymbol(")");
         if (items.Count > 1) return new RowExpr(items) { Pos = position };
         if (IsIntervalField() && _dialect.Postgres) { PostgresInterval(); return new FunctionExpr("ISO_INTERVAL", items) { Pos = position }; }
-        return IsIntervalField() ? new IntervalOfExpr(items[0], IntervalQualifier()) { Pos = position } : items[0];
+        return IsIntervalField() && !_dialect.MySql ? new IntervalOfExpr(items[0], IntervalQualifier()) { Pos = position } : items[0];
     }
 
     private CaseExpr ParseCase()
@@ -388,6 +390,7 @@ internal sealed partial class Parser
     private Expr ParseCall(Token name)
     {
         ExpectSymbol("(");
+        if (_dialect.MySql) return MyCall(name);
         var position = name.Start;
         FunctionExpr call;
         switch (name.Text)

@@ -200,11 +200,11 @@ internal sealed class Database(string name, Store? store, Root root)
         }
     }
 
-    public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict, string? typeKey = null)
+    public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict, string? typeKey = null, bool anyOfGroup = false)
     {
-        var key = new PlanKey(s, schema + (root.Temporary == null ? "\0" : "\u0001") + (typeKey ?? KeyOf(types)));
+        var key = new PlanKey(s, schema + (root.Temporary == null ? "\0" : "\u0001") + (typeKey ?? KeyOf(types)) + (anyOfGroup ? "\u0002" : ""));
         if (_plans.TryGetValue(key, out var known) && known.Fits(root)) return known;
-        var plan = Plan.Make(s, root, schema, types, strict);
+        var plan = Plan.Make(s, root, schema, types, strict, anyOfGroup);
         if (_plans.Count > 2000) _plans.Clear();
         _plans[key] = plan;
         return plan;
@@ -272,9 +272,9 @@ internal sealed class Plan
     private Catalog? _temporary;
     private KeyValuePair<int, int>[] _sizes = [];
 
-    public static Plan Make(Statement s, Root root, string schema, SqlType[] types, bool strict)
+    public static Plan Make(Statement s, Root root, string schema, SqlType[] types, bool strict, bool anyOfGroup = false)
     {
-        var b = new Binder(root, schema, types, strict) { Names = s.Names };
+        var b = new Binder(root, schema, types, strict) { Names = s.Names, AnyOfGroup = anyOfGroup };
         try
         {
             if (s is QueryStatement q)
@@ -375,12 +375,12 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     public Database Database => database;
     public bool Strict => strict;
-    public Dialect Dialect => database.Dialect;
+    public Dialect Dialect => _reading ?? database.Dialect;
     private string _schema = database.Dialect.DefaultSchema;
     public string Schema { get => Dialect.Postgres ? CurrentSchema : _schema; private set => _schema = value; }
     /// <summary>Where names without a schema are looked for: one schema, or several with a \0 behind each.</summary>
     public string SearchPath => Dialect.Postgres ? _searchPath : _schema;
-    public TimeZoneInfo Zone { get; private set; } = database.Dialect.Postgres ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
+    public TimeZoneInfo Zone { get; private set; } = database.Dialect.Postgres || database.Dialect.MySql ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
     public bool InTransaction => _tx != null && !_implicit;
     public bool Broken => false;
 
@@ -505,11 +505,11 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     }
 
     public StatementResult Execute(Script script, int index, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel) =>
-        Dialect.Postgres ? ExecutePg(script, index, values, types, deadline, cancel) : Dialect.TSql ? ExecuteTSql(script.Statements[index], values, types, deadline, cancel) : Execute(script.Statements[index], values, types, deadline, cancel);
+        Dialect.Postgres ? ExecutePg(script, index, values, types, deadline, cancel) : Dialect.MySql ? ExecuteMy(script, index, values, types, deadline, cancel) : Dialect.TSql ? ExecuteTSql(script.Statements[index], values, types, deadline, cancel) : Execute(script.Statements[index], values, types, deadline, cancel);
 
     public StatementResult Execute(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
-        if (values.Length > 0) values = Dialect.Own(values);
+        if (values.Length > 0 && !Dialect.MySql) values = Dialect.Own(values);
         switch (s)
         {
             case TransactionStatement t when Dialect.TSql: Transact(t); return new StatementResult(-1);
@@ -537,7 +537,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         if (s.Writes || s.Temporary) return Write(s, values, types, deadline, cancel);
         var root = _temporary == null ? Current : Current.With(_temporary);
         if (s is CallRoutineStatement or DoStatement) return CallsWriter(s, root, types) ? Write(s, values, types, deadline, cancel) : CallPg(s, Own(root), values, types, deadline, cancel);
-        var plan = database.PlanFor(s, root, SearchPath, types, strict);
+        var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy);
         if (plan.Writes) return Write(s, values, types, deadline, cancel);
         if (plan.Calls) root = Own(root);
         var context = Context(root, plan, values, deadline, cancel);
@@ -556,8 +556,9 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     private StatementResult Changed(Statement s, Root root, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel, Root? before = null)
     {
-        var plan = database.PlanFor(s, root, SearchPath, types, strict);
+        var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy);
         var c = Context(root, plan, values, deadline, cancel);
+        if (Dialect.MySql) c.Fit = !IsStrict || s is ChangeStatement { Ignores: true } ? Fit.Nearest : Fit.Strict;
         // Functions change data while the statement reads it
         if (plan.Writes || Dialect.Postgres && plan.First.Length > 0) before = c.Before = root.Freeze();
         if (plan.First.Length > 0)
@@ -625,7 +626,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 _tx.Work = root.Temporary == null ? root : root.With(null);
                 _tx.Log = log;
             }
-            if (_temporary != null || Dialect.Postgres) _temporary = root.Temporary;
+            if (_temporary != null || Dialect.Postgres || Dialect.MySql) _temporary = root.Temporary;
             return result;
         }
         catch (Exception ex)
@@ -662,7 +663,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 break;
             case "NOCOUNT": NoCount = (bool)s.Value!; break;
             case "XACT_ABORT": AbortsAll = (bool)s.Value!; break;
-            case "ISOLATION": _level = s.Value as IsolationLevel? ?? _level; break;
+            case "ISOLATION": _levelGiven = true; _level = s.Value as IsolationLevel? ?? _level; break;
             case "TRANSACTION":
                 if (_tx is { Work: null, Snapshot: null } && s.Value is IsolationLevel level) _tx.Level = level;
                 else if (_tx == null) _nextLevel = s.Value as IsolationLevel?;

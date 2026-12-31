@@ -13,6 +13,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
     {
         var rows = 0;
         if (IsPg && RunPg(s) is { } done) return (_root, done);
+        if (Catalog.Dialect.MySql && RunMy(s) is { } own) return (_root, own);
         switch (s)
         {
             case CreateSchemaStatement x:
@@ -123,7 +124,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
     private void CheckViews(bool cascade)
     {
         // Here a view may refer to what is not there, and a temporary table is in no view
-        if (Catalog.Dialect.TSql || IsPg && temporary != null) return;
+        if (Catalog.Dialect.TSql || Catalog.Dialect.MySql || IsPg && temporary != null) return;
         var broken = true;
         while (broken)
         {
@@ -577,7 +578,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
         string Replace(string sql)
         {
             foreach (var k in Lexer.Read(sql, Catalog.Dialect).AsEnumerable().Reverse())
-                if (Named(k, a.From)) sql = sql[..k.Start] + Quote(a.To) + sql[k.End..];
+                if (Named(k, a.From)) sql = sql[..k.Start] + (Catalog.Dialect.MySql ? MySqlText.Quoted(a.To) : Quote(a.To)) + sql[k.End..];
             return sql;
         }
     }

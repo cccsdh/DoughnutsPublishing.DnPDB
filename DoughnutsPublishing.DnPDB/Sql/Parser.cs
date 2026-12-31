@@ -18,7 +18,7 @@ internal sealed partial class Parser
     private readonly List<Token> _tokens;
     private readonly List<string?> _parameters = [];
     private int _i;
-    private bool _writes;
+    private bool _writes, _assigns;
 
     private Parser(string sql, Dialect dialect, bool strict)
     {
@@ -39,11 +39,11 @@ internal sealed partial class Parser
             {
                 while (p.TrySymbol(";")) { }
                 if (p.Current.Kind == TokenKind.End) break;
-                p._writes = false;
+                p._writes = p._assigns = false;
                 var start = p.Current.Start;
                 var s = p.ParseStatement();
                 if (p.Current.Kind != TokenKind.End && !p.IsSymbol(";")) throw p.Unexpected();
-                statements.Add(s with { Writes = p._writes, Text = sql[start..p.Previous.End] });
+                statements.Add(s with { Writes = p._writes, Assigns = p._assigns, Text = sql[start..p.Previous.End] });
             }
             return new Script(sql, statements, p._parameters) { Dialect = dialect };
         }
@@ -128,7 +128,7 @@ internal sealed partial class Parser
         if (_strict) throw Err.Make("0A000", $"{what} is not ISO SQL, and Strict=true allows nothing else.", position);
     }
 
-    private bool IsReserved(string word) => (_dialect.TSql ? TSqlReserved : _dialect.Postgres ? PostgresReserved : Reserved).Contains(word);
+    private bool IsReserved(string word) => (_dialect.TSql ? TSqlReserved : _dialect.Postgres ? PostgresReserved : _dialect.MySql ? MySqlReserved : Reserved).Contains(word);
     private bool IsName => Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !IsReserved(Current.Text) && !(_dialect.Db2Syntax && StartsDb2Clause) && !(_variables != null && Current.Text == "LOOP");
     /// <summary>Whether an alias without AS follows.</summary>
     private bool IsAlias => IsName && !(_dialect.TSql && StartsTSqlClause);
@@ -184,7 +184,7 @@ internal sealed partial class Parser
         return n is >= 0 and <= int.MaxValue ? (int)n : throw Err.Syntax("The length is out of range.", position);
     }
 
-    private string Slice(int firstToken) => _sql[_tokens[firstToken].Start.._tokens[_i - 1].End];
+    private string Slice(int firstToken) => Lexer.MySqlMark(_dialect.Modes) + _sql[_tokens[firstToken].Start.._tokens[_i - 1].End];
 
     // ---- Types
 
@@ -193,6 +193,7 @@ internal sealed partial class Parser
         var position = Current.Start;
         if (_dialect.TSql && TSqlType() is { } other) return other;
         if (_dialect.Postgres) return PostgresType();
+        if (_dialect.MySql) return MySqlType();
         if (Current.Kind != TokenKind.Word) throw Unexpected("a type");
         var word = _tokens[_i++].Text;
         if (_dialect.Db2Syntax && Db2Type(word, position) is { } special) return special;
@@ -374,7 +375,7 @@ internal sealed partial class Parser
             });
         }
         // The rest is not a query, but a change that uses it
-        if ((_dialect.TSql || _dialect.Postgres) && with != null && !StartsQuery() && !IsSymbol("(")) return new Query(new ValuesBody([])) { With = with };
+        if ((_dialect.TSql || _dialect.Postgres || _dialect.MySql) && with != null && !StartsQuery() && !IsSymbol("(")) return new Query(new ValuesBody([])) { With = with };
         var body = ParseSetOperation();
         var order = Try("ORDER", "BY") ? ParseSortList() : null;
         Expr? offset = null, fetch = null;
@@ -393,6 +394,11 @@ internal sealed partial class Parser
             (offset, fetch, ties) = PgQueryEnd();
             if (ties && order == null) throw Err.Syntax("WITH TIES needs ORDER BY.", Previous.Start);
             return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch, WithTies = ties };
+        }
+        if (_dialect.MySql)
+        {
+            (offset, fetch) = MyQueryEnd();
+            return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch };
         }
         if (Try("OFFSET"))
         {
@@ -461,6 +467,7 @@ internal sealed partial class Parser
         {
             return new ValuesBody(Separated(() =>
             {
+                if (_dialect.MySql) Try("ROW");
                 // ((SELECT ...), 2) is a row with a query in it
                 if (!IsSymbol("(") || StartsNestedQuery() && !(IsSymbolAt(1, "(") && EndsWithComma())) return [ParseExpr()];
                 _i++;
@@ -483,7 +490,7 @@ internal sealed partial class Parser
         TopClause? top = null;
         if (!_dialect.TSql && Is("TOP") && Peek().Kind is TokenKind.Number or TokenKind.Parameter || !_dialect.TSql && Is("TOP") && IsSymbolAt(1, "("))
             throw Err.Syntax("ISO SQL limits rows with FETCH FIRST n ROWS ONLY at the end of the query.", Current.Start);
-        var distinct = Try("DISTINCT");
+        var distinct = _dialect.MySql ? MySelectOptions() : Try("DISTINCT");
         if (!distinct) Try("ALL");
         if (_dialect.TSql) top = ParseTop();
         List<Expr>? distinctOn = null;
@@ -507,8 +514,9 @@ internal sealed partial class Parser
             if (own) into = into with { Schema = "pg_temp" };
             _writes = true;
         }
+        else if (_dialect.MySql) MyInto();
         if (Is("INTO")) throw Err.Syntax("ISO SQL creates a table from a query with CREATE TABLE name AS (query) WITH DATA.", Current.Start);
-        var from = Try("FROM") ? Separated(ParseTableRef) : [];
+        var from = Try("FROM") && !(_dialect.MySql && Try("DUAL")) ? Separated(ParseTableRef) : [];
         var where = Try("WHERE") ? ParseExpr() : null;
         List<List<Expr>>? group = null;
         if (Try("GROUP", "BY"))
@@ -523,7 +531,7 @@ internal sealed partial class Parser
             } while (TrySymbol(","));
             if (unique) throw Err.Unsupported("GROUP BY DISTINCT", Current.Start);
             // The older way to write ROLLUP and CUBE
-            if (_dialect.TSql && group.Count == 1 && (Try("WITH", "ROLLUP") || Try("WITH", "CUBE")))
+            if ((_dialect.TSql || _dialect.MySql) && group.Count == 1 && (Try("WITH", "ROLLUP") || Try("WITH", "CUBE")))
             {
                 var keys = group[0];
                 group = Previous.Text == "ROLLUP" ? [.. Enumerable.Range(0, keys.Count + 1).Select(n => keys.Take(keys.Count - n).ToList())]
@@ -573,6 +581,7 @@ internal sealed partial class Parser
             return new SelectItem(ParseExpr(), alias, false, null, position);
         }
         var e = ParseExpr();
+        if (_dialect.MySql) return MySelectItem(e, position);
         if (_dialect.TSql && (Current.Kind == TokenKind.String || Is("AS") && Peek().Kind == TokenKind.String)) { Try("AS"); alias = _tokens[_i++].Text; }
         else if (Try("AS")) alias = Current.Kind == TokenKind.Word ? NameOf(_tokens[_i++]) : Name("a column name");
         else if (IsAlias) alias = Name();
@@ -625,6 +634,7 @@ internal sealed partial class Parser
         {
             var position = Current.Start;
             if (_dialect.TSql && TSqlTable(left, position) is { } more) { left = more; continue; }
+            if (_dialect.MySql && MyJoin(left, position) is { } joined) { left = joined; continue; }
             if (Try("CROSS"))
             {
                 if (Is("APPLY")) throw Err.Syntax("ISO SQL writes CROSS JOIN LATERAL (query).", Current.Start);
@@ -705,6 +715,7 @@ internal sealed partial class Parser
                 var q = ParseQueryExpression();
                 ExpectSymbol(")");
                 var (a, c) = Correlation();
+                if (a == null && _dialect.MySql) throw Err.Make("42000", "Every derived table must have its own alias.", position).As(1248);
                 return new DerivedTable(q, lateral, a, c) { Pos = position };
             }
             if (StartsNestedQuery())
@@ -737,9 +748,11 @@ internal sealed partial class Parser
         if (_dialect.Postgres && Is("ONLY") && Peek().Kind is TokenKind.Word or TokenKind.Quoted) _i++;
         var name = QualifiedName("a table name");
         if (_dialect.TSql) TSqlTableHints();
+        if (_dialect.MySql && TryWords("PARTITION")) NameList();
         if (IsSymbol("(")) throw Err.Unsupported("A table function", position);
         var (alias, columns) = Correlation();
         if (_dialect.TSql) TSqlTableHints();
+        if (_dialect.MySql) MyIndexHints();
         return new NamedTable(name, alias, columns) { Pos = position };
 
     }

@@ -21,6 +21,7 @@ internal sealed class TableRules
         _checks = Array.ConvertAll(Array.FindAll(t.Checks, k => !k.Disabled), k =>
         {
             var x = b.Bind(Parser.ParseExpression(k.Sql, dialect), row);
+            if (dialect.MySql) x = b.TruthMy(x);
             if (x.Type.Code is not (SqlTypeCode.Boolean or SqlTypeCode.Null)) throw Err.Make("42804", $"The check {k.Name} must be a condition, not {x.Type}.");
             return (k.Name, Plain(x));
         });
@@ -29,6 +30,7 @@ internal sealed class TableRules
             _domains = [.. t.Columns.Select((c, i) => (c, i)).Where(p => p.c.Domain != null).Select(p => (p.i, DomainRules.Of(p.c.Domain!, root)))];
             foreach (var (i, rules) in _domains) _defaults[i] ??= rules.Default;
         }
+        if (dialect.MySql) _touched = [.. t.Columns.Select((c, i) => (c, i)).Where(p => p.c.OnUpdate != null).Select(p => (p.i, Valued(Normal(Parser.ParseExpression(p.c.OnUpdate!, dialect)), p.c, "value")))];
         _caches = b.Caches;
 
         X Normal(Expr e)
@@ -40,6 +42,7 @@ internal sealed class TableRules
         {
             if (dialect.Postgres) return Plain(b.AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"The {what} of column {c.Name} is {PostgreSqlText.NameOf(x.Type)}, but the column is {PostgreSqlText.NameOf(c.Type)}."));
             x = b.Assigned(x, c.Type);
+            if (dialect.MySql) return Plain(x);
             if (!Convert.CanAssign(x.Type, c.Type)) throw Err.Make("42804", $"The {what} of column {c.Name} is {x.Type}, but the column is {c.Type}.");
             return Plain(x);
         }
@@ -70,22 +73,40 @@ internal sealed class TableRules
 
     public Ctx Begin(Ctx c) => c.ForRules(_caches);
 
+    private readonly (int Column, X Value)[] _touched = [];
+    /// <summary>ON UPDATE CURRENT_TIMESTAMP: sets the time of a row that did change, unless the statement sets it.</summary>
+    public void Touch(Ctx rules, SqlValue[] old, SqlValue[] row, Assign[] set)
+    {
+        if (_touched.Length == 0 || !Array.Exists(set, a => !SqlValue.Same(old[a.Column], row[a.Column]))) return;
+        foreach (var (column, x) in _touched) if (!Array.Exists(set, a => a.Column == column)) row[column] = x.Eval(rules);
+    }
+
     public static SqlValue Default(Ctx rules, TableData data, int column)
     {
         var c = data.Def.Columns[column];
-        if (c.Identity is { } i) return SqlValue.Int(data.Identity!.Take(i.Increment, i.Min, i.Max, i.Cycle, c.Name));
-        return data.Def.Rules(rules.Root)._defaults[column] is { } x ? Convert.Store(x.Eval(rules), c.Type, c.Name, rules.Zone) : SqlValue.Null;
+        if (c.Identity is { } i)
+        {
+            var next = data.Identity!.Take(i.Increment, i.Min, i.Max, i.Cycle, c.Name);
+            return c.Type.IsDecimal && data.Def.Dialect.MySql ? SqlValue.Dec(next) : SqlValue.Int(next);
+        }
+        if (c is { Default: null, Nullable: false, Generated: null } && data.Def.Dialect.MySql)
+            return rules.Fit == Fit.Strict && c.Type is not { Code: SqlTypeCode.Enum, Variant: Variant.None } ? throw Err.Make("HY000", $"Field '{c.Name}' doesn't have a default value.").As(1364) : MySqlText.Implicit(c);
+        return data.Def.Rules(rules.Root)._defaults[column] is { } x ? Stored(x.Eval(rules), c, rules) : SqlValue.Null;
     }
+
+    /// <summary>A value on its way into a column. In MySQL, the binder has converted it already.</summary>
+    public static SqlValue Stored(in SqlValue v, ColumnDef c, Ctx rules) => rules.Root.Catalog.Dialect.MySql ? v : Convert.Store(v, c.Type, c.Name, rules.Zone);
 
     /// <summary>Fills in generated columns and tests the row.</summary>
     public void Finish(Ctx rules, TableDef t, SqlValue[] row)
     {
         rules.Rows[0] = row;
-        foreach (var (column, x) in _generated) row[column] = Convert.Store(x.Eval(rules), t.Columns[column].Type, t.Columns[column].Name, rules.Zone);
+        foreach (var (column, x) in _generated) row[column] = Stored(x.Eval(rules), t.Columns[column], rules);
         // Everything that is written comes by here, so that all strings in tables are marked alike
-        rules.Root.Catalog.Dialect.Own(row);
+        t.Own(row);
         for (var i = 0; i < t.Columns.Length; i++)
-            if (!t.Columns[i].Nullable && row[i].IsNull) throw Err.Make("23502", $"Column \"{t.Columns[i].Name}\" of table \"{t.Name}\" cannot be NULL.").For(t, null, t.Columns[i].Name);
+            if (!t.Columns[i].Nullable && row[i].IsNull && t.Dialect.MySql && rules.Fit == Fit.Nearest) row[i] = MySqlText.Implicit(t.Columns[i]);
+            else if (!t.Columns[i].Nullable && row[i].IsNull) throw Err.Make("23502", $"Column \"{t.Columns[i].Name}\" of table \"{t.Name}\" cannot be NULL.").For(t, null, t.Columns[i].Name);
         foreach (var (column, domain) in _domains) domain.Check(rules, row[column]);
         foreach (var (name, x) in _checks)
             if (x.Eval(rules).IsFalse) throw Err.Make("23513", $"The row violates check constraint \"{name}\" of table \"{t.Name}\".").For(t, name);
@@ -96,7 +117,7 @@ internal sealed class TableRules
 internal sealed class Writer(Ctx c)
 {
     private readonly List<Action> _checks = [];
-    private readonly bool _free = c.Session.IsReplica;
+    private readonly bool _free = c.Session.IsReplica || c.Session.SkipsReferences;
 
     // ---- Triggers fire after the change, and so does what foreign keys do then
 
@@ -143,6 +164,11 @@ internal sealed class Writer(Ctx c)
         if (rows.Count > 0) foreach (var row in rows) c.Root.Table(t.Id).CheckAlone(index, row);
     }
 
+    /// <summary>Whether all that a row refers to is there.</summary>
+    public bool HasTargets(TableDef t, SqlValue[] row) => _free || Array.TrueForAll(t.Foreign, f => f.Disabled || Pick(row, f.Columns) is var key && (Array.Exists(key, v => v.IsNull) || f.Target == t.Id && RowComparer.Whole.Equals(key, Pick(row, f.TargetColumns)) || HasKey(c.Root.Catalog.Table(f.Target), f, key)));
+    /// <summary>Whether a foreign key keeps a row from being deleted.</summary>
+    public bool IsReferred(TableDef t, SqlValue[] row) => !_free && c.Root.Catalog.ReferencesTo(t.Id).Exists(r => !r.Key.Disabled && r.Key.OnDelete is RefAction.NoAction or RefAction.Restrict && Children(r.Table, r.Key, [Pick(row, r.Key.TargetColumns)]).Count > 0);
+
     // Rows as they are now, without those that are gone
     private List<SqlValue[]> Still(TableDef t, List<SqlValue[]> rows)
     {
@@ -170,7 +196,7 @@ internal sealed class Writer(Ctx c)
         if (changes.Count == 0) return;
         var data = c.Root.TableForWrite(t.Id);
         // PostgreSQL looks at each row by itself, so that id = id + 1 can fail
-        if (c.Session.Dialect.Postgres && changes.Count > 1 && Array.Exists(t.Indexes, i => i.Unique && changes.Exists(p => Differs(p.Old, p.New, i.Columns)))) foreach (var one in changes) data.Update([one]);
+        if ((c.Session.Dialect.Postgres || c.Session.Dialect.MySql) && changes.Count > 1 && Array.Exists(t.Indexes, i => i.Unique && changes.Exists(p => Differs(p.Old, p.New, i.Columns)))) foreach (var one in changes) data.Update([one]);
         else data.Update(changes);
         if (c.Root.Log != null)
         {
@@ -381,6 +407,8 @@ internal sealed class InsertPlan(TableDef table, Op source, int slot, int[] colu
 {
     public override Op Source => source;
     public override string Label => $"Insert into {Table.Name}";
+    public int Slot => slot;
+    public int[] Columns => columns;
     /// <summary>OVERRIDING SYSTEM VALUE.</summary>
     public bool System { get; init; }
 
@@ -402,6 +430,7 @@ internal sealed class InsertPlan(TableDef table, Op source, int slot, int[] colu
         var w = new Writer(c);
         w.Insert(Table, rows);
         w.Finish();
+        if (maker.First is { } first) c.Session.LastInsertId = first;
         var shown = output?.Finish() ?? None;
         // A query as the source, or several rows, leave it as it was
         if (identity >= 0 && (dialect.TSql ? rows.Count > 0 : rows.Count == 1 && source is ValuesOp or OneRowInto)) c.Session.ScopeIdentity = c.Session.LastIdentity = rows[^1][identity].Bits;
@@ -448,6 +477,7 @@ internal sealed class RowMaker
         _table = table;
         _versioned = Array.FindIndex(table.Columns, x => x.Type.Variant == Variant.RowVersion);
         _rules = table.Rules(c.Root);
+        _mysql = table.Dialect.MySql;
         _c = _rules.Begin(c);
         _data = c.Root.Table(table.Id);
     }
@@ -464,6 +494,11 @@ internal sealed class RowMaker
     }
 
     private readonly int _versioned;
+    private readonly bool _mysql;
+    /// <summary>The first number that was taken, which LAST_INSERT_ID() of MySQL gives.</summary>
+    public long? First { get; private set; }
+    /// <summary>The number that the last row took.</summary>
+    public long? Last { get; private set; }
 
     public SqlValue[] Make(int[] columns, SqlValue[] values, bool overrideUser)
     {
@@ -484,33 +519,51 @@ internal sealed class RowMaker
             var k = columns[i];
             var column = _table.Columns[k];
             if (column.Identity != null && overrideUser || column.Generated != null) continue;
-            row[k] = Convert.Store(values[i], column.Type, column.Name, _c.Zone);
+            // Here, NULL and 0 ask for the next number
+            if (column.Identity != null && _mysql && (values[i].IsNull || values[i].AsDouble == 0 && !_c.Session.KeepsZero)) continue;
+            row[k] = TableRules.Stored(values[i], column, _c);
             given[k] = true;
-            if (column.Identity is { } identity && !row[k].IsNull && !_c.Root.Catalog.Dialect.IdentityStays) _data.Identity!.Pass(row[k].Bits, identity.Increment);
+            if (column.Identity is { } identity && !row[k].IsNull && !_c.Root.Catalog.Dialect.IdentityStays) _data.Identity!.Pass(SequenceState.Whole(row[k]), identity.Increment);
         }
+        var numbered = -1;
         for (var k = 0; k < given.Length; k++)
-            if (!given[k]) row[k] = TableRules.Default(_c, _data, k);
+        {
+            if (given[k]) continue;
+            // A row that lacks a value takes no number
+            if (_mysql && _table.Columns[k].Identity != null) { numbered = k; continue; }
+            row[k] = TableRules.Default(_c, _data, k);
+        }
+        if (numbered >= 0)
+        {
+            row[numbered] = TableRules.Default(_c, _data, numbered);
+            Last = SequenceState.Whole(row[numbered]);
+            First ??= Last;
+        }
+        else Last = null;
         if (_versioned >= 0) row[_versioned] = NextVersion();
         return row;
     }
 
-    public SqlValue[] Change(SqlValue[] old, Assign[] set, Ctx c)
+    public SqlValue[] Change(SqlValue[] old, Assign[] set, Ctx c, int slot = -1)
     {
-        var row = Revised(old, set, c);
+        var row = Revised(old, set, c, slot);
         _rules.Finish(_c, _table, row);
         return row;
     }
 
-    /// <summary>The changed row, before anything is checked.</summary>
-    public SqlValue[] Revised(SqlValue[] old, Assign[] set, Ctx c)
+    /// <summary>The changed row, before anything is checked. In MySQL, a value sees those that were set before it, in the slot of the row.</summary>
+    public SqlValue[] Revised(SqlValue[] old, Assign[] set, Ctx c, int slot = -1)
     {
         var row = (SqlValue[])old.Clone();
+        if (_mysql && slot >= 0) c.Rows[slot] = row;
         foreach (var (k, value) in set)
         {
             var column = _table.Columns[k];
             if (column.Generated != null) continue;
-            row[k] = value == null ? TableRules.Default(_c, _data, k) : Convert.Store(value.Eval(c), column.Type, column.Name, _c.Zone);
+            row[k] = value == null ? TableRules.Default(_c, _data, k) : TableRules.Stored(value.Eval(c), column, _c);
         }
+        if (_mysql && slot >= 0) c.Rows[slot] = old;
+        if (_mysql) _rules.Touch(_c, old, row, set);
         if (_versioned >= 0) row[_versioned] = NextVersion();
         return row;
     }
@@ -528,7 +581,7 @@ internal sealed class UpdatePlan(TableDef table, Op source, int slot, Assign[] s
         foreach (var _ in source.Run(c))
         {
             var old = c.Rows[slot]!;
-            changes.Add((old, maker.Change(old, set, c)));
+            changes.Add((old, maker.Change(old, set, c, slot)));
         }
         var w = new Writer(c);
         w.Update(Table, changes);

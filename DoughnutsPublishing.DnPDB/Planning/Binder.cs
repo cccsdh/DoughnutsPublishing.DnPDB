@@ -34,6 +34,8 @@ internal sealed class Grouping
     public List<AggCall> Calls { get; } = [];
     /// <summary>Whether columns that depend on the primary key among the keys can be added.</summary>
     public bool Simple;
+    /// <summary>Whether there is no GROUP BY.</summary>
+    public bool Whole;
     public bool HasComplexKeys => KeyExprs.Exists(e => e is not (null or ColumnExpr));
     /// <summary>Set while binding what is below the grouping, such as the arguments of an aggregate.</summary>
     public bool Below;
@@ -52,6 +54,8 @@ internal sealed class Scope(Scope? parent, Cte_? ctes)
     /// <summary>The functions in SELECT that give rows, each with a slot for the row it is at.</summary>
     public List<(int Slot, X[] Args, RowsOf Rows, string Text)> Sets { get; } = [];
     public bool AllowsSets;
+    /// <summary>In HAVING and ORDER BY of MySQL, the selected values that have a name.</summary>
+    public List<SelectItem>? Named;
     /// <summary>Why aggregates are not allowed here, such as "WHERE".</summary>
     public string? Place;
 
@@ -84,6 +88,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     public bool Strict => strict;
     public Dialect Dialect => _dialect;
+    /// <summary>Whether a column that is not grouped gives the value of the first row, as in MySQL without ONLY_FULL_GROUP_BY.</summary>
+    public bool AnyOfGroup { get; init; }
     public int Slots => _slots;
     public int Caches => _caches;
     /// <summary>The sizes that join orders were chosen for.</summary>
@@ -104,7 +110,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     public bool UsesTemporary { get; private set; }
 
     public T? Find<T>(ObjectName name) where T : class =>
-        _dialect.Postgres ? FindPg(name) as T : _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
+        _dialect.Postgres ? FindPg(name) as T : _dialect.MySql && root.Temporary != null && (name.Schema == null || Same(name.Schema, _dialect.DefaultSchema)) && Temporary(name.Name) is T own ? own : _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
         (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? root.Catalog.Find(_dialect.DefaultSchema, name.Name)) as T;
 
     public TableDef Table(ObjectName name, int position = -1)
@@ -162,6 +168,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (e == null) return null;
             var x = Bind(e, scope);
             if (_dialect.Postgres) return AssignedPg(x, SqlType.BigInt) is { } n && !x.Type.IsString | PostgreSqlText.IsUnknown(x.Type) ? n : throw Err.Make("42804", "OFFSET and LIMIT take a number.", e.Pos);
+            if (_dialect.MySql) return NumberMy(x);
             return x.Type.IsNumber || x.Type.IsNull ? x : throw Err.Make("42804", "OFFSET and FETCH take a number.", e.Pos);
         }
     }
@@ -169,6 +176,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     private SortKey Key(SortItem item, X x)
     {
         if (x.Type.Code == SqlTypeCode.Json && x.Type.Variant != Variant.Jsonb) throw Err.Make("42883", "JSON values have no order.", item.E.Pos);
+        if (_dialect.MySql && x.Type.Code == SqlTypeCode.Json) x = MySqlJson.Comparable(this, x);
         // In ISO databases, NULL counts as the smallest value
         return new SortKey(x, item.Descending, item.NullsFirst ?? item.Descending == _dialect.NullsHigh);
     }
@@ -252,7 +260,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         {
             var type = targets?[i] ?? bound.Aggregate(SqlType.Null, (t, r) => Common(t, r[i].Type)
                 ?? throw Err.Make("42804", $"Column {i + 1} of VALUES mixes {t} and {r[i].Type}.", rows[0][i].Pos));
-            cols[i] = new Col(_dialect.Postgres ? $"column{i + 1}" : $"C{i + 1}", type);
+            cols[i] = new Col(_dialect.MySql ? $"column_{i}" : _dialect.Postgres ? $"column{i + 1}" : $"C{i + 1}", type);
             if (targets == null) foreach (var r in bound) r[i] = Coerce(r[i], type);
         }
         var slot = NewSlot();
@@ -326,6 +334,14 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         CheckNames(scope.Sources);
         var where = new List<X>();
         if (s.Where != null) Split(Condition(s.Where, scope, "WHERE"), where);
+        if (_dialect.MySql && s is { Having: { } filter, GroupBy: null } && !Aggregates(filter, scope) && !s.Items.Exists(i => i.E != null && Aggregates(i.E, scope)))
+        {
+            // Without groups, HAVING is another WHERE that knows the names of the values
+            scope.Named = s.Items;
+            Split(Condition(filter, scope, "HAVING"), where);
+            scope.Named = null;
+            s = s with { Having = null };
+        }
         var outside = outer?.Slots ?? SlotSet.Empty;
         var op = from.Count == 0 ? null : Plan(from.Select(f => f.Rel).Aggregate((a, b) => new JoinRel(JoinKind.Inner, a, b, [])), where, outside);
         if (op == null) op = where.Count == 0 ? new OneRow() : new Filter(new OneRow(), where);
@@ -336,13 +352,15 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         bool[][] sets = [[]];
         if (grouped)
         {
-            var g = new Grouping { KeySlot = NewSlot(), Slot = NewSlot(), Simple = s.GroupBy is not { Count: > 1 } };
+            var g = new Grouping { KeySlot = NewSlot(), Slot = NewSlot(), Simple = s.GroupBy is not { Count: > 1 }, Whole = s.GroupBy == null };
             var texts = new List<string>();
             scope.Place = "GROUP BY";
             var members = (s.GroupBy ?? [[]]).ConvertAll(set => set.ConvertAll(e =>
             {
                 if (_dialect.Postgres) e = Selected(e, s, scope);
+                if (_dialect.MySql) e = SelectedMy(e, s, scope);
                 var x = Bind(e, scope);
+                if (x is XLocal local) x = local.Raw;
                 if (_dialect.Postgres) x = Settled(x);
                 if (x.Type.Code == SqlTypeCode.Json && x.Type.Variant != Variant.Jsonb) throw Err.Make("42883", "JSON values cannot be grouped.", e.Pos);
                 var at = texts.IndexOf(x.ToString());
@@ -358,7 +376,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         }
         scope.Place = null;
         var having = new List<X>();
-        if (s.Having != null) { scope.Place = "HAVING"; Split(Condition(s.Having, scope, null), having); scope.Place = null; }
+        if (s.Having != null) { scope.Place = "HAVING"; if (_dialect.MySql) scope.Named = s.Items; Split(Condition(s.Having, scope, null), having); scope.Place = null; scope.Named = null; }
 
         // Items and sort keys; these may add aggregates and window functions
         scope.Windows = [];
@@ -370,6 +388,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         var slot = NewSlot();
         if (sortable.Count > 0)
         {
+            if (_dialect.MySql) scope.Named = s.Items;
             keys = sortable.ConvertAll(o =>
             {
                 X x;
@@ -384,11 +403,13 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             });
         }
 
+        scope.Named = null;
         if (scope.Group is { } group)
         {
             // Keys that were added because they depend on the others belong to the only set
             if (group.Keys.Count > sets[0].Length) sets = [[.. group.Keys.Select(_ => true)]];
             op = new Aggregate(op, [.. group.Keys], sets, [.. group.Calls], group.KeySlot, group.Slot);
+            if (_dialect.MySql && sets.Length > 1) op = new Sort(op, WithSubtotals(group), null);
             if (having.Count > 0) op = new Filter(op, having);
         }
         if (scope.Windows.Count > 0) op = new WindowOp(op, [.. scope.Windows], scope.WindowSlot);
@@ -443,8 +464,9 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
         void Add(string name, X x, Col? origin, int position)
         {
-            items.Add(scope.Group == null ? x : x is XCol c ? Grouped(c, scope, position) : throw Err.Unsupported("* with merged columns and GROUP BY", position));
-            cols.Add(origin ?? new Col(name, x.Type));
+            items.Add(LocalMy(scope.Group == null ? x : x is XCol c ? Grouped(c, scope, position) : throw Err.Unsupported("* with merged columns and GROUP BY", position)));
+            if (origin != null && _dialect.MySql && items[^1] is XLocal at) origin = origin with { Type = at.Type };
+            cols.Add(origin ?? new Col(name, items[^1].Type));
         }
     }
 
@@ -452,6 +474,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     {
         scope.Place = place;
         var x = Bind(e, scope);
+        if (_dialect.MySql) return TruthMy(x);
         if (_dialect.Postgres && PostgreSqlText.IsUnknown(x.Type)) x = ToPg(x, SqlType.Boolean);
         return x.Type.Code is SqlTypeCode.Boolean or SqlTypeCode.Null ? x : throw Err.Make("42804", $"A condition must be BOOLEAN, not {x.Type}.", e.Pos);
     }
@@ -504,8 +527,10 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 var l = BindFrom(j.L, outer, ctes, before);
                 var r = BindFrom(j.R, outer, ctes, [.. before, l]);
                 if (j.Kind is JoinKind.Right or JoinKind.Full && r.Rel.Free.Overlaps(l.Rel.Slots)) throw Err.Make("42P10", "LATERAL cannot stand on the right of a RIGHT or FULL JOIN.", j.Pos);
-                List<Source> sources = [.. l.Sources, .. r.Sources];
-                List<(string, X)> merged = [.. l.Merged, .. r.Merged];
+                // MySQL shows the right side first
+                var turned = _dialect.MySql && j is { Kind: JoinKind.Right } && (j.Using != null || j.Natural);
+                List<Source> sources = turned ? [.. r.Sources, .. l.Sources] : [.. l.Sources, .. r.Sources];
+                List<(string, X)> merged = turned ? [.. r.Merged, .. l.Merged] : [.. l.Merged, .. r.Merged];
                 var on = new List<X>();
                 var names = j.Using;
                 if (j.Natural)
@@ -569,7 +594,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (_views.Contains(name)) throw Err.Make("42P19", $"The view {name} refers to itself.", n.Pos);
             _views.Add(name);
             // A view does not depend on the schema of the session
-            var b = new Binder(root, v.Path ?? v.Schema, [], false) { _slots = _slots, _caches = _caches }.Inline(this, v.Query(_dialect));
+            var b = new Binder(root, v.Path ?? v.Schema, [], false) { _slots = _slots, _caches = _caches, AnyOfGroup = AnyOfGroup }.Inline(this, v.Query(_dialect));
             _views.RemoveAt(_views.Count - 1);
             var cols = Rename(Rename(b.Cols, v.Columns, v.Name), n.Columns, alias);
             return new From(new LeafRel(b.Slot, null, b.Op), [new Source(alias, n.Alias == null ? v.Schema : null, b.Slot, cols)], []);

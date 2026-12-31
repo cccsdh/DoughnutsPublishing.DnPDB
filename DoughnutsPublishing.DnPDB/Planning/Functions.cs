@@ -31,6 +31,7 @@ internal static class Functions
         if (b.Strict && Extensions.Contains(f.Name)) throw Err.Make("0A000", $"{f.Name} is not ISO SQL, and Strict=true allows nothing else.", f.Pos);
         if (f.Star || f.Distinct || f.Filter != null || f.WithinGroup != null) throw Err.Make("42809", $"{f.Name} is not an aggregate function.", f.Pos);
         if (b.Dialect.Functions?.Invoke(b, f, a) is { } own) return own;
+        if (b.Dialect.MySql) throw Err.Make("42000", $"There is no function {f.Name}.", f.Pos).As(1305);
         if (Floats.TryGetValue(f.Name, out var math))
         {
             Need(1);

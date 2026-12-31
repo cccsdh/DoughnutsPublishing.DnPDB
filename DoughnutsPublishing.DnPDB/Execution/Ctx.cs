@@ -22,6 +22,8 @@ internal sealed class Ctx
     public Root Seen => Before ?? Root;
     /// <summary>Checks that wait for the end of the statement, if it has several changes.</summary>
     public List<Action>? Late;
+    /// <summary>In MySQL, what becomes of values that do not fit.</summary>
+    public Fit Fit;
     private int _ticks;
 
     public TimeZoneInfo Zone => Session.Zone;
@@ -37,7 +39,7 @@ internal sealed class Ctx
     /// <summary>A state for the rules of a table, whose only slot is the row being written.</summary>
     public Ctx ForRules(int cache) => new()
     {
-        Root = Root, Session = Session, Params = [], Rows = new SqlValue[]?[1], Cache = new object?[cache], Now = Now, Cancel = Cancel, Deadline = Deadline
+        Root = Root, Session = Session, Params = [], Rows = new SqlValue[]?[1], Cache = new object?[cache], Now = Now, Cancel = Cancel, Deadline = Deadline, Fit = Fit
     };
 }
 

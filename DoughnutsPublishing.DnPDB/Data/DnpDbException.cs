@@ -15,8 +15,12 @@ public sealed class DnpDbException : DbException
     private bool _located;
     private int _number;
 
-    /// <summary>The number that SQL Server has for this error, or the one that THROW gave.</summary>
+    /// <summary>The number that SQL Server or MySQL has for this error, or the one that THROW gave.</summary>
     public int Number => _number != 0 ? _number : SqlServerErrors.NumberOf(this);
+    /// <summary>Whether it was made with a number, rather than getting one from its state.</summary>
+    internal bool IsNumbered => _number != 0;
+    /// <summary>The same error with the state and number of another database.</summary>
+    internal DnpDbException Restated(string state, int number) => new(state, Message, Position, this) { _located = _located, _number = number, Line = Line, Procedure = Procedure, Detail = Detail, Hint = Hint, About = About };
     internal int Severity { get; private init; } = 16;
     /// <summary>What ERROR_STATE gives, which has nothing to do with <see cref="SqlState"/>.</summary>
     internal int Condition { get; private init; } = 1;

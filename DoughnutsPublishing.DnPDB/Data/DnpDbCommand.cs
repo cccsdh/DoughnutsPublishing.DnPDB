@@ -139,6 +139,7 @@ public sealed class DnpDbCommand : DbCommand
             var name = script.Parameters[i];
             // Those without a name go by their order
             var k = name == null ? next++ : Find(name);
+            if (k < 0 && script.Dialect.MySql) { types[i] = SqlType.Null with { Variant = Variant.Variable }; continue; }
             if (k < 0 && script.Dialect.TSql) throw Err.Make("42P02", $"The variable @{name} is not declared, and there is no parameter with this name.");
             if (k < 0 || k >= Parameters.Count) throw Err.Make("07001", name == null ? $"Parameter {i + 1} has no value." : $"Parameter {name} has no value.");
             var p = (DnpDbParameter)Parameters[k];

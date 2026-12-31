@@ -11,6 +11,7 @@ internal sealed partial class Parser
         var t = Current;
         if (_dialect.TSql && TSqlStatement() is { } other) return other;
         if (_dialect.Postgres && PgStatement() is { } own) return own;
+        if (_dialect.MySql && MyStatement() is { } mine) return mine;
         if (IsSymbol("(") || StartsQuery()) return OfQuery(ParseQueryExpression());
         if (t.Kind != TokenKind.Word) throw Unexpected("a statement");
         if (_dialect.Db2Syntax && Db2Statement() is { } special) return special;
@@ -126,10 +127,11 @@ internal sealed partial class Parser
         }
         var name = Name("a column name");
         // Some write the table's name in front
-        while (TrySymbol(".")) name = _dialect.Db2Syntax || _dialect.TSql ? Name("a column name") : throw Err.Syntax("Only the column name stands left of =.", position);
+        string? table = null;
+        while (TrySymbol(".")) (table, name) = (name, _dialect.Db2Syntax || _dialect.TSql || _dialect.MySql ? Name("a column name") : throw Err.Syntax("Only the column name stands left of =.", position));
         if (_dialect.TSql && Current is { Kind: TokenKind.Symbol, Text: "+=" or "-=" or "*=" or "/=" or "%=" or "&=" or "|=" or "^=" } op) { _i++; return new Assignment([name], ParseExpr(), position) { Op = op.Text[..1] }; }
-        ExpectSymbol("=");
-        return new Assignment([name], ParseExprOrDefault(), position);
+        if (!(_dialect.MySql && TrySymbol(":="))) ExpectSymbol("=");
+        return new Assignment([name], ParseExprOrDefault(), position) { Table = table };
     });
 
     private UpdateStatement ParseUpdate()

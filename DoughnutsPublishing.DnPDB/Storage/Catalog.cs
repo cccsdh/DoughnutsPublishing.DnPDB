@@ -12,6 +12,11 @@ internal sealed record ColumnDef(string Name, SqlType Type)
     public string? Domain { get; init; }
     /// <summary>Whether it only holds the values of an index on an expression.</summary>
     public bool Hidden { get; init; }
+    /// <summary>In MySQL, what it gets when another column of the row changes.</summary>
+    public string? OnUpdate { get; init; }
+    /// <summary>Whether SHOW says that a generated value is stored.</summary>
+    public bool Stored { get; init; }
+    public string? Comment { get; init; }
 }
 
 internal sealed record IdentityDef(long Start, long Increment, long Min, long Max, bool Cycle, bool Always)
@@ -39,9 +44,12 @@ internal sealed record IndexDef(string Name, int[] Columns, bool Unique)
     public bool Deferrable { get; init; }
     public bool Deferred { get; init; }
 }
+internal sealed record MissingTable(string Schema, string Name, string[] Columns);
 internal sealed record ForeignDef(string Name, int[] Columns, int Target, int[] TargetColumns, RefAction OnDelete, RefAction OnUpdate)
 {
     public bool Disabled { get; init; }
+    /// <summary>With foreign_key_checks = 0, a key can refer to a table that is not there yet. It is disabled until then.</summary>
+    public MissingTable? Missing { get; init; }
     public bool Deferrable { get; init; }
     /// <summary>Whether it is looked at when the transaction ends, unless SET CONSTRAINTS says otherwise.</summary>
     public bool Deferred { get; init; }
@@ -60,6 +68,10 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
     /// <summary>The whole-number primary key that serves as row id, or -1. Rows then need no separate primary key index.</summary>
     public int RowIdColumn { get; init; } = -1;
 
+    public string? Comment { get; init; }
+    /// <summary>The collation of new columns.</summary>
+    public Variant Collation { get; init; }
+
     /// <summary>What COMMIT does to a temporary table: DELETE its rows, DROP it, or nothing.</summary>
     public string? OnCommit { get; init; }
 
@@ -67,6 +79,17 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
     public int IdentityColumn => Array.FindIndex(Columns, c => c.Identity != null);
     public Dialect Dialect { get; init; } = Dialect.Iso;
     public StringComparer Names => Dialect.Names;
+    // How the strings of each column compare, where the columns differ
+    private short[]? _marks;
+    /// <summary>Marks the strings of a row so that they compare as the dialect and the columns want.</summary>
+    public SqlValue[] Own(SqlValue[] row)
+    {
+        if (!Dialect.MySql) return Dialect.Own(row);
+        var marks = _marks ??= Array.ConvertAll(Columns, c => MySqlText.MarkOf(c.Type));
+        for (var i = 0; i < marks.Length; i++) row[i] = row[i].Marked(marks[i]);
+        return row;
+    }
+
     /// <summary>The columns that a user sees.</summary>
     public IEnumerable<ColumnDef> Shown => Columns.Where(c => !c.Hidden);
     public int Find(string name) => Array.FindIndex(Columns, c => Names.Equals(c.Name, name));
@@ -90,7 +113,7 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
     {
         (Id, Schema, Name, Columns) = (other.Id, other.Schema, other.Name, other.Columns);
         (Indexes, Checks, Foreign, RowIdColumn, Dialect) = (other.Indexes, other.Checks, other.Foreign, other.RowIdColumn, other.Dialect);
-        (Materialized, Triggers, OnCommit) = (other.Materialized, other.Triggers, other.OnCommit);
+        (Materialized, Triggers, OnCommit, Comment, Collation) = (other.Materialized, other.Triggers, other.OnCommit, other.Comment, other.Collation);
     }
 }
 
@@ -197,6 +220,9 @@ internal sealed class SequenceState(long next)
             _next += steps * increment;
         }
     }
+
+    /// <summary>A number as a sequence knows it, also if its column has no sign.</summary>
+    public static long Whole(in SqlValue v) => v.Kind == Kind.Decimal ? (long)Math.Min(v.AsDecimal, long.MaxValue) : v.Bits;
 
     public void Restart(long value) { lock (_lock) (_next, _exhausted) = (value, false); }
     public void Restore(long next, bool exhausted) { lock (_lock) (_next, _exhausted) = (next, exhausted); }

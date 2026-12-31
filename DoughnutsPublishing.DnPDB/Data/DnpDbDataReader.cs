@@ -162,7 +162,8 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
     private Col At(int ordinal) => (uint)ordinal < (uint)Cols.Length ? Cols[ordinal] : throw new IndexOutOfRangeException($"There is no column {ordinal}.");
 
     public override string GetName(int ordinal) => At(ordinal).Name;
-    public override string GetDataTypeName(int ordinal) => At(ordinal).Type.ToString();
+    public override string GetDataTypeName(int ordinal) => NameOf(At(ordinal).Type);
+    private string NameOf(SqlType t) => _script.Dialect.MySql ? MySqlText.NameOf(t) : t.ToString();
     public override Type GetFieldType(int ordinal) => Clr.TypeOf(At(ordinal).Type);
 
     public override int GetOrdinal(string name)
@@ -210,6 +211,8 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
         // Without boxing
         if (typeof(T) == typeof(int) && v.Kind == Kind.Integer) return (T)(object)checked((int)v.Bits);
         if (typeof(T) == typeof(long) && v.Kind == Kind.Integer) return (T)(object)v.Bits;
+        // In MySQL, conditions are numbers
+        if (_script.Dialect.MySql && (typeof(T) == typeof(bool) || typeof(T) == typeof(bool?)) && v.Kind is Kind.Integer or Kind.Decimal) return (T)(object)(v.AsDecimal != 0);
         return (T)Clr.To(typeof(T), v, Cols[ordinal].Type);
     }
 
@@ -248,13 +251,13 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
 
     private sealed class Column : DbColumn
     {
-        public Column(Col c, int ordinal)
+        public Column(Col c, int ordinal, string type)
         {
             ColumnName = c.Name;
             ColumnOrdinal = ordinal;
             AllowDBNull = c.Nullable;
             DataType = Clr.TypeOf(c.Type);
-            DataTypeName = c.Type.ToString();
+            DataTypeName = type;
             ColumnSize = (c.Type.IsString || c.Type.IsBinary) && c.Type.Length >= 0 ? c.Type.Length : null;
             NumericPrecision = c.Type.IsDecimal ? c.Type.Length >= 0 ? c.Type.Length : SqlType.MaxPrecision : null;
             NumericScale = c.Type.IsDecimal && c.Type.Length >= 0 ? c.Type.Scale : null;
@@ -262,7 +265,7 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
         }
     }
 
-    public ReadOnlyCollection<DbColumn> GetColumnSchema() => new([.. Cols.Select((c, i) => (DbColumn)new Column(c, i))]);
+    public ReadOnlyCollection<DbColumn> GetColumnSchema() => new([.. Cols.Select((c, i) => (DbColumn)new Column(c, i, NameOf(c.Type)))]);
 
     public override DataTable GetSchemaTable()
     {

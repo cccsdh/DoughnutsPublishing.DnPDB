@@ -94,6 +94,25 @@ internal sealed class TableData
         return null;
     }
 
+    /// <summary>Whether a row other than that with the id has the same key in a unique index.</summary>
+    public bool Taken(SqlValue[] row, long id)
+    {
+        for (var i = 0; i < Indexes.Length; i++)
+        {
+            if (!Def.Indexes[i].Unique) continue;
+            if (Indexes[i] is not { } tree)
+            {
+                if (row[Def.RowIdColumn].Bits != id && Rows.TryGet(row[Def.RowIdColumn].Bits, out _)) return true;
+                continue;
+            }
+            var key = KeyOf(Def.Indexes[i], row);
+            if (Def.Indexes[i].NullsDistinct && HasNull(key)) continue;
+            var c = tree.Seek(key[..^1]);
+            while (c.Next() && StartsWith(c.Key, key, key.Length - 1)) if (c.Value != id) return true;
+        }
+        return false;
+    }
+
     /// <summary>Whether another row has the same key; for constraints that are looked at later.</summary>
     public void CheckAlone(int i, SqlValue[] row)
     {

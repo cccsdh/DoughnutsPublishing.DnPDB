@@ -2,7 +2,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 
 internal sealed partial class Binder
 {
-    public (ChangePlan, TableDef) Change(Statement s, Cte_? ctes = null) => _dialect.TSql ? ChangeTSql((ChangeStatement)s, ctes) : _dialect.Postgres ? ChangePg((ChangeStatement)s, ctes) : s switch
+    public (ChangePlan, TableDef) Change(Statement s, Cte_? ctes = null) => _dialect.TSql ? ChangeTSql((ChangeStatement)s, ctes) : _dialect.Postgres ? ChangePg((ChangeStatement)s, ctes) : _dialect.MySql ? ChangeMy((ChangeStatement)s, ctes) : s switch
     {
         InsertStatement i => Insert(i, ctes),
         UpdateStatement u => Update(u, ctes),
@@ -23,7 +23,7 @@ internal sealed partial class Binder
     {
         if (names == null) return [.. Enumerable.Range(0, t.Columns.Length).Where(i => !t.Columns[i].Hidden)];
         var columns = names.Select(n => ColumnOf(t, n, position)).ToArray();
-        if (columns.Distinct().Count() != columns.Length) throw Err.Make("42701", "A column is named twice.", position);
+        if (columns.Distinct().Count() != columns.Length) throw t.Dialect.MySql ? Err.Make("42000", "A column is named twice.", position).As(1110) : Err.Make("42701", "A column is named twice.", position);
         return columns;
     }
 
@@ -32,6 +32,7 @@ internal sealed partial class Binder
         if (c.Type.Variant == Variant.RowVersion && x.Type.Code != SqlTypeCode.Null) throw Err.Make("428C9", $"Column {c.Name} is a ROWVERSION, which fills itself.", position);
         if (_dialect.Postgres) return AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"Column {c.Name} is {PostgreSqlText.NameOf(c.Type)}, but the value is {PostgreSqlText.NameOf(x.Type)}. Add a cast.", position);
         x = Assigned(x, c.Type);
+        if (_dialect.MySql) return x;
         if (!Convert.CanAssign(x.Type, c.Type))
         {
             // For its advice on how to write the value
@@ -79,7 +80,7 @@ internal sealed partial class Binder
             Width(width);
             var rows = all.ConvertAll(r =>
             {
-                if (r.Count != width) throw Err.Make("42826", "The rows of VALUES do not have the same length.", s.Pos);
+                if (r.Count != width) throw _dialect.MySql ? Miscounted(width, r.Count, s.Pos) : Err.Make("42826", "The rows of VALUES do not have the same length.", s.Pos);
                 _taken = [];
                 return r.Select((e, i) =>
                 {
@@ -94,7 +95,7 @@ internal sealed partial class Binder
         {
             _keepsUnknown = _dialect.Postgres;
             source = Query(s.Source, null, ctes);
-            Width(source.Cols.Length);
+            Width(source.Cols.Length - _more);
             var values = new X[columns.Length];
             for (var i = 0; i < columns.Length; i++)
             {
@@ -116,7 +117,7 @@ internal sealed partial class Binder
         {
             // Without names, the columns that are left get their defaults
             if (_dialect.Postgres && s.Columns == null && n < columns.Length) columns = columns[..n];
-            if (n != columns.Length) throw Err.Make("42601", $"INSERT has {columns.Length} column(s) and {n} value(s).", s.Pos);
+            if (n != columns.Length) throw _dialect.MySql ? Miscounted(columns.Length, n, s.Pos) : Err.Make("42601", $"INSERT has {columns.Length} column(s) and {n} value(s).", s.Pos);
             if (Array.IndexOf(columns, -1) is >= 0 and var computed) throw Err.Make("0A000", $"Column {written!.Cols[computed].Name} of the view {view!.Name} is computed, and cannot be set.", s.Pos);
         }
     }

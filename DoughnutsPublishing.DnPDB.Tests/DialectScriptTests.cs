@@ -55,6 +55,21 @@ public class PostgreSqlScriptTests
 [TestClass]
 public class PostgreSqlScriptThroughServerTests : PostgreSqlScriptTests { protected override string Memory => SharedServer.Through("Database=:memory:;Dialect=POSTGRESQL"); }
 
+[TestClass]
+public class MySqlScriptTests
+{
+    public static IEnumerable<object[]> Cases() => SqlScriptTests.CasesIn("mysql");
+
+    protected virtual string Memory => "Database=:memory:;Dialect=MYSQL";
+
+    [TestMethod]
+    [DynamicData(nameof(Cases))]
+    public void Script(string file, string name) => SqlScriptTests.RunCase(Memory, file, name);
+}
+
+[TestClass]
+public class MySqlScriptThroughServerTests : MySqlScriptTests { protected override string Memory => SharedServer.Through("Database=:memory:;Dialect=MYSQL"); }
+
 /// <summary>What EF Core writes is ISO SQL, which a database with a dialect understands too.</summary>
 [TestClass]
 public class EntityFrameworkOnDb2Tests : EntityFrameworkTests { protected override DnpDialect Dialect => DnpDialect.Db2; }

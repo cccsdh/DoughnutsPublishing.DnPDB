@@ -44,6 +44,8 @@ internal readonly struct SqlValue
     public const short Guids = 8;
     /// <summary>Strings are equal only if all characters are, but come in the order of a language: a, B, c.</summary>
     public const short Linguistic = 16;
+    /// <summary>The order and equality of a language, without regard to accents and case; with <see cref="Accents"/> or <see cref="Case"/> only without regard to case, or to neither.</summary>
+    public const short MySql = 32, Accents = 64, Case = 128, ByCharacter = 256;
     /// <summary>The same value, which as a string compares in another way. All strings that meet must be alike in this, except for <see cref="Exact"/>.</summary>
     public SqlValue Marked(short how) => Kind == Kind.String && _extra != how ? new(Kind.String, 0, _ref, how) : Kind == Kind.Uuid && (how & Guids) != 0 ? new(Kind.Uuid, 0, _ref, Guids) : this;
     public static SqlValue Bytes(byte[] v) => new(Kind.Binary, 0, v);
@@ -75,6 +77,8 @@ internal readonly struct SqlValue
     public bool IsFalse => Kind == Kind.Boolean && _bits == 0;
     public long Bits => _bits;
     public int OffsetMinutes => _extra;
+    /// <summary>How a string compares.</summary>
+    public short Mark => _extra;
 
     public string AsString => Unsafe.As<string>(_ref)!;
     public byte[] AsBytes => Unsafe.As<byte[]>(_ref)!;
@@ -171,6 +175,8 @@ internal readonly struct SqlValue
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private static int CompareMarked(string a, string b, int how)
     {
+        if ((how & ByCharacter) != 0) return (how & Padded) != 0 ? ComparePadded(a, b) : string.CompareOrdinal(a, b);
+        if ((how & MySql) != 0) return (how & Padded) != 0 ? Culture.Compare(a.AsSpan().TrimEnd(' '), b.AsSpan().TrimEnd(' '), Options(how)) : Culture.Compare(a, b, Options(how));
         if ((how & Padded) == 0)
         {
             if ((how & NoCase) != 0) (a, b) = (a.ToLowerInvariant(), b.ToLowerInvariant());
@@ -179,6 +185,9 @@ internal readonly struct SqlValue
         }
         return (how & (NoCase | Exact)) == NoCase ? Culture.Compare(a.AsSpan().TrimEnd(' '), b.AsSpan().TrimEnd(' '), WithoutCase) : ComparePadded(a, b);
     }
+
+    public static System.Globalization.CompareOptions Options(int how) => (how & Case) != 0 ? System.Globalization.CompareOptions.None
+        : (how & Accents) != 0 ? WithoutCase : WithoutCase | System.Globalization.CompareOptions.IgnoreNonSpace;
 
     private static int ComparePadded(string a, string b)
     {
@@ -200,7 +209,7 @@ internal readonly struct SqlValue
 
     public static bool Same(in SqlValue a, in SqlValue b)
     {
-        if (a.Kind == Kind.String && b.Kind == Kind.String && ((a._extra | b._extra) & (Padded | NoCase)) == 0) return a.AsString == b.AsString;
+        if (a.Kind == Kind.String && b.Kind == Kind.String && ((a._extra | b._extra) & (Padded | NoCase | MySql)) == 0) return a.AsString == b.AsString;
         return Order(a, b) == 0;
     }
 
@@ -213,6 +222,8 @@ internal readonly struct SqlValue
         switch (Kind)
         {
             case Kind.Null: return 0;
+            case Kind.String when (_extra & ByCharacter) != 0: return string.GetHashCode((_extra & Padded) != 0 ? AsString.AsSpan().TrimEnd(' ') : AsString);
+            case Kind.String when (_extra & MySql) != 0: return Culture.GetHashCode((_extra & Padded) != 0 ? AsString.AsSpan().TrimEnd(' ') : AsString, Options(_extra));
             case Kind.String when (_extra & (Padded | NoCase)) == 0: return AsString.GetHashCode();
             case Kind.String when (_extra & Padded) == 0: return AsString.ToLowerInvariant().GetHashCode();
             case Kind.String when (_extra & (NoCase | Exact)) == NoCase: return Culture.GetHashCode(AsString.AsSpan().TrimEnd(' '), WithoutCase);

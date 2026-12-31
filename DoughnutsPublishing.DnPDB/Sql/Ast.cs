@@ -12,7 +12,11 @@ internal abstract record Expr
 }
 
 internal sealed record LiteralExpr(SqlValue Value, SqlType Type) : Expr;
-internal sealed record ParamExpr(int Index) : Expr;
+internal sealed record ParamExpr(int Index) : Expr
+{
+    /// <summary>In MySQL, the variable that it is when the command has no parameter of this name.</summary>
+    public string? Name { get; init; }
+}
 internal sealed record ColumnExpr(string[] Parts) : Expr
 {
     public string Name => Parts[^1];
@@ -46,7 +50,7 @@ internal sealed record CaseExpr(Expr? Operand, List<(Expr When, Expr Then)> Bran
     public override IEnumerable<Expr> Kids => [.. Operand == null ? [] : new[] { Operand }, .. Branches.SelectMany(b => new[] { b.When, b.Then }), .. Else == null ? [] : new[] { Else }];
 }
 /// <summary>COLLATE. Exact compares with regard to case, whatever the dialect does.</summary>
-internal sealed record CollateExpr(Expr E, bool Exact) : Expr { public override IEnumerable<Expr> Kids => [E]; }
+internal sealed record CollateExpr(Expr E, bool Exact) : Expr { public Variant Collation { get; init; } public override IEnumerable<Expr> Kids => [E]; }
 internal sealed record CastExpr(Expr E, SqlType Type) : Expr { public override IEnumerable<Expr> Kids => [E]; }
 /// <summary>CONVERT with a style, and TRY_CAST, TRY_CONVERT and TRY_PARSE, which give NULL for what cannot be converted.</summary>
 internal sealed record ConvertExpr(Expr E, SqlType Type, Expr? Style, bool Try) : Expr { public override IEnumerable<Expr> Kids => Style == null ? [E] : [E, Style]; }
@@ -177,6 +181,8 @@ internal abstract record Statement
     public string Text { get; init; } = "";
     /// <summary>The variables of the function it stands in.</summary>
     public NameBlock? Names { get; init; }
+    /// <summary>Whether it sets variables of the session while it runs.</summary>
+    public bool Assigns { get; init; }
     /// <summary>Whether it changes only temporary tables, which needs no lock.</summary>
     public bool Temporary { get; init; }
     /// <summary>Its line in the batch or procedure, counted from 1.</summary>
@@ -200,6 +206,8 @@ internal abstract record ChangeStatement : Statement
     public List<TableRef>? From { get; init; }
     public OutputClause? Output { get; init; }
     public OutputClause? OutputInto { get; init; }
+    /// <summary>For IGNORE of MySQL, which makes errors warnings.</summary>
+    public bool Ignores { get; init; }
     /// <summary>The other name of the table in INSERT, and what to do with rows that exist.</summary>
     public string? As { get; init; }
     public ConflictClause? Conflict { get; init; }
@@ -212,18 +220,32 @@ internal sealed record ConflictClause(List<Expr>? Keys, Expr? KeysWhere, string?
     public List<string> Texts { get; init; } = [];
 }
 internal sealed record OutputClause(List<SelectItem> Items, ObjectName? Into, List<string>? Columns);
-internal sealed record InsertStatement(ObjectName Table, List<string>? Columns, Query? Source, bool? OverridingSystem) : ChangeStatement;
+internal sealed record InsertStatement(ObjectName Table, List<string>? Columns, Query? Source, bool? OverridingSystem) : ChangeStatement
+{
+    /// <summary>REPLACE of MySQL, and the names that it gives the columns of the new row.</summary>
+    public bool Replaces { get; init; }
+    public List<string>? AsColumns { get; init; }
+}
 /// <summary>With an operator, the value is one side of it and the column the other, as in a += 1.</summary>
 internal sealed record Assignment(List<string> Columns, Expr Value, int Pos) 
 {
     public string? Op { get; init; }
+    public string? Table { get; init; }
     /// <summary>The place in an array.</summary>
     public Expr? At { get; init; }
 }
 /// <summary>An expression that is bound already.</summary>
 internal sealed record BoundExpr(X X) : Expr;
-internal sealed record UpdateStatement(ObjectName Table, string? Alias, List<Assignment> Set, Expr? Where) : ChangeStatement;
-internal sealed record DeleteStatement(ObjectName Table, string? Alias, Expr? Where) : ChangeStatement;
+internal sealed record UpdateStatement(ObjectName Table, string? Alias, List<Assignment> Set, Expr? Where) : ChangeStatement { public List<SortItem>? OrderBy { get; init; } public Expr? Limit { get; init; } }
+internal sealed record DeleteStatement(ObjectName Table, string? Alias, Expr? Where) : ChangeStatement
+{
+    public List<SortItem>? OrderBy { get; init; }
+    public Expr? Limit { get; init; }
+    /// <summary>The tables whose rows go, if several are joined.</summary>
+    public List<ObjectName>? Targets { get; init; }
+}
+/// <summary>SELECT ... INTO of MySQL. Variables of the session have an @ in front.</summary>
+internal sealed record SelectIntoStatement(QueryStatement Query, List<string> Variables) : Statement;
 internal sealed record MergeStatement(ObjectName Table, string? Alias, TableRef Source, Expr On, List<MergeClause> Clauses) : ChangeStatement;
 /// <summary>Set updates, neither deletes, and Values inserts.</summary>
 internal sealed record MergeClause(bool Matched, Expr? Condition, List<Assignment>? Set, List<string>? Columns, List<Expr>? Values)
@@ -263,6 +285,13 @@ internal sealed record ColumnSpec(string Name, SqlType Type)
     public bool NotNull { get; init; }
     public SourceExpr? Default { get; init; }
     public string? DefaultName { get; init; }
+    /// <summary>In MySQL, what the column gets when the row changes; whether it was called NULL; and whether a generated value is stored.</summary>
+    public string? OnUpdate { get; init; }
+    public bool SaysNull { get; init; }
+    /// <summary>Whether it has a collation of its own.</summary>
+    public bool Collated { get; init; }
+    public bool Stored { get; init; }
+    public string? Comment { get; init; }
     /// <summary>Whether rows that exist get the default even if the column can be NULL.</summary>
     public bool WithValues { get; init; }
     public SourceExpr? Generated { get; init; }
@@ -291,7 +320,10 @@ internal sealed record KeySpec(bool Primary, List<string> Columns, bool NullsDis
     /// <summary>The index that becomes the constraint.</summary>
     public string? Index { get; init; }
 }
-internal sealed record CheckSpec(SourceExpr Condition) : ConstraintSpec;
+internal sealed record CheckSpec(SourceExpr Condition) : ConstraintSpec { public bool Disabled { get; init; } }
+/// <summary>A key or index of MySQL, on columns, their beginnings, or expressions.</summary>
+internal sealed record MyKeySpec(List<IndexKey> Keys, bool Unique, bool Primary, string Method) : ConstraintSpec;
+internal sealed record TableOptions { public long? AutoIncrement { get; init; } public string? Comment { get; init; } public Variant? Collation { get; init; } }
 /// <summary>An index that is defined with its table.</summary>
 internal sealed record IndexSpec(List<string> Columns, bool Unique, SourceExpr? Filter, bool ExcludeNulls) : ConstraintSpec;
 internal sealed record ForeignSpec(List<string> Columns, ObjectName Target, List<string>? TargetColumns, RefAction OnDelete, RefAction OnUpdate) : ConstraintSpec;
@@ -306,10 +338,14 @@ internal sealed record CreateTableStatement(ObjectName Name, List<ColumnSpec> Co
     public bool OwnSession { get; init; }
     /// <summary>What COMMIT does to a temporary table: PRESERVE, DELETE or DROP.</summary>
     public string OnCommit { get; init; } = "PRESERVE";
+    public TableOptions? Options { get; init; }
+    /// <summary>The table whose columns and indexes it gets.</summary>
+    public ObjectName? Like { get; init; }
 }
 internal sealed record CreateViewStatement(ObjectName Name, List<string>? Columns, Query Query, string Sql, bool Replace) : Statement
 {
     public bool MustExist { get; init; }
+    public bool IfNotExists { get; init; }
 }
 internal sealed record CreateIndexStatement(string Name, ObjectName Table, List<string> Columns, bool Unique, bool IfNotExists) : Statement
 {
@@ -346,6 +382,7 @@ internal sealed record DropStatement(string Kind, ObjectName Name, bool IfExists
 {
     public ObjectName? On { get; init; }
     public List<ObjectName>? Also { get; init; }
+    public bool OnlyTemporary { get; init; }
     /// <summary>The types that say which function of a name is meant.</summary>
     public List<SqlType>? Types { get; init; }
 }
@@ -362,7 +399,18 @@ internal sealed record MoveStatement(string Kind, ObjectName Name, string? Schem
 }
 
 internal abstract record AlterAction;
-internal sealed record AddColumn(ColumnSpec Column, bool IfNotExists) : AlterAction;
+internal sealed record AddColumn(ColumnSpec Column, bool IfNotExists) : AlterAction
+{
+    /// <summary>In MySQL, the column behind which it goes; empty for the first place.</summary>
+    public string? Place { get; init; }
+}
+/// <summary>MODIFY and CHANGE of MySQL, which define a column anew.</summary>
+internal sealed record ReplaceColumn(string Old, ColumnSpec Column) : AlterAction { public string? Place { get; init; } }
+/// <summary>Kind: PRIMARY, FOREIGN, INDEX, CHECK, or CONSTRAINT for whichever has the name.</summary>
+internal sealed record DropKey(string Kind, string Name) : AlterAction;
+internal sealed record RenameTable(ObjectName To) : AlterAction;
+/// <summary>Converts also says that columns with text get the collation.</summary>
+internal sealed record ChangeOptions(TableOptions Options, bool Converts) : AlterAction;
 internal sealed record DropColumn(string Name, bool IfExists, bool Cascade) : AlterAction;
 internal sealed record AddConstraint(ConstraintSpec Constraint) : AlterAction { public bool NoCheck { get; init; } }
 /// <summary>Switches checks and foreign keys on or off; all of the table without names.</summary>
@@ -427,8 +475,15 @@ internal sealed record Procedure(List<ProcedureParameter> Parameters, BatchState
 internal sealed record AssignExpr(int Slot, Expr E) : Expr { public override IEnumerable<Expr> Kids => [E]; }
 
 internal enum TxAction : byte { Begin, Commit, Rollback, Savepoint, RollbackTo, Release }
-internal sealed record TransactionStatement(TxAction Action, string? Savepoint, System.Data.IsolationLevel? Isolation) : Statement;
+internal sealed record TransactionStatement(TxAction Action, string? Savepoint, System.Data.IsolationLevel? Isolation) : Statement
+{
+    public bool ReadOnly { get; init; }
+    /// <summary>Whether the next transaction begins at once.</summary>
+    public bool Chain { get; init; }
+}
 internal sealed record SetStatement(string What, object? Value) : Statement;
+/// <summary>SET of MySQL. Each value is a query of its own, or null for DEFAULT.</summary>
+internal sealed record SettingsStatement(List<(string Name, bool Variable, QueryStatement? Value)> Items) : Statement;
 
 /// <summary>Everything in one command text. Parameters are numbered in order of appearance; equal names share a number.</summary>
 internal sealed record Script(string Text, List<Statement> Statements, List<string?> Parameters)

@@ -8,7 +8,7 @@ namespace DoughnutsPublishing.DnPDB.Tests;
 
 /// <summary>
 /// Runs Sql/*.sql. A line "## E011 Numeric types" starts a case with a new database. Blocks are separated by empty lines; what a
-/// statement gives follows after a line "--> ": rows with " | " between values, "count n", or "error SQLSTATE".
+/// statement gives follows after a line "--> ": rows with " | " between values, "count n", or "error SQLSTATE", for MySQL with its number.
 /// </summary>
 [TestClass]
 public class SqlScriptTests
@@ -81,7 +81,7 @@ public class SqlScriptTests
             if (expected == "ok") return "ok";
             return expected.StartsWith("count ") ? $"count {r.RecordsAffected}" : rows.Count == 0 ? "none" : string.Join("\n", rows);
         }
-        catch (DnpDbException ex) { return expected.StartsWith("error ") ? $"error {ex.SqlState}" : $"error {ex.SqlState} {ex.Message}"; }
+        catch (DnpDbException ex) { return expected.StartsWith("error ") ? $"error {ex.SqlState}{(expected.Split(' ').Length > 2 ? $" {ex.Number}" : "")}" : $"error {ex.SqlState} {ex.Message}"; }
         finally { db.InfoMessage -= Hear; }
     }
 

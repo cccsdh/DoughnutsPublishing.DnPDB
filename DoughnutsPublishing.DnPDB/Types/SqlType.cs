@@ -36,7 +36,18 @@ internal enum Variant : byte
     /// <summary>An array whose values are the fields of a row.</summary>
     Row,
     /// <summary>The number of something in the catalog, which is shown as its name: a table, or a type.</summary>
-    RegClass, RegType, RegProc, RegProcedure, RegNamespace
+    RegClass, RegType, RegProc, RegProcedure, RegNamespace,
+    /// <summary>A whole number of MySQL without a sign. BIGINT UNSIGNED is a NUMERIC(20) with this.</summary>
+    Unsigned,
+    Medium, MediumUnsigned, Year,
+    /// <summary>BIT(n) of MySQL, a NUMERIC.</summary>
+    Bits,
+    /// <summary>An enum of MySQL that holds several of its values.</summary>
+    Set,
+    /// <summary>Strings of MySQL with another collation than the usual one: with regard to accents, to case too, by character, and older ones that ignore blanks at the end.</summary>
+    AsCi, AsCs, Bin, Bin0900, GeneralCi, UnicodeCi,
+    /// <summary>What stands for a parameter of MySQL that has no value, and is a variable of the session.</summary>
+    Variable
 }
 
 /// <summary>The values of a type made with CREATE TYPE, each with the number by which it sorts. Two are the same type if their names are.</summary>

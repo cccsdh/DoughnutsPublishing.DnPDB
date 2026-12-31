@@ -57,9 +57,9 @@ internal sealed partial class Binder
         try
         {
             var x = BindCore(e, scope);
-            return _dialect.MarksStrings ? Marked(x, e is FunctionExpr { Name: "LISTAGG" }) : x;
+            return _dialect.MySql ? ValueMy(x) : _dialect.MarksStrings ? Marked(x, e is FunctionExpr { Name: "LISTAGG" }) : x;
         }
-        catch (DnpDbException ex) when (ex.Position < 0 && e.Pos >= 0) { throw Err.Make(ex.SqlState, ex.Message, e.Pos); }
+        catch (DnpDbException ex) when (ex.Position < 0 && e.Pos >= 0) { throw _dialect.MySql && ex.IsNumbered ? Err.Make(ex.SqlState, ex.Message, e.Pos).As(ex.Number) : Err.Make(ex.SqlState, ex.Message, e.Pos); }
     }
 
     /// <summary>
@@ -71,6 +71,7 @@ internal sealed partial class Binder
 
     private X ColumnOf(ColumnExpr e, Scope scope)
     {
+        if (_dialect.MySql && AliasMy(e, scope) is { } named) return named;
         for (var s = scope; s != null; s = s.Parent)
         {
             X? found = null;
@@ -91,6 +92,7 @@ internal sealed partial class Binder
                 }
             }
             if (found == null) continue;
+            if (_dialect.MySql) return LocalMy(s.Group is not { Below: false } ? found : (found is XLocal local ? local.Raw : found) is XCol k ? GroupedMy(k, s, e.Pos) : throw Err.Unsupported("A merged column with GROUP BY", e.Pos));
             if (s.Group is not { Below: false }) return found;
             return found is XCol c ? Grouped(c, s, e.Pos) : throw Err.Unsupported("A merged column with GROUP BY", e.Pos);
         }
@@ -143,6 +145,7 @@ internal sealed partial class Binder
                     return v[0];
                 }, false, true);
             }
+            case ParamExpr p when p.Index < parameters.Length && parameters[p.Index].Domain == "@": return VariableMy(p, parameters[p.Index]);
             case ParamExpr p: return new XParam(p.Index, p.Index < parameters.Length ? parameters[p.Index] : throw Err.Make("07001", $"Parameter {p.Index + 1} has no value.", p.Pos));
             case DefaultExpr: throw Err.Syntax("DEFAULT can only stand alone, as a value of INSERT or UPDATE.", e.Pos);
             case ArrayExpr a: return ArrayOf(a, scope);
@@ -153,6 +156,7 @@ internal sealed partial class Binder
             {
                 var x = Bind(n.E, scope);
                 if (_dialect.Postgres) return NegatedPg(x, n.Pos);
+                if (_dialect.MySql) return NegatedMy(x);
                 if (x.Type.IsInterval) return Arithmetic(BinOp.Mul, x, new XConst(SqlValue.Int(-1), SqlType.Integer), n.Pos);
                 return Arithmetic(BinOp.Sub, new XConst(SqlValue.Int(0), SqlType.Integer), x, n.Pos);
             }
@@ -168,7 +172,7 @@ internal sealed partial class Binder
                 var (truth, not) = (t.Truth, t.Not);
                 return new XUnary($"IS {(not ? "NOT " : "")}{truth?.ToString() ?? "UNKNOWN"}", SqlType.Boolean, Truth(t.E, scope), v => SqlValue.Bool((truth == null ? v.IsNull : !v.IsNull && v.IsTrue == truth) != not));
             }
-            case IsDistinctExpr { L: RowExpr a, R: RowExpr b } d when _dialect.Postgres && a.Items.Count == b.Items.Count:
+            case IsDistinctExpr { L: RowExpr a, R: RowExpr b } d when (_dialect.Postgres || _dialect.MySql) && a.Items.Count == b.Items.Count:
             {
                 var differs = a.Items.Zip(b.Items, (x, y) => Bind(new IsDistinctExpr(x, y, false) { Pos = d.Pos }, scope)).Aggregate((x, y) => new XLogic(false, x, y));
                 return d.Not ? XUnary.Not(differs) : differs;
@@ -186,6 +190,7 @@ internal sealed partial class Binder
                 if (b.Symmetric) x = new XLogic(false, x, new XLogic(true, Comparison(BinOp.Ge, b.E, b.High, scope, b.Pos), Comparison(BinOp.Le, b.E, b.Low, scope, b.Pos)));
                 return b.Not ? XUnary.Not(x) : x;
             }
+            case LikeExpr l when _dialect.MySql: return LikeMy(l, scope);
             case LikeExpr l:
             {
                 X s = Assigned(Bind(l.E, scope), SqlType.VarChar), p = Assigned(Bind(l.Pattern, scope), SqlType.VarChar);
@@ -239,6 +244,11 @@ internal sealed partial class Binder
             case RowExpr r when _dialect.Postgres: return RowOf(r, scope);
             case RowExpr r: throw Err.Make("42601", "A row can only be compared with another row.", r.Pos);
             case CaseExpr c: return Perhaps(() => Case(c, scope));
+            case CollateExpr c when _dialect.MySql:
+            {
+                var x = TextMy(Bind(c.E, scope));
+                return new XMarked(x, MySqlText.MarkOf(SqlType.VarChar with { Variant = c.Collation }), (x.Type.IsNull ? SqlType.VarChar : x.Type) with { Variant = c.Collation }) { Explicit = true };
+            }
             case CollateExpr c:
             {
                 var x = _dialect.Postgres ? Settled(Bind(c.E, scope)) : Assigned(Bind(c.E, scope), SqlType.VarChar);
@@ -329,6 +339,7 @@ internal sealed partial class Binder
     private X Truth(Expr e, Scope scope)
     {
         var x = Bind(e, scope);
+        if (_dialect.MySql) return TruthMy(x);
         if (_dialect.Postgres && PostgreSqlText.IsUnknown(x.Type)) x = ToPg(x, SqlType.Boolean);
         return x.Type.Code is SqlTypeCode.Boolean or SqlTypeCode.Null ? x : throw Err.Make("42804", $"Expected a BOOLEAN, not {x.Type}.", e.Pos);
     }
@@ -336,13 +347,13 @@ internal sealed partial class Binder
     private Bound_ Single(Query query, Scope scope, int position)
     {
         var q = Query(query, scope, scope.Ctes);
-        return q.Cols.Length == 1 ? q : throw Err.Make("42826", $"The subquery must have one column, not {q.Cols.Length}.", position);
+        return q.Cols.Length == 1 ? q : throw Err.Make(_dialect.MySql ? "42P10" : "42826", $"The subquery must have one column, not {q.Cols.Length}.", position);
     }
 
     // ---- Types
 
     /// <summary>The type that holds values of both; strings give way to other types where they convert by themselves.</summary>
-    private SqlType? Common(SqlType a, SqlType b) => _dialect.Postgres ? PostgreSqlText.Common(a, b) : _dialect.TSql ? SqlServerTypes.Common(a, b) : SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
+    private SqlType? Common(SqlType a, SqlType b) => _dialect.MySql ? MySqlText.Common(a, b) : _dialect.Postgres ? PostgreSqlText.Common(a, b) : _dialect.TSql ? SqlServerTypes.Common(a, b) : SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
 
     // What a string becomes when it meets a value of another type
     private static SqlType? Other(SqlType t) => t.IsNumber ? SqlType.DecFloat : t.IsDateTime || t.Code is SqlTypeCode.Boolean or SqlTypeCode.Uuid || t.IsBinary ? t : null;
@@ -353,6 +364,7 @@ internal sealed partial class Binder
         var from = x.Type;
         if (from.IsNull || to.IsNull) return x;
         if (_dialect.TSql) return AssignedTSql(x, to);
+        if (_dialect.MySql) return AssignedMy(x, to);
         if (_dialect.Postgres) return AssignedPg(x, to) ?? x;
         if (_dialect.ConvertsImplicitly)
         {
@@ -397,6 +409,7 @@ internal sealed partial class Binder
     public X Coerce(X x, SqlType type)
     {
         if (_dialect.Postgres) return ToPg(x, type);
+        if (_dialect.MySql) return ToMy(x, type);
         if (_dialect.TSql && !x.Type.IsNull && !type.IsNull && type.Code != SqlTypeCode.Json) return To(x, type.IsBinary || type.IsString && x.Type.IsString ? type with { Length = -1, Code = type.IsBinary ? SqlTypeCode.VarBinary : SqlTypeCode.VarChar } : type);
         if (_dialect.ConvertsImplicitly && x.Type.IsString != type.IsString && x is not XConst { Value.IsNull: true } && !x.Type.IsNull && !type.IsNull) return Assigned(x, type);
         if (x is XConst { Value.IsNull: true }) return new XConst(SqlValue.Null, type);
@@ -416,6 +429,7 @@ internal sealed partial class Binder
     public X Cast(X x, SqlType type, int position)
     {
         if (_dialect.Postgres) return CastPg(x, type, position);
+        if (_dialect.MySql) return CastMy(x, type);
         if (_dialect.TSql) return CastTSql(x, type, null, false, position);
         if (_dialect.ConvertsImplicitly && !x.Type.IsNull)
         {
@@ -443,6 +457,7 @@ internal sealed partial class Binder
     private (X, X) Match(X l, X r, int position)
     {
         if (_dialect.Postgres) return MatchPg(l, r, position);
+        if (_dialect.MySql) return MatchMy(l, r, position);
         if (_dialect.TSql) (l, r) = MatchTSql(l, r, position);
         if (_dialect is { ConvertsImplicitly: true, TSql: false } && !SqlType.Comparable(l.Type, r.Type))
         {
@@ -528,7 +543,7 @@ internal sealed partial class Binder
         {
             var e = Bind(i.E, scope);
             var items = i.Items.Select(x => Bind(x, scope)).ToArray();
-            var plain = e.Type.Code != SqlTypeCode.Char || _dialect.PadsStrings || _dialect.Postgres;
+            var plain = e.Type.Code != SqlTypeCode.Char || _dialect.PadsStrings || _dialect.Postgres || _dialect.MySql;
             for (var k = 0; k < items.Length; k++)
             {
                 var (l, r) = Match(e, items[k], i.Pos);
@@ -563,6 +578,7 @@ internal sealed partial class Binder
     private X Arithmetic(BinOp op, X l, X r, int position)
     {
         if (_dialect.Postgres) return ArithmeticPg(op, l, r, position);
+        if (_dialect.MySql) return ArithmeticMy(XArith.Symbol(op), l, r);
         if (_dialect.TSql && op != BinOp.Concat && ArithmeticTSql(XArith.Symbol(op), l, r, position) is { } own) return own;
         if (_dialect.ConvertsImplicitly) (l, r) = Operands(op, l, r);
         SqlType a = l.Type, b = r.Type;
@@ -716,6 +732,7 @@ internal sealed partial class Binder
         if (!IsAggregate(f.Name))
         {
             if (_dialect.Postgres) return FunctionPg(f, [.. f.Args.Select(a => f.Name is "COALESCE" ? Perhaps(() => Bind(a, scope)) : Bind(a, scope))]);
+            if (_dialect.MySql && f is { Name: "DEFAULT OF" or "VALUES", Args: [ColumnExpr column] }) return SpecialMy(f, column, scope);
             var args = f.Name is "COALESCE" or "VALUE" or "NVL" or "IFNULL" or "NVL2" or "DECODE" ? f.Args.Select(a => Perhaps(() => Bind(a, scope))) : f.Args.Select(a => Bind(a, scope));
             return Functions.Bind(this, f, [.. args]);
         }
@@ -751,6 +768,7 @@ internal sealed partial class Binder
     private AggCall Aggregate(FunctionExpr f, Scope scope)
     {
         if (_dialect.Postgres) return AggregatePg(f, scope);
+        if (_dialect.MySql) return AggregateMy(f, scope);
         var args = f.Args.Select(a => Bind(a, scope)).ToArray();
         var order = (f.WithinGroup ?? []).Select(o => Key(o, Bind(o.E, scope))).ToArray();
         var type = SqlType.Null;

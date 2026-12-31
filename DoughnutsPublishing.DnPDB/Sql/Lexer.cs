@@ -16,6 +16,7 @@ internal static partial class Lexer
 
     public static List<Token> Read(string sql, Dialect dialect)
     {
+        if (dialect.MySql) return ReadMySql(sql, dialect.Modes);
         var tokens = new List<Token>(sql.Length / 4 + 4);
         var i = 0;
         char? terminator = null;

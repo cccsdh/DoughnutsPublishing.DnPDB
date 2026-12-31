@@ -6,11 +6,12 @@ using System.Text;
 //   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- db2 <container> <database>[,<database>...] <folder with scripts>
 //   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- sqlserver <connection string> <database>[,<database>...] <folder with scripts>
 //   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- postgresql <connection string> <database>[,<database>...] <folder with scripts>
+//   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- mysql <connection string> <database>[,<database>...] <folder with scripts>
 // With - instead of a folder, it reads statements from the input, separated by empty lines, and shows the answers.
-if (args.Length != 4 || args[0] is not ("db2" or "sqlserver" or "postgresql")) { Console.Error.WriteLine("Arguments: db2|sqlserver|postgresql <container or connection string> <database>[,<database>...] <folder with scripts, or ->"); return 2; }
+if (args.Length != 4 || args[0] is not ("db2" or "sqlserver" or "postgresql" or "mysql")) { Console.Error.WriteLine("Arguments: db2|sqlserver|postgresql|mysql <container or connection string> <database>[,<database>...] <folder with scripts, or ->"); return 2; }
 var (where, databases, folder) = (args[1], args[2].Split(','), args[3]);
 if (args[0] == "db2") Db2.Prepare(where);
-Func<string, IDatabase> open = args[0] switch { "db2" => name => new Db2(where, name), "sqlserver" => name => new SqlServer(where, name), _ => name => new PostgreSql(where, name) };
+Func<string, IDatabase> open = args[0] switch { "db2" => name => new Db2(where, name), "sqlserver" => name => new SqlServer(where, name), "mysql" => name => new MySql(where, name), _ => name => new PostgreSql(where, name) };
 
 if (folder == "-")
 {

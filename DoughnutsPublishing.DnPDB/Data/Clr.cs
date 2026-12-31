@@ -10,10 +10,12 @@ internal static class Clr
     public static Type TypeOf(SqlType t) => t.Code switch
     {
         SqlTypeCode.Boolean => typeof(bool),
-        SqlTypeCode.TinyInt => t.Variant == Variant.Byte ? typeof(byte) : typeof(sbyte),
-        SqlTypeCode.SmallInt => typeof(short),
-        SqlTypeCode.Integer => typeof(int),
+        // TINYINT(1) and numbers without a sign are of MySQL
+        SqlTypeCode.TinyInt => t.Variant == Variant.Byte ? typeof(byte) : t.Length == 1 ? typeof(bool) : typeof(sbyte),
+        SqlTypeCode.SmallInt => t.Variant == Variant.Unsigned ? typeof(ushort) : t.Variant == Variant.Year ? typeof(int) : typeof(short),
+        SqlTypeCode.Integer => t.Variant is Variant.Unsigned or Variant.MediumUnsigned ? typeof(uint) : typeof(int),
         SqlTypeCode.BigInt => typeof(long),
+        SqlTypeCode.Numeric when t.Variant is Variant.Unsigned or Variant.Bits => typeof(ulong),
         SqlTypeCode.Numeric or SqlTypeCode.DecFloat => typeof(decimal),
         SqlTypeCode.Real => typeof(float),
         SqlTypeCode.Double => typeof(double),
@@ -38,13 +40,14 @@ internal static class Clr
         Kind.Integer => t.Code switch
         {
             // Without the first cast, all of them would become decimals
-            SqlTypeCode.Integer => (object)(int)v.Bits,
-            SqlTypeCode.SmallInt => (short)v.Bits,
-            SqlTypeCode.TinyInt => t.Variant == Variant.Byte ? (byte)v.Bits : (object)(sbyte)v.Bits,
+            SqlTypeCode.Integer => t.Variant is Variant.Unsigned or Variant.MediumUnsigned ? (uint)v.Bits : (object)(int)v.Bits,
+            SqlTypeCode.SmallInt => t.Variant == Variant.Unsigned ? (ushort)v.Bits : t.Variant == Variant.Year ? (int)v.Bits : (object)(short)v.Bits,
+            SqlTypeCode.TinyInt => t.Variant == Variant.Byte ? (byte)v.Bits : t.Length == 1 ? v.Bits != 0 : (object)(sbyte)v.Bits,
+            SqlTypeCode.Numeric when t.Variant is Variant.Unsigned or Variant.Bits => (ulong)v.Bits,
             SqlTypeCode.Numeric or SqlTypeCode.DecFloat => (decimal)v.Bits,
             _ => v.Bits
         },
-        Kind.Decimal => v.AsDecimal,
+        Kind.Decimal => t.Variant is Variant.Unsigned or Variant.Bits ? (ulong)v.AsDecimal : (object)v.AsDecimal,
         Kind.Double => t.Code == SqlTypeCode.Real ? (object)(float)v.AsDouble : v.AsDouble,
         Kind.String or Kind.Json or Kind.Enum => v.AsString,
         Kind.Binary => v.AsBytes.Clone(), // the stored bytes must not change

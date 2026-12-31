@@ -273,11 +273,15 @@ internal sealed class XMarked : X
 {
     private readonly X _e;
     private readonly short _how;
+    /// <summary>With another collation in its type.</summary>
+    public XMarked(X e, short how, SqlType type) : this(e, how) => Type = type;
+    /// <summary>Whether COLLATE of MySQL made it, which counts more than what a column has.</summary>
+    public bool Explicit { get; init; }
     public XMarked(X e, short how) => (_e, _how, Type, Slots, Volatile, HasSubquery) = (e, how, e.Type, e.Slots, e.Volatile, e.HasSubquery);
     /// <summary>Whether COLLATE asked for another comparison than the dialect's.</summary>
     public bool Exact => (_how & SqlValue.Exact) != 0;
     public override SqlValue Eval(Ctx c) => _e.Eval(c).Marked(_how);
-    public override string ToString() => Exact ? $"{_e} COLLATE exact" : _e.ToString();
+    public override string ToString() => Exact ? $"{_e} COLLATE exact" : Type.Variant != _e.Type.Variant || Explicit ? $"{_e} COLLATE {MySqlText.CollationName(Type)}" : _e.ToString();
 }
 
 /// <summary>CASE with an operand, which is evaluated once and compared with each WHEN; also COALESCE's way of stopping early.</summary>
@@ -327,7 +331,7 @@ internal sealed class XLike : X
     {
         get
         {
-            if (_regex || _dialect.IgnoresCase || Pattern is not XConst { Value.Kind: Kind.String } p || _escape is not (null or XConst { Value.Kind: Kind.String })) return null;
+            if (_regex || _dialect.IgnoresCase || _dialect.MySql || Pattern is not XConst { Value.Kind: Kind.String } p || _escape is not (null or XConst { Value.Kind: Kind.String })) return null;
             var (text, any) = Pieces(p.Value.AsString, (_escape as XConst)?.Value.AsString, _dialect.Postgres);
             var n = 0;
             while (n < text.Length && !any[n]) n++;

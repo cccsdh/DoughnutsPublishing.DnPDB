@@ -12,12 +12,26 @@ namespace DoughnutsPublishing.DnPDB
         /// <summary>Microsoft SQL Server.</summary>
         SqlServer,
         /// <summary>PostgreSQL.</summary>
-        PostgreSql
+        PostgreSql,
+        /// <summary>MySQL.</summary>
+        MySql
     }
 }
 
 namespace DoughnutsPublishing.DnPDB.Engine
 {
+    [Flags]
+    internal enum LexModes : byte
+    {
+        None,
+        /// <summary>"name" is a name, not a string.</summary>
+        AnsiQuotes = 1,
+        /// <summary>|| joins strings, and is not OR.</summary>
+        PipesAsConcat = 2,
+        /// <summary>A backslash in a string is a character like any other.</summary>
+        NoBackslashEscapes = 4
+    }
+
     /// <summary>
     /// What differs from ISO SQL. It belongs to a database rather than to a connection, because defaults, checks and views are kept as
     /// text, and because the order of an index depends on how strings compare.
@@ -42,7 +56,16 @@ namespace DoughnutsPublishing.DnPDB.Engine
             Postgres = true, LowerNames = true, DefaultSchema = "public", NullsHigh = true, Strings = SqlValue.Linguistic, RemembersNumbers = true, IdentityStays = true, Views = PostgreSqlCatalog.Find
         };
 
-        private static readonly Dialect[] All = [Iso, Db2, SqlServer, PostgreSql];
+        public static readonly Dialect MySqlServer = OfMySql(LexModes.None);
+
+        private static readonly Dialect[] MySqlModes = [MySqlServer, .. Enumerable.Range(1, 7).Select(m => OfMySql((LexModes)m))];
+
+        private static Dialect OfMySql(LexModes modes) => new(DnpDialect.MySql, "MYSQL")
+        {
+            MySql = true, Modes = modes, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "main", Strings = SqlValue.MySql, RemembersNumbers = true, Functions = MySqlFunctions.Bind
+        };
+
+        private static readonly Dialect[] All = [Iso, Db2, SqlServer, PostgreSql, MySqlServer];
 
         private Dialect(DnpDialect id, string name) => (Id, Name) = (id, name);
 
@@ -57,6 +80,12 @@ namespace DoughnutsPublishing.DnPDB.Engine
         public bool TSql { get; private init; }
         /// <summary>Casts with ::, strings in dollars, operators such as @> and ->>, LIMIT and the like.</summary>
         public bool Postgres { get; private init; }
+        /// <summary>Names in backticks, strings in double quotes, conditions as numbers, LIMIT and the like.</summary>
+        public bool MySql { get; private init; }
+        /// <summary>What sql_mode of MySQL says about reading text. Definitions keep it with their text.</summary>
+        public LexModes Modes { get; private init; }
+        /// <summary>The same dialect that reads text in another way.</summary>
+        public Dialect With(LexModes modes) => modes == Modes ? this : MySqlModes[(int)modes];
 
         // ---- Names
 
