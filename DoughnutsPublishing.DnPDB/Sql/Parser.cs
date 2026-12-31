@@ -752,6 +752,7 @@ internal sealed partial class Parser
         if (_dialect.Postgres && PgTableFunction() is { } rows) return rows;
         if (lateral && !apply) throw Unexpected("'('");
         if (_dialect.MySql && Is("JSON_TABLE") && IsSymbolAt(1, "(")) return MyJsonTable();
+        if (_dialect.Oracle && Is("JSON_TABLE") && IsSymbolAt(1, "(")) return OracleJsonTable();
         if (Is("UNNEST") && IsSymbolAt(1, "(") || Is("JSON_TABLE") && IsSymbolAt(1, "(")) throw Err.Unsupported(Current.Text, position);
         if (_dialect.TSql && TSqlTableFunction() is { } function) return function;
         if (_dialect.Postgres && Is("ONLY") && Peek().Kind is TokenKind.Word or TokenKind.Quoted) _i++;

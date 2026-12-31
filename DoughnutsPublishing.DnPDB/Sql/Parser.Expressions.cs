@@ -58,6 +58,7 @@ internal sealed partial class Parser
                 else if (Try("DISTINCT", "FROM")) left = new IsDistinctExpr(left, ParseAdditive(), not) { Pos = position };
                 else if (Try("JSON"))
                 {
+                    if (_dialect.Oracle) { left = new IsJsonExpr(left, OracleIsJson(), not) { Pos = position }; continue; }
                     var item = Is("VALUE") || Is("OBJECT") || Is("ARRAY") || Is("SCALAR") ? _tokens[_i++].Text : "VALUE";
                     left = new IsJsonExpr(left, item, not) { Pos = position };
                 }
@@ -237,6 +238,7 @@ internal sealed partial class Parser
             case "CAST":
                 _i++;
                 ExpectSymbol("(");
+                if (_dialect.Oracle) return OracleCast(t.Start);
                 var operand = ParseExpr();
                 Expect("AS");
                 var type = _dialect.TSql ? TSqlCastType() : ParseType();
@@ -385,6 +387,12 @@ internal sealed partial class Parser
         // What LENGTH, LOCATE and others count in
         if (_dialect.Db2Syntax && parts is ["CODEUNITS16" or "CODEUNITS32" or "OCTETS"] && IsSymbol(")")) return new LiteralExpr(SqlValue.Str(parts[0]), SqlType.VarChar) { Pos = first.Start };
         if (_dialect.Oracle && IsPlus) { _i += 3; return new ColumnExpr([.. parts]) { Pos = first.Start, Outer = true }; }
+        if (_dialect.Oracle && (parts.Count == 3 || parts.Count == 2 && IsSymbol("[")))
+        {
+            var (at, read) = (_tokens.IndexOf(first), _i);
+            var tail = JsonTail(at);
+            return new ColumnExpr([.. parts.Count == 3 && _i == read ? parts : parts[..2]]) { Pos = first.Start, Json = tail };
+        }
         return new ColumnExpr([.. parts]) { Pos = first.Start };
     }
 
@@ -392,6 +400,7 @@ internal sealed partial class Parser
     {
         ExpectSymbol("(");
         if (_dialect.MySql) return MyCall(name);
+        if (_dialect.Oracle && OracleCall(name) is { } own) return own;
         var position = name.Start;
         FunctionExpr call;
         switch (name.Text)
@@ -491,6 +500,7 @@ internal sealed partial class Parser
             call = call with { WithinGroup = ParseSortList() };
             ExpectSymbol(")");
         }
+        if (_dialect.Oracle && call is { WithinGroup: not null, Name: "RANK" or "DENSE_RANK" or "PERCENT_RANK" or "CUME_DIST" }) call = call with { Name = "PLACE " + call.Name };
         if (_dialect.Oracle && Is("KEEP") && IsSymbolAt(1, "(")) call = call with { Keep = OracleKeep() };
         if (Is("FILTER") && IsSymbolAt(1, "("))
         {

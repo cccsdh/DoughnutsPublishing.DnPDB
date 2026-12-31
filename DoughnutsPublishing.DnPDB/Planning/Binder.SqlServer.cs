@@ -154,6 +154,12 @@ internal sealed partial class Binder
         if (f.Json != null)
         {
             var at = NewSlot();
+            if (_dialect.Oracle)
+            {
+                var (path, fails) = (((LiteralExpr)f.Args[1]).Value.AsString, f.JsonFails);
+                var value = args[0].Type.Code == SqlTypeCode.Json ? args[0] : ToText(args[0]);
+                return new From(new LeafRel(at, null, new Generator(at, f.Name, [value], (c, v) => OracleJson.Rows(c, v[0], path, f.Json, fails))), [new Source(f.Alias ?? f.Name, null, at, Rename(OracleJson.Columns(f.Json), f.Columns, f.Alias ?? f.Name))], []);
+            }
             return new From(new LeafRel(at, null, new Generator(at, f.Name, [MySqlJson.Given(this, args[0])], (c, v) => MySqlJson.Rows(c, v[0], ((LiteralExpr)f.Args[1]).Value.AsString, f.Json))), [new Source(f.Alias, null, at, MySqlJson.Columns(f.Json))], []);
         }
         var (cols, rows) = SqlServerRows.Of(this, f, args);

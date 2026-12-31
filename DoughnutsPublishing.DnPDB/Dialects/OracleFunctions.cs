@@ -1,7 +1,7 @@
 namespace DoughnutsPublishing.DnPDB.Engine;
 
 /// <summary>The functions that Oracle has and ISO SQL does not, or that do something else there. What is not here is in <see cref="Functions"/>.</summary>
-internal static class OracleFunctions
+internal static partial class OracleFunctions
 {
     public static X? Bind(Binder b, FunctionExpr f, X[] a)
     {
@@ -53,7 +53,9 @@ internal static class OracleFunctions
                 Need(1, 3);
                 if (a.Length == 1) return b.ToText(a[0]);
                 var from = a[0].Type;
-                if (from.IsString || from.IsNumber) throw Err.Unsupported("A format for numbers in TO_CHAR", f.Pos);
+                if (from.IsString || from.IsNumber)
+                    return new XCall(f.Name, SqlType.VarChar, [b.ToOra(a[0], SqlType.Number, false), .. a.Skip(1).Select(b.ToText)], (_, v) =>
+                        SqlValue.Str(OracleNumberFormat.Of(v[1].AsString).Write(v[0].AsDecimal, v.Length > 2 ? v[2].AsString : null)));
                 if (!from.IsDateTime && !from.IsNull) throw Err.Make("42883", "invalid number or types of arguments", f.Pos).As(6553);
                 return new XCall(f.Name, SqlType.VarChar, [a[0], b.ToText(a[1])], (c, v) => SqlValue.Str(OracleFormat.Write(v[1].AsString, v[0], from, c.Zone)));
             }
@@ -72,7 +74,8 @@ internal static class OracleFunctions
             }
             case "TO_NUMBER":
                 Need(1, 3);
-                return a.Length == 1 ? b.NumberOra(a[0]) : throw Err.Unsupported("A format for numbers in TO_NUMBER", f.Pos);
+                if (a.Length == 1 || a[0].Type.IsNumber) return b.NumberOra(a[0]);
+                return new XCall(f.Name, SqlType.Number, [.. a.Select(b.ToText)], (_, v) => SqlValue.Dec(OracleNumberFormat.Of(v[1].AsString).Read(v[0].AsString, v.Length > 2 ? v[2].AsString : null)));
             case "TO_BINARY_DOUBLE": Need(1); return b.ToOra(a[0], SqlType.Double, false);
             case "TO_BINARY_FLOAT": Need(1); return b.ToOra(a[0], SqlType.Real, false);
             case "TO_CLOB": Need(1); return b.ToOra(a[0], SqlType.Clob, false);
@@ -80,7 +83,7 @@ internal static class OracleFunctions
             case "RAWTOHEX": Need(1); return b.ToOra(b.ToOra(a[0], SqlType.VarBinary, false), SqlType.VarChar, false);
 
             // ---- Strings
-            case "UPPER" or "LOWER" or "CHAR_LENGTH": for (var i = 0; i < a.Length; i++) a[i] = b.ToText(a[i]); return null;
+            case "UPPER" or "LOWER" or "CHAR_LENGTH": Need(1); for (var i = 0; i < a.Length; i++) a[i] = b.ToText(a[i]); return null;
             case "LENGTH":
                 Need(1);
                 return new XCall(f.Name, SqlType.Number, [b.ToText(a[0])], (_, v) => SqlValue.Int(v[0].AsString.Length));
@@ -105,7 +108,7 @@ internal static class OracleFunctions
                 Need(2);
                 return new XCall(f.Name, SqlType.Number, [b.NumberOra(a[0]), b.NumberOra(a[1])], (_, v) => v[1].AsDecimal == 0 ? v[0] : SqlValue.Dec(OracleText.Strip(v[0].AsDecimal % v[1].AsDecimal)));
             }
-            case "ROUND" or "TRUNC" when a.Length is 1 or 2 && (a[0].Type.IsNumber || a[0].Type.IsString):
+            case "ROUND" or "TRUNC" when a.Length is 1 or 2 && (a[0].Type is { IsNumber: true, IsFloat: false } || a[0].Type.IsString):
             {
                 var round = f.Name == "ROUND";
                 return new XCall(f.Name, SqlType.Number, Array.ConvertAll(a, b.NumberOra), (_, v) =>
@@ -118,14 +121,9 @@ internal static class OracleFunctions
                 });
             }
         }
-        return null;
+        return Values(b, f, a) ?? OracleJson.Bind(b, f, a);
 
-        void Need(int least, int most = -1)
-        {
-            if (most < 0) most = least;
-            if (a.Length < least) throw Err.Make("42883", $"{f.Name} has not enough arguments.", f.Pos).As(938);
-            if (a.Length > most) throw Err.Make("42883", $"{f.Name} has too many arguments.", f.Pos).As(939);
-        }
+        void Need(int least, int most = -1) => Count(f, a.Length, least, most);
 
         // Without a length, since the other values may be longer
         static SqlType Free(SqlType t) => t.IsString ? new SqlType(t.Code == SqlTypeCode.Clob ? SqlTypeCode.Clob : SqlTypeCode.VarChar) { Variant = t.Variant == Variant.National ? t.Variant : Variant.None } : t.IsBinary ? SqlType.VarBinary : t;

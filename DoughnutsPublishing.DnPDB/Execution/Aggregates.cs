@@ -356,6 +356,8 @@ internal sealed class Aggregate : Op
         {
             long missing = 0;
             for (var i = 0; i < _keys.Length; i++) if (!_sets[s][i]) missing |= 1L << i;
+            // How many sets before are the same, for GROUP_ID
+            if (_sets.Length > 1 && _keys.Length <= 56) missing |= (long)_sets.Take(s).Count(x => x.AsSpan().SequenceEqual(_sets[s])) << 56;
             if (single != null) { groups[s].Map[[]] = single; groups[s].Order.Add([]); }
             else if (groups[s].Order.Count == 0 && Array.IndexOf(_sets[s], true) < 0)
             {

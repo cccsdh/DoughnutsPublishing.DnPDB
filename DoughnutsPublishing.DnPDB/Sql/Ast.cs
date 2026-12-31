@@ -24,6 +24,8 @@ internal sealed record ColumnExpr(string[] Parts) : Expr
     public bool Star { get; init; }
     /// <summary>Whether (+) follows, the older way of Oracle to write an outer join.</summary>
     public bool Outer { get; init; }
+    /// <summary>In Oracle, the path that follows alias.column, such as .addr.city or .tags[0]. With three names, the last may also be the column.</summary>
+    public string? Json { get; init; }
 }
 /// <summary>(expression).name</summary>
 internal sealed record FieldExpr(Expr E, string Name) : Expr { public override IEnumerable<Expr> Kids => [E]; }
@@ -174,8 +176,10 @@ internal sealed record FunctionTable(string Name, List<Expr> Args, List<(string 
     /// <summary>In PostgreSQL, the call, and whether the rows are numbered.</summary>
     public Expr? Call { get; init; }
     public bool Ordinality { get; init; }
-    /// <summary>For JSON_TABLE of MySQL.</summary>
+    /// <summary>For JSON_TABLE of MySQL and Oracle.</summary>
     public List<JsonColumn>? Json { get; init; }
+    /// <summary>In Oracle, whether a text that is not JSON is an error, and not no rows.</summary>
+    public bool JsonFails { get; init; }
 }
 /// <summary>A column of JSON_TABLE. Without a type it counts the rows, or with Nested stands for columns of its own. Empty and Error are ERROR, or a text, or null for NULL.</summary>
 internal sealed record JsonColumn(string Name, SqlType? Type, string Path, List<JsonColumn>? Nested)
@@ -183,6 +187,9 @@ internal sealed record JsonColumn(string Name, SqlType? Type, string Path, List<
     public bool Exists { get; init; }
     public (bool Fails, string? Text) Empty { get; init; }
     public (bool Fails, string? Text) Error { get; init; }
+    /// <summary>In Oracle, FORMAT JSON: the column has the JSON itself.</summary>
+    public bool Format { get; init; }
+    public string? Wrapper { get; init; }
 }
 /// <summary>What SHOW of MySQL gives: of a table or another thing, in a database, and only what is like a text.</summary>
 internal sealed record ShowTable(string Kind, ObjectName? Of, string? Db, string? Like) : TableRef;

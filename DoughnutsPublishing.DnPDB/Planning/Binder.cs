@@ -180,8 +180,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     private SortKey Key(SortItem item, X x)
     {
-        if (x.Type.Code == SqlTypeCode.Json && x.Type.Variant != Variant.Jsonb) throw Err.Make("42883", "JSON values have no order.", item.E.Pos);
-        if (_dialect.MySql && x.Type.Code == SqlTypeCode.Json) x = MySqlJson.Comparable(this, x);
+        if (x.Type.Code == SqlTypeCode.Json && x.Type.Variant != Variant.Jsonb && !_dialect.Oracle) throw Err.Make("42883", "JSON values have no order.", item.E.Pos);
+        if ((_dialect.MySql || _dialect.Oracle) && x.Type.Code == SqlTypeCode.Json) x = MySqlJson.Comparable(this, x);
         // In ISO databases, NULL counts as the smallest value
         return new SortKey(x, item.Descending, item.NullsFirst ?? item.Descending == _dialect.NullsHigh);
     }

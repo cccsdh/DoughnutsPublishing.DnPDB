@@ -11,7 +11,7 @@ internal sealed partial class Binder
 
     private bool _keepsUnknown;
 
-    private bool IsAggregate(string name) => _dialect.Postgres ? PgAggregates.Contains(name) : _dialect.MySql ? MyAggregates.Contains(name) : AggregateNames.Contains(name);
+    private bool IsAggregate(string name) => _dialect.Postgres ? PgAggregates.Contains(name) : _dialect.MySql ? MyAggregates.Contains(name) : _dialect.Oracle ? OraAggregates.Contains(name) : AggregateNames.Contains(name);
 
     // What nobody gave a type is text in the end
     private static Bound_ Settled(Bound_ b) => Array.Exists(b.Cols, c => PostgreSqlText.IsUnknown(c.Type)) ? b with { Cols = Array.ConvertAll(b.Cols, c => PostgreSqlText.IsUnknown(c.Type) ? c with { Type = SqlType.Clob } : c) } : b;

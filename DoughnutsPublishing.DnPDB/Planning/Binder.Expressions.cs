@@ -72,6 +72,7 @@ internal sealed partial class Binder
     private X ColumnOf(ColumnExpr e, Scope scope)
     {
         if (_dialect.MySql && AliasMy(e, scope) is { } named) return named;
+        if (e.Json != null && DottedOra(e, scope) is { } inside) return inside;
         if (_dialect.Oracle && e.Name == "ROWID" && RowIdOra(e, scope) is { } id) return id;
         for (var s = scope; s != null; s = s.Parent)
         {
@@ -270,7 +271,7 @@ internal sealed partial class Binder
             {
                 var v = Bind(x.E, scope);
                 if (strict && x.Field is "DAY_OF_YEAR" or "ISO_DAY_OF_WEEK" && strict) throw Err.Make("0A000", $"EXTRACT({x.Field} ...) is not ISO SQL, and Strict=true allows nothing else.", x.Pos);
-                if (!v.Type.IsNull && !DateMath.CanExtract(x.Field, v.Type)) throw Err.Make("42804", $"There is no {x.Field} in a value of type {v.Type}.", x.Pos);
+                if (!v.Type.IsNull && !DateMath.CanExtract(x.Field, OracleText.IsDate(v.Type) ? SqlType.Date : v.Type)) throw Err.Make("42804", $"There is no {x.Field} in a value of type {v.Type}.", x.Pos);
                 var field = x.Field;
                 return new XUnary($"EXTRACT {field}", DateMath.ExtractType(field), v, d => DateMath.Extract(field, d, v.Type));
             }
@@ -302,6 +303,12 @@ internal sealed partial class Binder
                 var x = Bind(j.E, scope);
                 if (!x.Type.IsString && !x.Type.IsNull && x.Type.Code != SqlTypeCode.Json) throw Err.Make("42804", $"IS JSON tests strings, not {x.Type}.", j.Pos);
                 var (item, not) = (j.Item, j.Not);
+                if (_dialect.Oracle)
+                {
+                    var words = item.Split(' ');
+                    if (words[0] is "OBJECT" or "ARRAY" or "SCALAR" && x.Type.Code != SqlTypeCode.Json) throw Err.Make("42804", "JSON modifier check on IS JSON is only supported on JSON type.", j.Pos).As(61763);
+                    return new XUnary($"IS {(not ? "NOT " : "")}JSON {item}", SqlType.Boolean, x, v => v.IsNull ? v : SqlValue.Bool(OracleJson.Is(v.AsString, words[0], words.Contains("STRICT"), words.Contains("UNIQUE")) != not));
+                }
                 return new XUnary($"IS {(not ? "NOT " : "")}JSON {item}", SqlType.Boolean, x, v => v.IsNull ? v : SqlValue.Bool(IsJson(v.AsString, item) != not));
             }
             case OverlapsExpr o:
@@ -738,7 +745,7 @@ internal sealed partial class Binder
     private X FunctionOf(FunctionExpr f, Scope scope)
     {
         if (f.Name == "GROUPING") return GroupingOf(f, scope);
-        if (_dialect.Oracle && PseudoOra(f, scope) is { } pseudo) return pseudo;
+        if (_dialect.Oracle && (PseudoOra(f, scope) ?? SpecialOra(f, scope)) is { } pseudo) return pseudo;
         if (f.Over != null) return Window(f, scope);
         if (WindowNames.Contains(f.Name)) throw Err.Make("42P20", $"{f.Name} needs OVER (...).", f.Pos);
         if (_dialect.Postgres && PostgreSqlRows.Is(f.Name)) return SetOf(f, scope);
@@ -784,6 +791,7 @@ internal sealed partial class Binder
         if (_dialect.MySql) return AggregateMy(f, scope);
         var args = f.Args.Select(a => Bind(a, scope)).ToArray();
         var order = (f.WithinGroup ?? f.Keep?.Order ?? []).Select(o => Key(o, Bind(o.E, scope))).ToArray();
+        if (_dialect.Oracle && AggregateOra(f, scope, args, order) is { } ora) return ora;
         var type = SqlType.Null;
         switch (f.Name)
         {
@@ -874,7 +882,7 @@ internal sealed partial class Binder
                 var args = f.Args.Select(a => Bind(a, scope)).ToArray();
                 var (min, max) = f.Name switch { "NTILE" or "FIRST_VALUE" or "LAST_VALUE" => (1, 1), "LAG" or "LEAD" => (1, 3), "NTH_VALUE" => (2, 2), _ => (0, 0) };
                 if (args.Length < min || args.Length > max) throw Err.Make("42883", $"{f.Name} takes {(min == max ? $"{min}" : $"{min} to {max}")} argument(s).", f.Pos);
-                var type = f.Name switch { "PERCENT_RANK" or "CUME_DIST" => SqlType.Double, "NTILE" when _dialect.Postgres => SqlType.Integer, _ when min == 0 || f.Name == "NTILE" => SqlType.BigInt, _ => args[0].Type };
+                var type = f.Name switch { "PERCENT_RANK" or "CUME_DIST" => _dialect.Oracle ? SqlType.Number : SqlType.Double, "NTILE" when _dialect.Postgres => SqlType.Integer, _ when min == 0 || f.Name == "NTILE" => SqlType.BigInt, _ => args[0].Type };
                 if (args.Length == 3)
                 {
                     var both = Unify([args[0], args[2]], f.Pos, out type);

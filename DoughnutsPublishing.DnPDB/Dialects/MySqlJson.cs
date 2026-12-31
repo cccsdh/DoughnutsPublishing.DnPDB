@@ -676,7 +676,7 @@ internal static class MySqlJson
         }
     }
 
-    private static JsonNode? Patched(JsonNode? a, JsonNode? b)
+    internal static JsonNode? Patched(JsonNode? a, JsonNode? b)
     {
         if (b is not JsonObject changes) return b;
         var result = a is JsonObject o ? (JsonObject)o.DeepClone() : [];

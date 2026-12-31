@@ -83,7 +83,8 @@ internal sealed partial class Binder
             f = (_, v) => Convert.Interval(v.AsString.Trim(), to) ?? throw Err.Make("22007", $"'{v.AsString}' is not a valid {OracleText.NameOf(to)}.").As(1867);
         else if (to.IsInterval && from.Code == to.Code) f = (_, v) => Convert.Cast(v, to);
         else if (to.Code == SqlTypeCode.Boolean && (from.IsString || from.IsNumber)) f = (_, v) => v.Kind == Kind.String ? OracleText.Boolean(v.AsString) : SqlValue.Bool(v.AsDecimal != 0);
-        else if (to.Code == SqlTypeCode.Json && from.IsString) f = (_, v) => Convert.Cast(v, to);
+        else if (to.Code == SqlTypeCode.Json && from.IsString) f = (_, v) => OracleJson.Read(v.AsString);
+        if (from.Code == SqlTypeCode.Json && to.Code != SqlTypeCode.Json) f = (_, v) => OracleJson.Plain(v, to);
         if (f == null) throw Err.Make("42804", $"expression is of data type {OracleText.NameOf(from)}, which is incompatible with expected data type {OracleText.NameOf(to)}").As(932);
         var call = new XCall($"{to}", to, [x], (c, v) => f(c, v[0]));
         return needsSession ? call : Constant(call);
@@ -110,7 +111,7 @@ internal sealed partial class Binder
             if (length > to.Length)
             {
                 if (!cast) throw TooLong(length, to);
-                if (!from.IsString) throw Err.Make("22001", $"The value does not fit in {OracleText.NameOf(to)}.").As(25137);
+                if (!from.IsString) throw Err.Make("22001", $"The value does not fit in {OracleText.NameOf(to)}.").As(from.IsDateTime ? 1801 : 25137);
                 while (s.Length > to.Length || OracleText.LengthOf(s, to) > to.Length) s = s[..^1];
             }
             else if (to.Code == SqlTypeCode.Char && s.Length > 0) s = s.PadRight(s.Length + to.Length - length);
@@ -159,6 +160,8 @@ internal sealed partial class Binder
         SqlType a = l.Type, b = r.Type;
         if (a.IsNull || b.IsNull) return (l, r);
         if (a.IsNumber && b.IsNumber) return (l, r);
+        if (a.Code == SqlTypeCode.Json && b.Code != SqlTypeCode.Json) return (ToOra(l, Loose(b), false), r);
+        if (b.Code == SqlTypeCode.Json && a.Code != SqlTypeCode.Json) return (l, ToOra(r, Loose(a), false));
         if (a.IsString && b.IsString)
         {
             // Only if both are CHAR, blanks at the end do not count. Literals are.
@@ -188,6 +191,8 @@ internal sealed partial class Binder
         if (a.Code == SqlTypeCode.Json && b.Code == SqlTypeCode.Json) throw Err.Make("42804", "JSON values cannot be compared here. Use JSON_VALUE.", position).As(932);
         if (a.Kind == b.Kind) return (l, r);
         throw Err.Make("42804", $"expression is of data type {OracleText.NameOf(b)}, which is incompatible with expected data type {OracleText.NameOf(a)}", position).As(932);
+
+        static SqlType Loose(SqlType t) => t.IsString ? SqlType.VarChar : t.IsNumber && !t.IsFloat ? SqlType.Number : t;
 
         // Without the blanks at its end, and then with as many as the other has
         static X Filled(X x, int length) => x is XConst c
