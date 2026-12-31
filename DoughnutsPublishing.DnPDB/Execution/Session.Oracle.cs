@@ -9,6 +9,7 @@ internal sealed partial class Session
 
     private StatementResult ExecuteOra(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
+        if (Array.Exists(types, t => t.Code is SqlTypeCode.Date or SqlTypeCode.Time or SqlTypeCode.Uuid)) (values, types) = Known(values, types);
         // What a program inside of it says comes at the end of it all
         if (_calls > 0) return RunStatement(s, values, types, deadline, cancel);
         _calls++;
@@ -34,6 +35,23 @@ internal sealed partial class Session
             return r.Cols == null ? r : new StatementResult(r.Affected, r.Cols, new NumberedRows(r), r.Extend, r.Watch) { Messages = r.Messages };
         }
         catch (DnpDbException ex) { throw OracleErrors.Translated(ex); }
+    }
+
+    // Types of .NET that Oracle does not have, as those that it has
+    private static (SqlValue[], SqlType[]) Known(SqlValue[] values, SqlType[] types)
+    {
+        (values, types) = ((SqlValue[])values.Clone(), (SqlType[])types.Clone());
+        for (var i = 0; i < types.Length; i++)
+        {
+            var (v, none) = (values[i], values[i].IsNull);
+            switch (types[i].Code)
+            {
+                case SqlTypeCode.Date: (values[i], types[i]) = (none ? v : SqlValue.Timestamp(v.Bits * TimeSpan.TicksPerDay), SqlType.OracleDate); break;
+                case SqlTypeCode.Time: (values[i], types[i]) = (none ? v : SqlValue.Span(v.Bits), SqlType.DayToSecond); break;
+                case SqlTypeCode.Uuid: (values[i], types[i]) = (none ? v : SqlValue.Bytes(v.AsGuid.ToByteArray()), SqlType.VarBinary); break;
+            }
+        }
+        return (values, types);
     }
 
     // Whether a constraint is checked at the end, which is when a statement commits by itself

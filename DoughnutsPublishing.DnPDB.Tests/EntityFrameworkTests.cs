@@ -87,6 +87,8 @@ public class TestContext(string connectionString, string schema, bool retry = fa
         model.Entity<Batch>().HasIndex(b => b.Name).IsUnique();
         model.Entity<Item>().Property(i => i.Status).HasConversion<string>().HasMaxLength(20);
         model.Entity<Account>().HasKey(a => a.Key);
+        // Without a length, it takes 2000 characters there
+        if (new DnpDbConnectionStringBuilder(connectionString).Dialect == DnpDialect.Oracle) model.Entity<Item>().Property(i => i.Notes).HasColumnType("NCLOB");
     }
 
     private sealed class PerSchema : IModelCacheKeyFactory
@@ -125,6 +127,8 @@ public class EntityFrameworkTests
     /// <summary>Whether LIKE without ESCAPE takes a backslash as one.</summary>
     protected virtual bool BackslashEscapes => false;
     protected virtual string DuplicateKey => "23505";
+    /// <summary>Whether an empty string is NULL.</summary>
+    protected virtual bool EmptyIsNull => false;
     /// <summary>Names as the dialect writes them.</summary>
     private string Sql(string text) => Dialect == DnpDialect.MySql ? text.Replace('"', '`') : text;
 
@@ -283,7 +287,7 @@ public class EntityFrameworkTests
         await Is(1, i => i.Notes!.Contains("\\"));
         await Is(1, i => i.Code!.Contains("_"));
         await Is(1, i => i.Code!.Contains(under));
-        await Is(3, i => i.Code!.Contains(empty));
+        await Is(EmptyIsNull ? 0 : 3, i => i.Code!.Contains(empty));
         await Is(2, i => i.Code!.StartsWith(a));
         await Is(2, i => i.Code!.StartsWith("A-"));
         await Is(1, i => i.Code!.EndsWith(two));
@@ -541,7 +545,7 @@ public class EntityFrameworkTests
         Assert.AreEqual(("***A-1", "A-1", 2.625m, 1), (r.Pad, r.Cut, r.Half, r.Number));
         Assert.AreNotEqual(Guid.Empty, r.New);
         var joined = await db.Items.GroupBy(i => i.Batch!.Name).OrderBy(g => g.Key).Select(g => string.Join("; ", g.OrderByDescending(i => i.Amount).Select(i => i.Code))).ToListAsync();
-        Assert.AreEqual("A-2; A-1; | b_3 ", string.Join('|', joined));
+        Assert.AreEqual(EmptyIsNull ? "A-2; A-1| b_3 " : "A-2; A-1; | b_3 ", string.Join('|', joined));
         Assert.AreEqual(1, await db.Items.CountAsync(i => i.Amount % 4 == 2.5m));
         var recent = await db.Items.Where(i => EF.Functions.Like(i.Code!, "A-_")).Select(i => i.Id).ToListAsync();
         Assert.HasCount(2, recent);

@@ -50,6 +50,7 @@ public sealed class DnpTypeMappingSource(TypeMappingSourceDependencies dependenc
     protected override RelationalTypeMapping? FindMapping(in RelationalTypeMappingInfo info)
     {
         if (options.MySql) return MySqlTypes.Find(info) ?? base.FindMapping(info);
+        if (options.Oracle) return OracleTypes.Find(info) ?? base.FindMapping(info);
         var clr = info.ClrType;
         if (info.StoreTypeName is { } store)
         {

@@ -93,7 +93,7 @@ internal sealed record Information(string Name, Col[] Cols, Func<Ctx, IEnumerabl
         [
             db, S(schema), S(table), S(x.Name), N(i + 1), S(x.Default), YesNo(x.Nullable), S(t.Name), N((t.IsString || t.IsBinary) && t.Length >= 0 ? t.Length : null), N(precision),
             N(t.IsInteger ? 0 : t.Code == SqlTypeCode.Numeric ? t.Scale : null), N(t.IsDateTime ? t.Scale : null), S(t.IsInterval ? t.ToString()[9..] : null),
-            YesNo(x.Identity != null), S(x.Identity == null ? null : x.Identity.Always ? "ALWAYS" : "BY DEFAULT"), N(x.Identity?.Start), N(x.Identity?.Increment), S(x.Generated == null ? "NEVER" : "ALWAYS"), S(x.Generated), S(t.ToString())
+            YesNo(x.Identity != null), S(x.Identity == null ? null : x.Identity.Always ? "ALWAYS" : "BY DEFAULT"), N(x.Identity?.Start), N(x.Identity?.Increment), S(x.Generated == null ? "NEVER" : "ALWAYS"), S(x.Generated), S(c.Root.Catalog.Dialect.Oracle ? OracleText.NameOf(t) : t.ToString())
         ];
         return c.Root.Catalog.Dialect.TSql ? AsTSql(row, t) : row;
     }

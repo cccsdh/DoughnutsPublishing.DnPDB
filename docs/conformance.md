@@ -38,7 +38,7 @@ Unsupported syntax fails with an `SQLSTATE` and a message, usually `0A000`; it i
 | F501 | `SQL_FEATURES` view | No. This document instead |
 | F812 | Basic flagging | Partial: `Strict=true` rejects extensions |
 | S011 | Distinct types | No |
-| T321 | Functions and procedures | No; only with a [dialect](dialects.md): procedures with that of SQL Server, both with those of PostgreSQL and MySQL |
+| T321 | Functions and procedures | No; only with a [dialect](dialects.md): procedures with that of SQL Server, both with those of PostgreSQL, MySQL and Oracle |
 | T631 | `IN` with one value | Yes |
 
 `INFORMATION_SCHEMA` has `SCHEMATA`, `TABLES`, `VIEWS`, `COLUMNS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`,

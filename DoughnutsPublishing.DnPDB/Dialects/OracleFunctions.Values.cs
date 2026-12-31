@@ -473,7 +473,8 @@ internal static partial class OracleFunctions
         var user = c.Root.Catalog.Shown(c.Session.Dialect.DefaultSchema);
         return name switch
         {
-            "SESSION_USER" or "CURRENT_USER" or "CURRENT_SCHEMA" or "AUTHENTICATED_IDENTITY" => SqlValue.Str(user),
+            "CURRENT_SCHEMA" => SqlValue.Str(c.Root.Catalog.Shown(c.Session.Schema)),
+            "SESSION_USER" or "CURRENT_USER" or "AUTHENTICATED_IDENTITY" => SqlValue.Str(user),
             "DB_NAME" or "CON_NAME" or "SERVICE_NAME" or "INSTANCE_NAME" or "DB_UNIQUE_NAME" => SqlValue.Str(user),
             "LANGUAGE" => SqlValue.Str("AMERICAN_AMERICA.AL32UTF8"), "LANG" => SqlValue.Str("US"),
             "NLS_DATE_FORMAT" => SqlValue.Str(c.Session.Nls.Date), "NLS_DATE_LANGUAGE" => SqlValue.Str("AMERICAN"), "NLS_TERRITORY" => SqlValue.Str("AMERICA"), "NLS_CURRENCY" => SqlValue.Str("$"),

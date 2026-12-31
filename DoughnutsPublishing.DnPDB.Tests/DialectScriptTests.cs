@@ -123,6 +123,19 @@ public class EntityFrameworkOnMySqlTests : EntityFrameworkTests
 }
 
 [TestClass]
+public class EntityFrameworkOnOracleTests : EntityFrameworkTests
+{
+    protected override DnpDialect Dialect => DnpDialect.Oracle;
+    protected override bool EmptyIsNull => true;
+}
+
+[TestClass]
+public class EntityFrameworkOnOracleThroughServerTests : EntityFrameworkOnOracleTests
+{
+    protected override string Through(string text) => SharedServer.Through(text);
+}
+
+[TestClass]
 public class DialectTests
 {
     private readonly string _folder = Path.Combine(Path.GetTempPath(), "dnpdb_" + Guid.NewGuid().ToString("N"));

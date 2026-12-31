@@ -9,7 +9,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 
 namespace DoughnutsPublishing.DnPDB.EntityFrameworkCore.Migrations;
 
-/// <summary>DDL for EnsureCreated and migrations. All of it can be rolled back, except in MySQL, where it commits.</summary>
+/// <summary>DDL for EnsureCreated and migrations. All of it can be rolled back, except in MySQL and Oracle, where it commits.</summary>
 public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies dependencies, DnpSingletonOptions options) : MigrationsSqlGenerator(dependencies)
 {
     private string Quote(string name) => Dependencies.SqlGenerationHelper.DelimitIdentifier(name);
@@ -100,6 +100,7 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
             End(builder);
             return;
         }
+        if (options.Oracle) { OracleModify(operation, type, oldType, builder); return; }
         var (wasIdentity, isIdentity) = (IsIdentity(old), IsIdentity(operation));
         var hadDefault = !wasIdentity && (old.DefaultValue != null || old.DefaultValueSql != null);
         var hasDefault = !isIdentity && (operation.DefaultValue != null || operation.DefaultValueSql != null);
@@ -131,8 +132,59 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
         }
     }
 
+    // MODIFY takes only what changes: NOT NULL twice is an error
+    private void OracleModify(AlterColumnOperation operation, string type, string? oldType, MigrationCommandListBuilder builder)
+    {
+        var old = operation.OldColumn;
+        var (wasIdentity, isIdentity) = (IsIdentity(old), IsIdentity(operation));
+        if (isIdentity && !wasIdentity) throw new NotSupportedException($"Oracle cannot make the existing column '{operation.Name}' an identity.");
+        if (wasIdentity && !isIdentity) Change("DROP IDENTITY", true);
+        var had = !wasIdentity && (old.DefaultValue != null || old.DefaultValueSql != null);
+        var has = !isIdentity && (operation.DefaultValue != null || operation.DefaultValueSql != null);
+        var value = has ? operation.DefaultValueSql ?? Literal(operation.DefaultValue!, operation.ColumnType) : "NULL";
+        if (type != oldType) Change(type);
+        if (had && !has || has && (!had || type != oldType || !Equals(old.DefaultValue, operation.DefaultValue) || old.DefaultValueSql != operation.DefaultValueSql)) Change("DEFAULT " + value);
+        if (operation.IsNullable && !old.IsNullable) Change("NULL");
+        if (operation.IsNullable || !old.IsNullable) return;
+        if (has)
+        {
+            builder.Append("UPDATE ").Append(Quote(operation.Table, operation.Schema)).Append(" SET ").Append(Quote(operation.Name)).Append(" = ").Append(value).Append(" WHERE ").Append(Quote(operation.Name)).Append(" IS NULL");
+            End(builder);
+        }
+        Change("NOT NULL");
+
+        void Change(string what, bool plain = false)
+        {
+            builder.Append("ALTER TABLE ").Append(Quote(operation.Table, operation.Schema)).Append(plain ? " MODIFY " : " MODIFY (").Append(Quote(operation.Name)).Append(" ").Append(what).Append(plain ? "" : ")");
+            End(builder);
+        }
+    }
+
+    // Oracle does this whenever nothing else is said, and refuses the words
+    protected override void ForeignKeyConstraint(AddForeignKeyOperation operation, IModel? model, MigrationCommandListBuilder builder)
+    {
+        if (!options.Oracle) { base.ForeignKeyConstraint(operation, model, builder); return; }
+        if (operation.OnUpdate is not (ReferentialAction.NoAction or ReferentialAction.Restrict) || operation.OnDelete == ReferentialAction.SetDefault)
+            throw new NotSupportedException($"Oracle has only ON DELETE CASCADE and SET NULL, and foreign key '{operation.Name}' needs more.");
+        var (onDelete, onUpdate) = (operation.OnDelete, operation.OnUpdate);
+        try
+        {
+            operation.OnUpdate = ReferentialAction.NoAction;
+            if (onDelete == ReferentialAction.Restrict) operation.OnDelete = ReferentialAction.NoAction;
+            base.ForeignKeyConstraint(operation, model, builder);
+        }
+        finally { (operation.OnDelete, operation.OnUpdate) = (onDelete, onUpdate); }
+    }
+
     protected override void Generate(EnsureSchemaOperation operation, IModel? model, MigrationCommandListBuilder builder)
     {
+        // A schema is a user there, and this one has no password
+        if (options.Oracle)
+        {
+            builder.Append("CREATE USER IF NOT EXISTS ").Append(Quote(operation.Name)).Append(" NO AUTHENTICATION");
+            End(builder);
+            return;
+        }
         builder.Append(options.MySql ? "CREATE DATABASE IF NOT EXISTS " : "CREATE SCHEMA IF NOT EXISTS ").Append(Quote(operation.Name));
         End(builder);
     }
@@ -140,6 +192,7 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
     protected override void Generate(DropSchemaOperation operation, IModel? model, MigrationCommandListBuilder builder)
     {
         if (options.MySql) builder.Append("DROP DATABASE ").Append(Quote(operation.Name));
+        else if (options.Oracle) builder.Append("DROP USER ").Append(Quote(operation.Name));
         else builder.Append("DROP SCHEMA ").Append(Quote(operation.Name)).Append(" RESTRICT");
         End(builder);
     }
@@ -152,7 +205,9 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
 
     protected override void Generate(DropIndexOperation operation, IModel? model, MigrationCommandListBuilder builder, bool terminate = true)
     {
-        builder.Append("DROP INDEX ").Append(Quote(operation.Name)).Append(" ON ").Append(Quote(operation.Table!, operation.Schema));
+        // An index of Oracle has a name of its own in the schema
+        if (options.Oracle) builder.Append("DROP INDEX ").Append(Quote(operation.Name, operation.Schema));
+        else builder.Append("DROP INDEX ").Append(Quote(operation.Name)).Append(" ON ").Append(Quote(operation.Table!, operation.Schema));
         if (terminate) End(builder);
     }
 
@@ -161,6 +216,12 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
         if (options.MySql)
         {
             builder.Append("ALTER TABLE ").Append(Quote(operation.Table!, operation.Schema)).Append(" RENAME INDEX ").Append(Quote(operation.Name)).Append(" TO ").Append(Quote(operation.NewName));
+            End(builder);
+            return;
+        }
+        if (options.Oracle)
+        {
+            builder.Append("ALTER INDEX ").Append(Quote(operation.Name, operation.Schema)).Append(" RENAME TO ").Append(Quote(operation.NewName));
             End(builder);
             return;
         }
@@ -185,7 +246,23 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
     protected override void Generate(CreateSequenceOperation operation, IModel? model, MigrationCommandListBuilder builder)
     {
         if (options.MySql) throw NoSequences(operation.Name);
+        if (options.Oracle)
+        {
+            builder.Append("CREATE SEQUENCE ").Append(Quote(operation.Name, operation.Schema)).Append(FormattableString.Invariant($" START WITH {operation.StartValue}"));
+            SequenceOptions(operation, model, builder);
+            End(builder);
+            return;
+        }
         base.Generate(operation, model, builder);
+    }
+
+    protected override void SequenceOptions(string? schema, string name, SequenceOperation operation, IModel? model, MigrationCommandListBuilder builder, bool forAlter)
+    {
+        if (!options.Oracle) { base.SequenceOptions(schema, name, operation, model, builder, forAlter); return; }
+        builder.Append(FormattableString.Invariant($" INCREMENT BY {operation.IncrementBy}"))
+            .Append(operation.MinValue is { } min ? FormattableString.Invariant($" MINVALUE {min}") : " NOMINVALUE")
+            .Append(operation.MaxValue is { } max ? FormattableString.Invariant($" MAXVALUE {max}") : " NOMAXVALUE")
+            .Append(operation.IsCyclic ? " CYCLE" : " NOCYCLE");
     }
 
     private static NotSupportedException NoSequences(string name) => new($"MySQL has no sequences, and the model has '{name}'. Use columns that count up, or an own table for the numbers.");
@@ -209,10 +286,18 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
         // Without a schema, the model means the one of the connection
         if (newSchema != schema)
         {
+            if (options.Oracle) throw new NotSupportedException($"Oracle cannot move '{name}' to another schema.");
             builder.Append($"ALTER {kind} ").Append(Quote(name, schema)).Append(" SET SCHEMA ").Append(newSchema == null ? "CURRENT_SCHEMA" : Quote(newSchema));
             End(builder);
         }
         if (newName == null || newName == name) return;
+        if (options.Oracle && kind == "SEQUENCE")
+        {
+            if (schema != null) throw new NotSupportedException($"Oracle renames only sequences of the own schema, and '{name}' is in '{schema}'.");
+            builder.Append("RENAME ").Append(Quote(name)).Append(" TO ").Append(Quote(newName));
+            End(builder);
+            return;
+        }
         builder.Append($"ALTER {kind} ").Append(Quote(name, newSchema)).Append(" RENAME TO ").Append(Quote(newName));
         End(builder);
     }
@@ -220,7 +305,7 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
     protected override void Generate(RestartSequenceOperation operation, IModel? model, MigrationCommandListBuilder builder)
     {
         builder.Append("ALTER SEQUENCE ").Append(Quote(operation.Name, operation.Schema)).Append(" RESTART");
-        if (operation.StartValue is { } start) builder.Append(" WITH ").Append(start.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (operation.StartValue is { } start) builder.Append(options.Oracle ? " START WITH " : " WITH ").Append(start.ToString(System.Globalization.CultureInfo.InvariantCulture));
         End(builder);
     }
 }

@@ -26,7 +26,7 @@ public class DnpNorthwindContext(DbContextOptions options) : NorthwindRelational
     {
         base.OnModelCreating(model);
         foreach (var type in model.Model.GetEntityTypes())
-            if (type.GetSqlQuery() is { } sql) type.SetSqlQuery(sql.Replace('[', '"').Replace(']', '"'));
+            if (type.GetSqlQuery() is { } sql) type.SetSqlQuery((DnpTestStore.Oracle ? sql.Replace(" AS ", " ") : sql).Replace('[', '"').Replace(']', '"'));
     }
 
     /// <summary>What the model leaves out, and some tests use in SQL.</summary>
@@ -167,6 +167,13 @@ public partial class ComplexNavigationsCollectionsSplitTests(ComplexNavigationsF
 public class BasicTypesFixture : BasicTypesQueryFixtureBase
 {
     protected override ITestStoreFactory TestStoreFactory => DnpTestStoreFactory.Instance;
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder, DbContext context)
+    {
+        base.OnModelCreating(modelBuilder, context);
+        // An empty string is NULL there
+        if (DnpTestStore.Oracle) modelBuilder.Entity<Microsoft.EntityFrameworkCore.TestModels.BasicTypesModel.BasicTypesEntity>().Property(e => e.String).IsRequired(false);
+    }
 }
 
 public partial class ByteArrayTranslationsTests(BasicTypesFixture fixture) : ByteArrayTranslationsTestBase<BasicTypesFixture>(fixture);
@@ -215,7 +222,7 @@ public partial class UpdatesTests(UpdatesTests.UpdatesFixture fixture) : Updates
         protected override void OnModelCreating(ModelBuilder model, DbContext context)
         {
             base.OnModelCreating(model, context);
-            model.Entity<ProductBase>().Property(p => p.Id).HasDefaultValueSql(DnpTestStore.MySql ? "UUID()" : "RANDOM_UUID()");
+            model.Entity<ProductBase>().Property(p => p.Id).HasDefaultValueSql(DnpTestStore.MySql ? "UUID()" : DnpTestStore.Oracle ? "SYS_GUID()" : "RANDOM_UUID()");
         }
 
         protected override ITestStoreFactory TestStoreFactory => DnpTestStoreFactory.Instance;

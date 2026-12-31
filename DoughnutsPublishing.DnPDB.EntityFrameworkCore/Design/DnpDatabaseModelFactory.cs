@@ -36,10 +36,11 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
     private DatabaseModel Read(DbConnection connection, DatabaseModelFactoryOptions options)
     {
         var mySql = connection is DnpDbConnection { Dialect: DnpDialect.MySql };
+        var oracle = connection is DnpDbConnection { Dialect: DnpDialect.Oracle };
         // Types are looked up afterwards
-        singleton.Dialect = mySql ? DnpDialect.MySql : DnpDialect.Iso;
+        singleton.Dialect = mySql ? DnpDialect.MySql : oracle ? DnpDialect.Oracle : DnpDialect.Iso;
         // Without a schema, EF means that of the connection
-        var normal = Query(connection, mySql ? "SELECT DATABASE()" : "VALUES (CURRENT_SCHEMA)").Single().Text(0);
+        var normal = Query(connection, mySql ? "SELECT DATABASE()" : oracle ? "SELECT CURRENT_SCHEMA FROM DUAL" : "VALUES (CURRENT_SCHEMA)").Single().Text(0);
         var model = new DatabaseModel { DatabaseName = connection.Database };
         var tables = new Dictionary<(string Schema, string Name), DatabaseTable>();
         var wanted = new Filter(options);
@@ -141,10 +142,10 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
             table.ForeignKeys.Add(key);
         }
 
-        foreach (var r in mySql ? [] : Query(connection, "SELECT SEQUENCE_SCHEMA, SEQUENCE_NAME, DATA_TYPE, START_VALUE, MINIMUM_VALUE, MAXIMUM_VALUE, INCREMENT, CYCLE_OPTION FROM INFORMATION_SCHEMA.SEQUENCES ORDER BY 1, 2"))
+        foreach (var r in mySql ? [] : Query(connection, $"SELECT SEQUENCE_SCHEMA, SEQUENCE_NAME, DATA_TYPE, START_VALUE, MINIMUM_VALUE, MAXIMUM_VALUE, {(oracle ? "\"INCREMENT\"" : "INCREMENT")}, CYCLE_OPTION FROM INFORMATION_SCHEMA.SEQUENCES ORDER BY 1, 2"))
         {
             if (!wanted.HasSchema(r.Text(0))) continue;
-            var (type, start, min, max, step) = (r.Text(2), r.Number(3), r.Number(4), r.Number(5), r.Number(6));
+            var (type, start, min, max, step) = (oracle ? "NUMBER(19)" : r.Text(2), r.Number(3), r.Number(4), r.Number(5), r.Number(6));
             // What a sequence has without saying so need not be in the model
             var (lowest, highest) = type switch { "SMALLINT" => (short.MinValue, short.MaxValue), "INTEGER" => (int.MinValue, int.MaxValue), _ => (long.MinValue, long.MaxValue) };
             model.Sequences.Add(new DatabaseSequence
@@ -200,8 +201,12 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
             case "SMALLINT": return short.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var i16) ? i16 : null;
             case "INTEGER" or "INT": return int.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var i32) ? i32 : null;
             case "BIGINT": return long.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var i64) ? i64 : null;
-            case "NUMERIC" or "DECIMAL": return decimal.TryParse(sql, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, c, out var d) ? d : null;
-            case "VARCHAR" or "CLOB":
+            case "NUMBER" when type is "NUMBER(1)": return sql.Trim() switch { "1" => true, "0" => false, _ => null };
+            case "NUMBER" when type.EndsWith(')') && !type.Contains(',') && int.TryParse(type.AsSpan(7, type.Length - 8), out var digits) && digits <= 19:
+                if (!long.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var whole)) return null;
+                return digits <= 4 ? whole is >= 0 and <= 255 ? (byte)whole : null : digits == 5 ? whole is >= short.MinValue and <= short.MaxValue ? (short)whole : null : digits <= 10 ? whole is >= int.MinValue and <= int.MaxValue ? (int)whole : null : whole;
+            case "NUMBER" or "NUMERIC" or "DECIMAL": return decimal.TryParse(sql, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, c, out var d) ? d : null;
+            case "VARCHAR" or "CLOB" or "VARCHAR2" or "NVARCHAR2":
                 if (sql.Length < 2 || sql[0] != '\'' || sql[^1] != '\'') return null;
                 var text = sql[1..^1];
                 // A lone quote means that it is more than one literal
@@ -246,7 +251,8 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
     {
         public string Text(int i) => (string)values[i];
         public string? Maybe(int i) => values[i] as string;
-        public long Number(int i) => (long)values[i];
+        // Oracle's numbers can go beyond those of .NET
+        public long Number(int i) => values[i] is long n ? n : (long)Math.Clamp(Convert.ToDecimal(values[i], CultureInfo.InvariantCulture), long.MinValue, long.MaxValue);
     }
 
     private static List<Row> Query(DbConnection connection, string sql)

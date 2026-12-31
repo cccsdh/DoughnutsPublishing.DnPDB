@@ -37,13 +37,17 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
     protected override string GetOperator(SqlBinaryExpression binary) =>
         binary.OperatorType == ExpressionType.Add && binary.Type == typeof(string) ? " || " : base.GetOperator(binary);
 
-    private readonly bool _mySql = options.MySql;
+    private readonly bool _mySql = options.MySql, _oracle = options.Oracle;
 
+    // Oracle has no AS before the alias of a table
+    protected override string AliasSeparator => _oracle ? " " : base.AliasSeparator;
+
+    private static bool IsEmpty(SqlExpression e) => e is SqlConstantExpression { Value: "" };
     private static bool IsBool(Type type) => (Nullable.GetUnderlyingType(type) ?? type) == typeof(bool);
 
     protected override Expression VisitSqlFunction(SqlFunctionExpression function)
     {
-        var name = _mySql ? MySqlForms.Of(function) : function.Name;
+        var name = _mySql ? MySqlForms.Of(function) : _oracle ? OracleForms.Of(function) : function.Name;
         if (!name.StartsWith(Form.Mark)) return base.VisitSqlFunction(name == function.Name ? function : new SqlFunctionExpression(name, function.Arguments ?? [], function.IsNullable, function.ArgumentsPropagateNullability ?? [], function.Type, function.TypeMapping));
         var form = name.AsSpan(1);
         while (form.IndexOf('{') is >= 0 and var i)
@@ -64,6 +68,38 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
     {
         var isBool = IsBool(binary.Type);
         if (_mySql && !isBool && MySqlBinary(binary)) return binary;
+        // An empty string is NULL there, which equals nothing
+        if (_oracle && binary.OperatorType is ExpressionType.Equal or ExpressionType.NotEqual && (IsEmpty(binary.Left) || IsEmpty(binary.Right)))
+        {
+            Sql.Append("(");
+            Visit(IsEmpty(binary.Right) ? binary.Left : binary.Right);
+            Sql.Append(binary.OperatorType == ExpressionType.Equal ? ") IS NULL" : ") IS NOT NULL");
+            return binary;
+        }
+        // A quotient has decimals there
+        if (_oracle && binary.OperatorType == ExpressionType.Divide && IsWhole(Nullable.GetUnderlyingType(binary.Type) ?? binary.Type))
+        {
+            Sql.Append("TRUNC((");
+            Visit(binary.Left);
+            Sql.Append(") / (");
+            Visit(binary.Right);
+            Sql.Append("))");
+            return binary;
+        }
+        // Of the operators on bits it has only AND
+        if (_oracle && !isBool && binary.OperatorType is ExpressionType.Or or ExpressionType.ExclusiveOr)
+        {
+            Sql.Append("((");
+            Visit(binary.Left);
+            Sql.Append(") + (");
+            Visit(binary.Right);
+            Sql.Append(binary.OperatorType == ExpressionType.Or ? ") - BITAND(" : ") - 2 * BITAND(");
+            Visit(binary.Left);
+            Sql.Append(", ");
+            Visit(binary.Right);
+            Sql.Append("))");
+            return binary;
+        }
         switch (binary.OperatorType)
         {
             case ExpressionType.Modulo: return Call("MOD");
@@ -159,13 +195,25 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
         }
     }
 
-    protected override Expression VisitSqlFragment(SqlFragmentExpression fragment) => base.VisitSqlFragment(_mySql ? new SqlFragmentExpression(MySqlForms.Of(fragment)) : fragment);
+    protected override Expression VisitSqlFragment(SqlFragmentExpression fragment) => base.VisitSqlFragment(_mySql ? new SqlFragmentExpression(MySqlForms.Of(fragment)) : _oracle ? new SqlFragmentExpression(OracleForms.Of(fragment)) : fragment);
 
     protected override Expression VisitSqlUnary(SqlUnaryExpression unary)
     {
         if (_mySql && MySqlUnary(unary)) return unary;
+        var from = Nullable.GetUnderlyingType(unary.Operand.Type) ?? unary.Operand.Type;
         switch (unary.OperatorType)
         {
+            // CAST rounds there, which one in C# does not
+            case ExpressionType.Convert when _oracle && unary.TypeMapping != null && IsWhole(Nullable.GetUnderlyingType(unary.Type) ?? unary.Type) && (from == typeof(decimal) || from == typeof(double) || from == typeof(float)):
+                Sql.Append("CAST(TRUNC(");
+                Visit(unary.Operand);
+                Sql.Append(") AS ").Append(Target(unary)).Append(")");
+                return unary;
+            case ExpressionType.Not or ExpressionType.OnesComplement when _oracle && !IsBool(unary.Type):
+                Sql.Append("(-1 - (");
+                Visit(unary.Operand);
+                Sql.Append("))");
+                return unary;
             case ExpressionType.Not or ExpressionType.OnesComplement when !IsBool(unary.Type):
                 Sql.Append("BITNOT(");
                 Visit(unary.Operand);
@@ -183,11 +231,29 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
                 Visit(unary.Operand);
                 Sql.Append(" AS ").Append(Target(unary)).Append(")");
                 return unary;
+            // The first three groups of a Guid have their bytes the other way round
+            case ExpressionType.Convert when _oracle && from == typeof(Guid) && unary.Type == typeof(string):
+                Sql.Append("LOWER(");
+                foreach (var (i, at) in new[] { 7, 5, 3, 1, 0, 11, 9, 0, 15, 13, 0, 17, 19, 0, 21 }.Index())
+                {
+                    if (i > 0) Sql.Append(" || ");
+                    if (at == 0) { Sql.Append("'-'"); continue; }
+                    Sql.Append("SUBSTR(RAWTOHEX(");
+                    Visit(unary.Operand);
+                    Sql.Append($"), {at}, {(at == 21 ? 12 : 2)})");
+                }
+                Sql.Append(")");
+                return unary;
+            case ExpressionType.Convert when _oracle && unary.TypeMapping != null && !IsBool(unary.Type):
+                Sql.Append("CAST(");
+                Visit(unary.Operand);
+                Sql.Append(" AS ").Append(Target(unary)).Append(")");
+                return unary;
             default: return base.VisitSqlUnary(unary);
         }
     }
 
-    private static string Target(SqlExpression e) => e.TypeMapping!.ClrType == typeof(decimal) ? "DECFLOAT" : e.TypeMapping.StoreType;
+    private string Target(SqlExpression e) => _oracle ? OracleTypes.InCast(e.TypeMapping!) : e.TypeMapping!.ClrType == typeof(decimal) ? "DECFLOAT" : e.TypeMapping.StoreType;
 
     protected override Expression VisitProjection(ProjectionExpression projection)
     {
@@ -198,6 +264,14 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
         Sql.Append(" AS ").Append(_mySql ? MySqlTypes.InCast(parameter.TypeMapping!) : Target(parameter)).Append(")");
         if (projection.Alias.Length > 0) Sql.Append(AliasSeparator).Append(Dependencies.SqlGenerationHelper.DelimitIdentifier(projection.Alias));
         return projection;
+    }
+
+    // As .NET has it, NULL comes before all else. In Oracle it is last
+    protected override Expression VisitOrdering(OrderingExpression ordering)
+    {
+        var made = base.VisitOrdering(ordering);
+        if (_oracle && ordering.Expression is not (ColumnExpression { IsNullable: false } or SqlConstantExpression or SqlParameterExpression)) Sql.Append(ordering.IsAscending ? " NULLS FIRST" : " NULLS LAST");
+        return made;
     }
 
     protected override Expression VisitCrossApply(CrossApplyExpression apply)
@@ -271,9 +345,9 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
             Sql.AppendLine();
             Visit(select.Update(select.Tables, select.Predicate, select.GroupBy, select.Having, projections, select.Orderings, select.Offset, select.Limit));
         }
-        Sql.AppendLine().Append(") AS ").Append(Quote("rows")).Append(") AS ").Append(Quote("new")).AppendLine().Append("ON ")
+        Sql.AppendLine().Append(")").Append(AliasSeparator).Append(Quote("rows")).Append(")").Append(AliasSeparator).Append(Quote("new")).AppendLine().Append(_oracle ? "ON (" : "ON ")
             .Append(string.Join(" AND ", keys.Select((k, i) => $"{Quote(update.Table.Alias!)}.{Quote(k.Name)} = {Quote("new")}.{Quote("k" + i)}")))
-            .AppendLine().Append("WHEN MATCHED THEN UPDATE SET ")
+            .Append(_oracle ? ")" : "").AppendLine().Append("WHEN MATCHED THEN UPDATE SET ")
             .Append(string.Join(", ", update.ColumnValueSetters.Select((s, i) => $"{Quote(s.Column.Name)} = {Quote("new")}.{Quote("v" + i)}")));
         return update;
     }

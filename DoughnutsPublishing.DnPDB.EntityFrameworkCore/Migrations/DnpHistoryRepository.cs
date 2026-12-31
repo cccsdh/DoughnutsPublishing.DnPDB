@@ -7,7 +7,7 @@ namespace DoughnutsPublishing.DnPDB.EntityFrameworkCore.Migrations;
 /// <summary>The table of applied migrations, and the lock that lets one migrator work at a time.</summary>
 public sealed class DnpHistoryRepository(HistoryRepositoryDependencies dependencies, DnpSingletonOptions options) : HistoryRepository(dependencies)
 {
-    protected override string ExistsSql => $"""
+    protected override string ExistsSql => options.Oracle ? $"SELECT COUNT(*) FROM ALL_TABLES WHERE TABLE_NAME = {Literal(TableName)} AND OWNER = {(TableSchema == null ? "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" : Literal(TableSchema))}" : $"""
         SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = {Literal(TableName)} AND TABLE_SCHEMA = {(TableSchema == null ? (options.MySql ? "DATABASE()" : "CURRENT_SCHEMA") : Literal(TableSchema))}
         """;
 

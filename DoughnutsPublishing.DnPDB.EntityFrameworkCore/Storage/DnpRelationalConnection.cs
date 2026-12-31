@@ -24,8 +24,10 @@ public sealed class DnpRelationalConnection(RelationalConnectionDependencies dep
     // The SQL is written before anything is opened
     private void Check()
     {
-        if (((DnpDbConnection)DbConnection).Dialect == DnpDialect.MySql == options.MySql) return;
+        var (has, writes) = (DnpSingletonOptions.Written(((DnpDbConnection)DbConnection).Dialect ?? DnpDialect.Iso), DnpSingletonOptions.Written(options.Dialect));
+        if (has == writes) return;
         DbConnection.Close();
-        throw new InvalidOperationException(options.MySql ? "The connection string says Dialect=MYSQL, but the database has another dialect." : "The database has the dialect of MySQL, for which EF Core writes other SQL. Add Dialect=MYSQL to the connection string.");
+        throw new InvalidOperationException(writes != DnpDialect.Iso ? $"The connection string says Dialect={writes.ToString().ToUpperInvariant()}, but the database has another dialect."
+            : $"The database has the dialect of {(has == DnpDialect.MySql ? "MySQL" : "Oracle")}, for which EF Core writes other SQL. Add Dialect={has.ToString().ToUpperInvariant()} to the connection string.");
     }
 }

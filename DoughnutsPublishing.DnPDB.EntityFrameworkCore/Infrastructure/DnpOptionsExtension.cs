@@ -21,10 +21,10 @@ public sealed class DnpOptionsExtension : RelationalOptionsExtension
     private sealed class ExtensionInfo(IDbContextOptionsExtension extension) : RelationalExtensionInfo(extension)
     {
         public override bool IsDatabaseProvider => true;
-        // Services know whether they write for MySQL
-        private bool MySql => ((DnpOptionsExtension)Extension).Dialect == DnpDialect.MySql;
-        public override int GetServiceProviderHashCode() => HashCode.Combine(base.GetServiceProviderHashCode(), MySql);
-        public override bool ShouldUseSameServiceProvider(DbContextOptionsExtensionInfo other) => other is ExtensionInfo e && e.MySql == MySql && base.ShouldUseSameServiceProvider(other);
+        // Services know what they write for
+        private DnpDialect Written => DnpSingletonOptions.Written(((DnpOptionsExtension)Extension).Dialect);
+        public override int GetServiceProviderHashCode() => HashCode.Combine(base.GetServiceProviderHashCode(), Written);
+        public override bool ShouldUseSameServiceProvider(DbContextOptionsExtensionInfo other) => other is ExtensionInfo e && e.Written == Written && base.ShouldUseSameServiceProvider(other);
         public override void PopulateDebugInfo(IDictionary<string, string> debugInfo) => debugInfo["DnPDB"] = "1";
     }
 }

@@ -16,6 +16,13 @@ public sealed class DnpUpdateSqlGenerator(UpdateSqlGeneratorDependencies depende
         var writes = command.ColumnModifications.Where(c => c.IsWrite).ToList();
         var reads = command.ColumnModifications.Where(c => c.IsRead).ToList();
         if (reads.Count > 0) AppendSelect(sql, reads, "FINAL");
+        // Nor has Oracle, where one column gets its default by name
+        if (writes.Count == 0 && options.Oracle && command.ColumnModifications is [var any, ..])
+        {
+            AppendInsertCommandHeader(sql, command.TableName, command.Schema, [any]);
+            sql.Append(" VALUES (DEFAULT)");
+            return End(sql, reads.Count > 0 ? ResultSetMapping.LastInResultSet : ResultSetMapping.NoResults);
+        }
         AppendInsertCommandHeader(sql, command.TableName, command.Schema, writes);
         // MySQL has no DEFAULT VALUES
         if (writes.Count == 0 && options.MySql) sql.Append(" () VALUES ()");
@@ -48,8 +55,15 @@ public sealed class DnpUpdateSqlGenerator(UpdateSqlGeneratorDependencies depende
 
     public override void AppendNextSequenceValueOperation(StringBuilder sql, string name, string? schema)
     {
+        if (options.Oracle) { sql.Append("SELECT "); AppendObtainNextSequenceValueOperation(sql, name, schema); sql.Append(" FROM DUAL"); return; }
         sql.Append("VALUES ");
         AppendObtainNextSequenceValueOperation(sql, name, schema);
+    }
+
+    public override void AppendObtainNextSequenceValueOperation(StringBuilder sql, string name, string? schema)
+    {
+        if (options.Oracle) { SqlGenerationHelper.DelimitIdentifier(sql, name, schema); sql.Append(".NEXTVAL"); }
+        else base.AppendObtainNextSequenceValueOperation(sql, name, schema);
     }
 
     // Without columns to read, the number of changed rows

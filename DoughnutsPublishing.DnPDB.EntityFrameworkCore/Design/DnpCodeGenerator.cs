@@ -14,8 +14,8 @@ public sealed class DnpCodeGenerator(ProviderCodeGeneratorDependencies dependenc
 
     public override MethodCallCodeFragment GenerateUseProvider(string connectionString, MethodCallCodeFragment? providerOptions)
     {
-        // A context for MySQL must say so
-        if (singleton.MySql && new DnpDbConnectionStringBuilder(connectionString).Dialect == null) connectionString = connectionString.TrimEnd(';') + ";Dialect=MYSQL";
+        // A context for one of these must say so
+        if ((singleton.MySql || singleton.Oracle) && new DnpDbConnectionStringBuilder(connectionString).Dialect == null) connectionString = connectionString.TrimEnd(';') + $";Dialect={singleton.Dialect.ToString().ToUpperInvariant()}";
         return new(Use, providerOptions == null ? [connectionString] : [connectionString, new NestedClosureCodeFragment("x", providerOptions)]);
     }
 }

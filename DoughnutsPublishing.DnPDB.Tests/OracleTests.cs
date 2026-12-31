@@ -37,6 +37,21 @@ public class OracleTests
     }
 
     [TestMethod]
+    public void Parameters_OfTypesThatOracleHasNot_BecomeOthers()
+    {
+        using var db = Open(Memory);
+        db.Execute("CREATE TABLE T(ID NUMBER(9), D DATE, TS TIMESTAMP, I INTERVAL DAY TO SECOND, R RAW(16))");
+        var id = Guid.NewGuid();
+        One(db, "INSERT INTO T VALUES (1, :d, :ts, :i, :r)", ("d", new DateOnly(2024, 1, 31)), ("ts", new DateTime(2024, 1, 31, 5, 0, 0)), ("i", new TimeOnly(5, 6, 7)), ("r", id));
+        One(db, "INSERT INTO T VALUES (2, :d, NULL, NULL, NULL)", ("d", new DateOnly(2024, 2, 1)));
+        Assert.AreEqual(1m, One(db, "SELECT SUM(ID) FROM T WHERE D = :d", ("d", new DateOnly(2024, 1, 31))));
+        Assert.AreEqual(1m, One(db, "SELECT SUM(ID) FROM T WHERE TRUNC(TS) = :d AND TS > :d", ("d", new DateOnly(2024, 1, 31))));
+        Assert.AreEqual(2m, One(db, "SELECT SUM(ID) FROM T WHERE D > :d", ("d", new DateOnly(2024, 1, 31))));
+        Assert.AreEqual(1m, One(db, "SELECT SUM(ID) FROM T WHERE I = :t AND R = :r", ("t", new TimeOnly(5, 6, 7)), ("r", id)));
+        Assert.AreEqual(id, new Guid((byte[])One(db, "SELECT R FROM T WHERE ID = 1")!));
+    }
+
+    [TestMethod]
     public void Types_AreThoseOfDotNet()
     {
         using var db = Open(Memory);

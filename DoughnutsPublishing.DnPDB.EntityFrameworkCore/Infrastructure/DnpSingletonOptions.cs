@@ -9,12 +9,16 @@ public sealed class DnpSingletonOptions : ISingletonOptions
 
     /// <summary>MySQL is the one dialect that ISO SQL does not fit into: there "a" is a string, and || means OR.</summary>
     internal bool MySql => Dialect == DnpDialect.MySql;
+    /// <summary>Oracle has types of its own, and '' is NULL.</summary>
+    internal bool Oracle => Dialect == DnpDialect.Oracle;
+    /// <summary>The dialects that get SQL of their own; all others count as ISO.</summary>
+    internal static DnpDialect Written(DnpDialect dialect) => dialect is DnpDialect.MySql or DnpDialect.Oracle ? dialect : DnpDialect.Iso;
 
     public void Initialize(IDbContextOptions options) => Dialect = DialectOf(options);
 
     public void Validate(IDbContextOptions options)
     {
-        if (DialectOf(options) == DnpDialect.MySql != MySql) throw new InvalidOperationException("One internal service provider cannot serve databases with the dialect of MySQL and others.");
+        if (Written(DialectOf(options)) != Written(Dialect)) throw new InvalidOperationException("One internal service provider cannot serve databases with the dialect of MySQL or Oracle and others.");
     }
 
     private static DnpDialect DialectOf(IDbContextOptions options) => options.FindExtension<DnpOptionsExtension>()?.Dialect ?? DnpDialect.Iso;

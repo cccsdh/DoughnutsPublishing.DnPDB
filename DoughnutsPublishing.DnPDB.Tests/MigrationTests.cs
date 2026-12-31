@@ -77,6 +77,7 @@ public class MigrationTests
     [DataRow("Dialect=SQLSERVER;Database=")]
     [DataRow("Dialect=POSTGRESQL;Database=")]
     [DataRow("Dialect=MYSQL;Database=")]
+    [DataRow("Dialect=ORACLE;Database=")]
     public async Task Migrate_UpDownAndUp(string kind)
     {
         var text = kind + (kind == "File=" ? Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".db") : Guid.NewGuid().ToString());
@@ -86,10 +87,12 @@ public class MigrationTests
         await migrator.MigrateAsync("First");
         // MySQL has backticks for names, and CONCAT
         string Sql(string text) => kind.Contains("MYSQL") ? text.Replace('"', '`') : text;
-        await db.Database.ExecuteSqlRawAsync(Sql("INSERT INTO \"People\"(\"Name\") VALUES ('Bob'), (NULL)"));
+        // In Oracle '' is NULL, so it is no default for a column that must have a value
+        var oracle = kind.Contains("ORACLE");
+        await db.Database.ExecuteSqlRawAsync(Sql($"INSERT INTO \"People\"(\"Name\") VALUES ('Bob'), ({(oracle ? "'Cid'" : "NULL")})"));
         db.Database.Migrate();
         Assert.AreEqual("", string.Join(',', db.Database.GetPendingMigrations()));
-        Assert.AreEqual("Ann|30,Bob|18,|18", string.Join(',', db.Database.SqlQueryRaw<string>(kind.Contains("MYSQL") ? "SELECT CONCAT(FullName, '|', Age) AS Value FROM People" : "SELECT \"FullName\" || '|' || CAST(\"Age\" AS VARCHAR(5)) AS \"Value\" FROM \"People\"").AsEnumerable().Order(StringComparer.Ordinal)));
+        Assert.AreEqual(oracle ? "Ann|30,Bob|18,Cid|18" : "Ann|30,Bob|18,|18", string.Join(',', db.Database.SqlQueryRaw<string>(kind.Contains("MYSQL") ? "SELECT CONCAT(FullName, '|', Age) AS Value FROM People" : "SELECT \"FullName\" || '|' || CAST(\"Age\" AS VARCHAR(5)) AS \"Value\" FROM \"People\"").AsEnumerable().Order(StringComparer.Ordinal)));
         await migrator.MigrateAsync("First");
         Assert.AreEqual(2, db.Database.SqlQueryRaw<long>(Sql("SELECT COUNT(\"Id\") AS \"Value\" FROM \"People\"")).Single());
         await migrator.MigrateAsync("0");
@@ -183,15 +186,18 @@ public class MigrationTests
         }
     ];
 
+    // Oracle has no schemas for the third
     [TestMethod]
-    public void EveryChange_GivesWhatCreatingWouldGive()
+    [DataRow("", 3)]
+    [DataRow(";Dialect=ORACLE", 2)]
+    public void EveryChange_GivesWhatCreatingWouldGive(string dialect, int shapes)
     {
-        for (var i = 0; i < Shapes.Length; i++)
+        for (var i = 0; i < shapes; i++)
         {
-            for (var j = 0; j < Shapes.Length; j++)
+            for (var j = 0; j < shapes; j++)
             {
-                using var fresh = new DnpDbConnection();
-                using var changed = new DnpDbConnection();
+                using var fresh = new DnpDbConnection("Database=:memory:" + dialect);
+                using var changed = new DnpDbConnection("Database=:memory:" + dialect);
                 fresh.Open();
                 changed.Open();
                 Change(fresh, null, Shapes[j]);
