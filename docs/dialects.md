@@ -8,6 +8,7 @@ A DnPDB database understands ISO SQL. With a dialect, it also understands the SQ
 | `DB2` | [IBM Db2](#db2) for Linux, UNIX and Windows (LUW) |
 | `SQLSERVER` | [Microsoft SQL Server](#sql-server) |
 | `POSTGRESQL` | [PostgreSQL](#postgresql) |
+| `MYSQL` | [MySQL](#mysql) |
 
 ```csharp
 using var db = new DnpDbConnection("Database=test;Dialect=DB2");
@@ -22,13 +23,13 @@ db.Execute("""
 - The dialect belongs to the database. The connection that creates it decides, and it stays so, also in a file. Other connections can leave `Dialect` out; naming a different one is an error.
 - In code: `new DnpDatabase("test", DnpDialect.Db2)`. `Clone()` keeps the dialect.
 - `Strict=true` allows only ISO SQL, so it does not go together with a dialect.
-- Entity Framework Core works with `UseDnPDB("...;Dialect=DB2")`. It sends ISO SQL; what you write yourself can be that of the dialect.
+- Entity Framework Core works with `UseDnPDB("...;Dialect=DB2")`. It sends ISO SQL, or [for MySQL](#entity-framework-core) that of MySQL; what you write yourself can be that of the dialect.
 
 ## What it is not
 
-- **Not a server of the other kind.** Your code opens a `DnpDbConnection`. IBM's driver, `SqlConnection` and `NpgsqlConnection` cannot connect to it.
+- **Not a server of the other kind.** Your code opens a `DnpDbConnection`. IBM's driver, `SqlConnection`, `NpgsqlConnection` and `MySqlConnection` cannot connect to it.
 - **Not a judge of what the other database accepts.** A dialect adds to ISO SQL. A statement that works here can still be an error there.
-- **Not the same errors.** Messages are DnPDB's own. With the dialect of PostgreSQL, `SqlState` is the same as there.
+- **Not the same errors.** Messages are DnPDB's own. With the dialects of PostgreSQL and MySQL, `SqlState` is the same as there.
 
 The scripts for each dialect were compared with the real database. [Below](#comparing-with-the-real-database) is how to repeat that.
 
@@ -294,6 +295,112 @@ Accepted without an effect: `COMMENT ON`, `GRANT`, `REVOKE`, `OWNER TO`, `LOCK`,
 - `SQLERRM` has DnPDB's text. `SQLSTATE` is the same.
 - ISO forms that PostgreSQL does not have are accepted, because the EF Core provider sends them.
 
+## MySQL
+
+```csharp
+using var db = new DnpDbConnection("Database=test;Dialect=MYSQL");
+db.Open();
+db.Execute("""
+    CREATE TABLE orders (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, code VARCHAR(20) NOT NULL UNIQUE, state ENUM('open', 'done') DEFAULT 'open', data JSON, due DATETIME, KEY (due)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    INSERT INTO orders (code, data, due) VALUES ('A1', '{"qty": 2}', NOW() + INTERVAL 1 MONTH) ON DUPLICATE KEY UPDATE data = VALUES(data);
+    SELECT id, data->>'$.qty' FROM `orders` WHERE code = 'a1' ORDER BY due DESC LIMIT 0, 10
+    """);
+```
+
+The scripts in `DoughnutsPublishing.DnPDB.Tests/Sql/mysql` were compared with MySQL 9.7. MariaDB is a different database, and not the aim.
+
+### Queries and changes
+
+- `` `name` ``, `"text"`, `#` comments, `LIMIT m, n`, `<=>`, `DIV`, `XOR`, `REGEXP`, `STRAIGHT_JOIN`, `WITH ROLLUP`, aliases in `GROUP BY` and `HAVING`, and `JSON_TABLE`
+- `INSERT IGNORE`, `INSERT ... SET`, `ON DUPLICATE KEY UPDATE`, `REPLACE`, and `UPDATE` and `DELETE` with joins, `ORDER BY` and `LIMIT`
+- `@x` and `?` are parameters. Without a parameter of that name, `@x` is a variable of the session, as in `SELECT @x := 1`
+- `PREPARE`, `EXECUTE ... USING` and `DEALLOCATE PREPARE`
+- `GET_LOCK` and `RELEASE_LOCK` lock between sessions. `FOR UPDATE`, `SKIP LOCKED` and hints have no effect
+
+### Functions and types
+
+| | |
+|---|---|
+| Strings | `CONCAT`, `CONCAT_WS`, `GROUP_CONCAT`, `SUBSTRING_INDEX`, `FIND_IN_SET`, `FIELD`, `ELT`, `FORMAT`, `LPAD`, `REGEXP_REPLACE`, `HEX`, `TO_BASE64`, `MD5`, `SHA2` and the like |
+| Dates | `NOW`, `DATE_ADD`, `+ INTERVAL 1 DAY`, `DATEDIFF`, `TIMESTAMPDIFF`, `DATE_FORMAT`, `STR_TO_DATE`, `LAST_DAY`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME`, `CONVERT_TZ` and the like |
+| JSON | `->`, `->>`, `JSON_EXTRACT`, `JSON_SET`, `JSON_CONTAINS`, `JSON_OBJECT`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`, `MEMBER OF` and the like |
+| Others | `IF`, `IFNULL`, `UUID`, `INET_ATON`, `LAST_INSERT_ID`, `ROW_COUNT`, `FOUND_ROWS`, `DATABASE` |
+| Types | All numbers, also `UNSIGNED`; `BIT`, `YEAR`, `ENUM`, `SET`, `JSON`, `DATETIME`, `TIMESTAMP`, `TIME` beyond 24 hours, and the sizes of `TEXT` and `BLOB` |
+
+.NET gets the same types as from MySqlConnector, except that `DATE` is a `DateOnly` and `CHAR(36)` a string. `TINYINT(1)` is a `bool`, `BIGINT UNSIGNED` a `ulong` and `TIME` a `TimeSpan`.
+
+### Procedures, functions and triggers
+
+- `CREATE PROCEDURE`, `FUNCTION` and `TRIGGER`, with `BEGIN`, `DECLARE`, `IF`, `CASE`, `WHILE`, `REPEAT`, `LOOP`, `LEAVE`, `ITERATE` and cursors
+- Handlers for numbers, states, named conditions, `NOT FOUND`, `SQLWARNING` and `SQLEXCEPTION`; `SIGNAL`, `RESIGNAL` and `GET DIAGNOSTICS`
+- Triggers fire for each row, in the order of `FOLLOWS` and `PRECEDES`. What foreign keys do fires none, as in MySQL
+- A program keeps the `sql_mode` that it was made with
+
+`CommandType.StoredProcedure` calls a procedure. Parameters go by their names, and those with `Output` or `InputOutput` get their values once all results are read. A function gives its value to a parameter with `ReturnValue`.
+
+```csharp
+using var c = db.CreateCommand();
+(c.CommandText, c.CommandType) = ("add_order", CommandType.StoredProcedure);
+c.Parameters.Add(new DnpDbParameter("customer", 7));
+var id = new DnpDbParameter("id", null) { Direction = ParameterDirection.Output };
+c.Parameters.Add(id);
+using (var r = c.ExecuteReader())
+    do while (r.Read()) { /* the rows of each SELECT in the procedure */ } while (r.NextResult());
+```
+
+### Behaviour
+
+| | ISO databases | MySQL databases |
+|---|---|---|
+| `"text"` | A name | A string, unless `sql_mode` has `ANSI_QUOTES` |
+| <code>a &#124;&#124; b</code> | Joins strings | Means `OR`, unless `sql_mode` has `PIPES_AS_CONCAT` |
+| Names | Upper case without quotes | Kept as written, and found in any case |
+| Schemas | `PUBLIC` | A schema is a database: `CREATE DATABASE`, `USE`, `shop.orders` |
+| `'a' = 'A'` | False | True, and so is `'a' = 'á'`. Columns can have another collation, such as `utf8mb4_bin` |
+| `'abc' = 0`, `'5' + 1` | Errors | True, and `6` |
+| `1 = 1` | A `BOOLEAN` | The number `1` |
+| `1/3`, `1/0` | An integer, and an error | `0.3333`, and `NULL` in a query |
+| `UPDATE t SET a = a + 1, b = a` | `b` gets the old `a` | `b` gets the new `a` |
+| `0` or `NULL` in an `AUTO_INCREMENT` column | | Takes the next number |
+| `CREATE TABLE` and the like in a transaction | Part of it | Commit it |
+| A value that does not fit | An error | An error, or cut to fit if `sql_mode` is not strict |
+
+A change of `sql_mode` that affects how text is read counts from the next command on, not within the same command text.
+
+`DnpDbException.Number` is MySQL's number, such as 1062 for a duplicate key, and `SqlState` is MySQL's too. Rare errors have 1105 and `HY000`.
+
+### Schema scripts
+
+Scripts from `mysqldump` run, with their data, triggers and routines. `/*!40101 ... */` counts as SQL, and `DELIMITER` works in any script. Dump binary columns with `--hex-blob`.
+
+- `AUTO_INCREMENT`, `KEY` in a table, indexes on expressions and on `name(10)`, generated columns, `ON UPDATE CURRENT_TIMESTAMP`, `CREATE TABLE ... LIKE` and `AS`, `ALTER TABLE` with `MODIFY`, `CHANGE`, `FIRST` and `AFTER`, `RENAME TABLE`, and temporary tables
+- `SHOW` for tables, columns, indexes, databases, variables, warnings, triggers, procedures, functions and their `CREATE` statements; `DESCRIBE`; and `information_schema` with MySQL's columns
+
+Accepted without an effect: `ENGINE`, partitions, `LOCK TABLES`, `GRANT`, `REVOKE`, users and roles, `ANALYZE TABLE`, `FLUSH` and most settings.
+
+### Entity Framework Core
+
+`UseDnPDB("...;Dialect=MYSQL")` writes backticks and `CONCAT` for this dialect. It has to know the dialect before it connects, so **`Dialect=MYSQL` must be in the connection string**, also for a file that has the dialect already.
+
+- MySQL has no sequences, and migrations commit as they go.
+- `string.Join` over a group needs a constant separator, and its result ends at `group_concat_max_len`.
+- Times keep 6 decimals, and a `DateTimeOffset` no offset.
+- The SQL can contain `DNPDB_DIFFERENCE`, `DNPDB_SPAN`, `DNPDB_SECONDS`, `DNPDB_CLOCK` and `DNPDB_ROUND`, which exist only here.
+
+### Differences from MySQL that remain
+
+- **Not supported:** full-text search (`FULLTEXT` indexes are accepted), spatial types, `VECTOR`, events, `LOAD DATA`, `INTO OUTFILE`, `HANDLER`, XA transactions, functions in C, programs in JavaScript, JSON duality views, tables of `mysql` and `performance_schema`, `JSON_SCHEMA_VALID`, `JSON_STORAGE_SIZE` and `COERCIBILITY`.
+- `DECIMAL` holds 28 digits. There are no dates such as `0000-00-00`.
+- Names of tables and their aliases are found in any case. MySQL on Linux is strict about them.
+- There are no warnings, so a `SQLWARNING` handler only sees what `SIGNAL` raises.
+- Functions work without `DETERMINISTIC` or `READS SQL DATA`. A MySQL server with a binary log can refuse them.
+- `SQL SECURITY` is kept, but there are no rights to check. The definer is always `root`.
+- `MD5` and `SHA1` work, though MySQL 9.7 has dropped them.
+- Foreign keys are always checked. MySQL misses some, when an index has more columns than the key.
+- Changes with joins can fire triggers in another order.
+- Rows without `ORDER BY` can come in another order.
+- Moments of creation in the catalog are not known, and show 2000-01-01.
+
 ## Comparing with the real database
 
 `DoughnutsPublishing.DnPDB.DialectChecks` runs the same scripts on the real database in a container, and shows what differs. It is not part of the tests or the packages. **The check drops everything in its databases before each case**, so give it some of their own. Several databases, separated by commas, make it faster.
@@ -326,4 +433,13 @@ The check makes its databases itself, and drops them first if they exist.
 ```
 docker run -d --name pgcheck -e POSTGRES_PASSWORD=<password> -p 127.0.0.1:15432:5432 postgres:18
 dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- postgresql "Host=127.0.0.1;Port=15432;Username=postgres;Password=<password>" check1,check2 DoughnutsPublishing.DnPDB.Tests/Sql/postgresql
+```
+
+### MySQL
+
+This is the Community edition, which is under the GPL. The check makes its databases itself.
+
+```
+docker run -d --name mycheck -e MYSQL_ROOT_PASSWORD=<password> -p 127.0.0.1:13306:3306 mysql:9.7
+dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- mysql "Server=127.0.0.1;Port=13306;User ID=root;Password=<password>" check1,check2 DoughnutsPublishing.DnPDB.Tests/Sql/mysql
 ```

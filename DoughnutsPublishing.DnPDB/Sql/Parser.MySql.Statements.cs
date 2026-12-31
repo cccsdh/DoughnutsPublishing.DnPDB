@@ -193,6 +193,7 @@ internal sealed partial class Parser
             }
             case "SET": _i++; return MySet();
             case "USE": _i++; return new SetStatement("SCHEMA", Name("a database name"));
+            case "LOAD" or "HANDLER" or "XA": throw Err.Unsupported(t.Text, t.Start);
             case "SHOW": _i++; return MyShow();
             case "DESCRIBE" or "DESC" or "EXPLAIN":
             {

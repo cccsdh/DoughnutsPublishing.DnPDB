@@ -51,7 +51,7 @@ A commit to a file survives the end of the process, however it ends. To survive 
 | `Create` | true | Whether opening may create a file |
 | `Close Delay` | 2 | Seconds that a file stays open after its last connection closes, so that opening it again is fast |
 | `Strict` | false | Reject what is not ISO SQL |
-| `Dialect` | ISO | `DB2`, `SQLSERVER` or `POSTGRESQL`, to stand in for [another database](#other-databases-sql) |
+| `Dialect` | ISO | `DB2`, `SQLSERVER`, `POSTGRESQL` or `MYSQL`, to stand in for [another database](#other-databases-sql) |
 | `Port`, `Password`, `Connect Timeout` | 9193, none, 15 | For a server |
 
 ## Several processes
@@ -150,7 +150,7 @@ Without a dialect, other databases' syntax is an error that names the ISO form: 
 
 ### Other databases' SQL
 
-If your application runs on another database, a dialect lets DnPDB stand in for it in tests. So far there are `DB2` for IBM Db2 (LUW), `SQLSERVER` for Microsoft SQL Server and `POSTGRESQL`:
+If your application runs on another database, a dialect lets DnPDB stand in for it in tests. So far there are `DB2` for IBM Db2 (LUW), `SQLSERVER` for Microsoft SQL Server, `POSTGRESQL` and `MYSQL`:
 
 ```csharp
 using var db = new DnpDbConnection("Database=test;Dialect=SQLSERVER");
@@ -161,6 +161,7 @@ The database then takes the other one's syntax, functions and schema scripts, an
 - **Db2:** `CURRENT DATE + 1 MONTH`, `WITH UR` and `NOT NULL WITH DEFAULT`; `NULL` sorts last, and `'a' = 'a  '`.
 - **SQL Server:** `TOP`, `[names]`, `OUTPUT`, `MERGE`, `CONVERT` with styles, temporary tables, batches with `TRY` and `CATCH`, and stored procedures with output parameters; `'a' = 'A'`, and `GO` separates batches.
 - **PostgreSQL:** `ON CONFLICT`, `RETURNING`, `DISTINCT ON`, arrays, `jsonb`, enums, scripts from `pg_dump`, and functions, procedures and triggers in PL/pgSQL; an error in a transaction stops it until `ROLLBACK`.
+- **MySQL:** `` `names` ``, `ON DUPLICATE KEY UPDATE`, `ENUM`, JSON, strings that ignore case and accents, `sql_mode`, scripts from `mysqldump`, and procedures, functions and triggers; error numbers are those of MySQL.
 
 Your code still opens a `DnpDbConnection`. [docs/dialects.md](docs/dialects.md) has the details and the limits.
 
@@ -169,7 +170,7 @@ Your code still opens a `DnpDbConnection`. [docs/dialects.md](docs/dialects.md) 
 - All data must fit in memory, also with `File=`.
 - One transaction writes at a time, for the whole database, whichever process it is in. Readers never wait. If your code holds a write transaction and writes through a second connection, the second one waits and then fails with a lock timeout, even for other rows.
 - `NUMERIC` and `DECFLOAT` have at most 28 digits. Larger values are an error.
-- No users. Stored procedures only with the dialects of SQL Server and PostgreSQL, triggers and functions of your own only with that of PostgreSQL.
+- No users. Stored procedures only with the dialects of SQL Server, PostgreSQL and MySQL, triggers and functions of your own only with the last two.
 
 ## Speed
 
