@@ -19,6 +19,7 @@ internal sealed partial class PsCompiler
     private PsProc? _proc;
     // Those that are declared, whose bodies may still come
     private readonly Dictionary<PsProc, PsScope> _heads = [];
+    private bool _inBody;
 
     public PsCompiler(Root root, string schema, string owner, PsLibrary library, SqlType[] types) => (_root, _schema, _owner, _library, _types) = (root, schema, owner, library, types);
 
@@ -102,6 +103,7 @@ internal sealed partial class PsCompiler
         try
         {
             var body = code.BodyDef.Parsed.Package!;
+            _inBody = true;
             Declare(body.Declarations, code.Start);
             if (_heads.Keys.FirstOrDefault(p => p.Body == null) is { } missing) throw Pls(323, $"subprogram or cursor '{missing.Name}' is declared in a package specification and must be defined in the package body", missing.Head!.Pos);
             if (body.Start != null) code.Start.Add(Guarded(ListOf(body.Start), body.Handlers));
@@ -300,6 +302,7 @@ internal sealed partial class PsCompiler
                     if (p == null)
                     {
                         p = Head(r.Head, _level);
+                        p.IsPrivate = _owner != "__with" && (_inBody || _level.Package == null);
                         Name(r.Name, new List<PsProc> { p }, r.Pos);
                     }
                     if (r.Body != null) Body(p, r);

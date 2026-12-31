@@ -34,6 +34,8 @@ internal sealed class Grouping
     public List<AggCall> Calls { get; } = [];
     /// <summary>Whether columns that depend on the primary key among the keys can be added.</summary>
     public bool Simple;
+    /// <summary>Whether all rows are grouped by all keys.</summary>
+    public bool OneSet;
     /// <summary>Whether there is no GROUP BY.</summary>
     public bool Whole;
     public bool HasComplexKeys => KeyExprs.Exists(e => e is not (null or ColumnExpr));
@@ -382,6 +384,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             }));
             if (g.Keys.Count > 63) throw Err.Make("54000", "GROUP BY takes at most 63 columns.");
             sets = [.. members.Select(m => g.Keys.Select((_, i) => m.Contains(i)).ToArray())];
+            g.OneSet = sets.Length == 1;
             scope.Group = g;
         }
         scope.Place = null;
@@ -458,8 +461,10 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             {
                 var x = Bind(item.E!, scope);
                 var origin = x is XCol c && scope.Group == null ? scope.Sources.Find(f => f.Slot == c.Slot)?.Cols[c.Ordinal] : null;
+                // What groups are made by is as in the table
+                var key = _dialect.Oracle && scope is { Group: { OneSet: true } g } && x is XCol k && k.Slot == g.KeySlot && k.Ordinal < g.Keys.Count && g.Keys[k.Ordinal] is XCol from ? scope.Sources.Find(f => f.Slot == from.Slot)?.Cols[from.Ordinal] : null;
                 items.Add(x);
-                cols.Add(new Col(item.Alias ?? (item.E is ColumnExpr named ? named.Name : _dialect.TSql ? "" : _dialect.Postgres ? NameOfPg(item.E!) : $"C{cols.Count + 1}"), x.Type, origin?.Nullable ?? x is not XConst { Value.IsNull: false }) { Origin = origin?.Origin });
+                cols.Add(new Col(item.Alias ?? (item.E is ColumnExpr named ? named.Name : _dialect.TSql ? "" : _dialect.Postgres ? NameOfPg(item.E!) : $"C{cols.Count + 1}"), x.Type, (origin ?? key)?.Nullable ?? x is not XConst { Value.IsNull: false }) { Origin = (origin ?? key)?.Origin });
                 continue;
             }
             if (scope.Sources.Count == 0) throw Err.Make("42601", "* needs a FROM.", item.Pos);

@@ -297,6 +297,7 @@ internal sealed partial class Binder
         }
         if (best is not var (proc, order)) throw Pls(306, $"wrong number or types of arguments in call to '{name}'", position);
         if (function && proc.Returns == null) throw Pls(222, $"no function with name '{name}' exists in this scope", position);
+        if (!scope.IsProgram && proc.IsPrivate) throw Pls(231, $"function '{name}' may not be used in SQL", position);
         if (!function && proc.Returns != null) throw Pls(221, $"'{name}' is not a procedure or is undefined", position);
         var n = proc.Arguments.Length;
         var (values, targets, back) = (new X?[n], new PsTarget?[n], new PsConversion?[n]);

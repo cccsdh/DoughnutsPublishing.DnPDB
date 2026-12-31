@@ -136,7 +136,8 @@ internal sealed class PsLibrary(Catalog catalog)
         var before = d.Sql.AsSpan(0, Math.Clamp(error.Position, 0, d.Sql.Length));
         var (line, column) = (before.Count('\n') + 1, before.Length - before.LastIndexOf('\n'));
         var first = (line, column, error.Message);
-        return error.Message.StartsWith("PLS-00103", StringComparison.Ordinal) || error.Message.StartsWith("PLS-00323", StringComparison.Ordinal) ? [first] : [first, (line, column, "PL/SQL: Statement ignored")];
+        return error.Message.StartsWith("PLS-00103", StringComparison.Ordinal) || error.Message.StartsWith("PLS-00323", StringComparison.Ordinal) ? [first]
+            : [first, (line, column, error.Message.StartsWith("PLS-00231", StringComparison.Ordinal) ? "PL/SQL: ORA-03066: invalid PL/SQL expression" : "PL/SQL: Statement ignored")];
     }
 }
 

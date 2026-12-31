@@ -376,6 +376,8 @@ internal sealed class PsProc(string name, string owner)
     public PsLevel? Parent { get; init; }
     public Act? Body { get; set; }
     public bool Autonomous { get; set; }
+    /// <summary>Whether SQL cannot call it, because only the program knows it that it is declared in.</summary>
+    public bool IsPrivate { get; set; }
     public bool Pipelined { get; init; }
     public bool Deterministic { get; init; }
     public Func<PsRun, SqlValue[], SqlValue>? Native { get; init; }

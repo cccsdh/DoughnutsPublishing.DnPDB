@@ -272,7 +272,7 @@ internal static class OraclePackages
                 var name = new ObjectName(parts.Length > 1 ? parts[0] : null, parts[^1]);
                 if (r.Session.Seen.Catalog.Find(name.Schema ?? r.Session.Schema, name.Name) is not TableDef { Materialized: not null })
                     throw Ps.Error(23401, $"materialized view \"{name.Schema ?? r.Session.Schema}\".\"{name.Name}\" does not exist");
-                r.Session.Step(new RefreshStatement(name, true), new PsFrame(Empty, null, r), 0);
+                r.Session.Step(new RefreshStatement(name, true) { Writes = true }, new PsFrame(Empty, null, r), 0);
             }
             return default;
         });

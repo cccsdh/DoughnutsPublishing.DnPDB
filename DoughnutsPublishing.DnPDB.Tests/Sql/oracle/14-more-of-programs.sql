@@ -227,3 +227,62 @@ create type pt as object (x number)
 -- Oracle differs: columns can have types of objects and collections
 create table tt (id number, p pt)
 --> error 42704 902
+
+## Refreshing a materialized view, and what an exported script has
+create sequence sq minvalue 1 maxvalue 9999999999999999999999999999 increment by 1 start with 7 cache 20 noorder nocycle nokeep noscale global
+
+create table t (id number primary key, s varchar2(5) not null)
+
+create materialized view mv as select s, count(*) n from t group by s
+
+insert into t values (sq.nextval, 'a')
+
+select count(*) from mv
+--> 0
+
+begin dbms_mview.refresh('MV'); end;
+
+select * from mv
+--> a | 1
+
+create view v as select s, max(id) m from t group by s
+
+select column_name, nullable from user_tab_columns where table_name in ('V', 'MV') order by table_name, column_id
+--> S | N
+--> N | Y
+--> S | N
+--> M | Y
+
+## Functions that SQL cannot call
+create table t (a number)
+
+create or replace package pk as function pub(n number) return number; procedure p; end;
+
+create or replace package body pk as
+  function priv(n number) return number is begin return n + 1; end;
+  function pub(n number) return number is begin return n; end;
+  procedure p is v number; begin select pub(1) into v from dual; insert into t values (priv(1)); end;
+end;
+
+select line, position, text from user_errors where name = 'PK' order by sequence fetch first 2 rows only
+--> 4 | 88 | PLS-00231: function 'PRIV' may not be used in SQL
+--> 4 | 88 | PL/SQL: ORA-03066: invalid PL/SQL expression
+
+create or replace package body pk as
+  function priv(n number) return number is begin return n + 1; end;
+  function pub(n number) return number is begin return n; end;
+  procedure p is v number; begin select pub(1) into v from dual; insert into t values (pub(2)); v := priv(2); end;
+end;
+
+begin pk.p; end;
+
+select a from t
+--> 2
+
+declare v number; function loc(a number) return number is begin return a; end; begin select loc(1) into v from dual; end;
+--> error 42601 6550
+
+create or replace function fac(n number) return number is v number; begin if n < 2 then return 1; end if; select fac(n - 1) into v from dual; return n * v; end;
+
+select fac(4) from dual
+--> 24

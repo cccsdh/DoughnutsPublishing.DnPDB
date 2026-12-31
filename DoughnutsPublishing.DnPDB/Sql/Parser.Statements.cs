@@ -489,6 +489,7 @@ internal sealed partial class Parser
                 if (o.Increment == 0) throw Err.Make("2200H", "The increment cannot be 0.", position) is var no && _dialect.Oracle ? no.As(4002) : no;
                 given.Add("INCREMENT");
             }
+            else if (_dialect.Oracle && OracleSequenceOption(identity, given, ref o)) { }
             else if (Try("MINVALUE")) { o = o with { Min = Whole() }; given.Add("MIN"); }
             else if (Try("MAXVALUE")) { o = o with { Max = Whole() }; given.Add("MAX"); }
             else if (Try("CYCLE")) { o = o with { Cycle = true }; given.Add("CYCLE"); }
@@ -500,7 +501,6 @@ internal sealed partial class Parser
             else if (Try("RESTART")) o = o with { Restart = true, RestartWith = Try("WITH") ? Whole() : null };
             else if (!identity && Try("AS")) o = o with { Type = ParseType() };
             else if (_dialect.Db2Syntax && (Try("NO", "CACHE") || Try("NO", "ORDER") || Try("ORDER") || Try("NOCACHE") || Try("NOORDER"))) { }
-            else if (_dialect.Oracle && OracleSequenceOption(identity, given, ref o)) { }
             else if (_dialect.TSql && Try("NO", "CACHE")) { }
             else if (Try("CACHE")) { Extension("CACHE", position); if (!_dialect.TSql || Current.Kind == TokenKind.Number) Whole(); }
             else if (identity && TrySymbol(",")) { }
