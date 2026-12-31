@@ -64,7 +64,7 @@ internal sealed class TableData
             if (Indexes[i] is not { } tree) continue;
             var index = Def.Indexes[i];
             var key = KeyOf(index, row);
-            if (index.Unique && !index.Deferrable && !(index.NullsDistinct && HasNull(key))) CheckUnique(tree, i, key, row);
+            if (index.Unique && !index.Deferrable && !Escapes(index, key)) CheckUnique(tree, i, key, row);
             tree.Set(key, id);
         }
         Rows.Set(id, row);
@@ -86,7 +86,7 @@ internal sealed class TableData
             }
             var key = KeyOf(index, row);
             var filter = index.Filter == null ? null : Def.Filter(i);
-            if (index.NullsDistinct && HasNull(key) || filter != null && !filter(row)) continue;
+            if (Escapes(index, key) || filter != null && !filter(row)) continue;
             var c = tree.Seek(key[..^1]);
             while (c.Next() && StartsWith(c.Key, key, key.Length - 1))
                 if (Rows.TryGet(c.Value, out other) && (filter == null || filter(other))) return other;
@@ -106,7 +106,7 @@ internal sealed class TableData
                 continue;
             }
             var key = KeyOf(Def.Indexes[i], row);
-            if (Def.Indexes[i].NullsDistinct && HasNull(key)) continue;
+            if (Escapes(Def.Indexes[i], key)) continue;
             var c = tree.Seek(key[..^1]);
             while (c.Next() && StartsWith(c.Key, key, key.Length - 1)) if (c.Value != id) return true;
         }
@@ -117,7 +117,7 @@ internal sealed class TableData
     public void CheckAlone(int i, SqlValue[] row)
     {
         var key = KeyOf(Def.Indexes[i], row);
-        if (Def.Indexes[i].NullsDistinct && HasNull(key)) return;
+        if (Escapes(Def.Indexes[i], key)) return;
         var c = Indexes[i]!.Seek(key[..^1]);
         var n = 0;
         while (c.Next() && StartsWith(c.Key, key, key.Length - 1)) if (++n > 1) throw Duplicate(Def.Indexes[i], row);
@@ -164,7 +164,7 @@ internal sealed class TableData
             foreach (var row in added)
             {
                 var key = KeyOf(index, row);
-                if (index.Unique && !index.Deferrable && !(index.NullsDistinct && HasNull(key))) CheckUnique(tree, i, key, row);
+                if (index.Unique && !index.Deferrable && !Escapes(index, key)) CheckUnique(tree, i, key, row);
                 tree.Set(key, row[^1].Bits);
             }
         }
@@ -209,6 +209,9 @@ internal sealed class TableData
         Rows.Clear();
         foreach (var i in Indexes) i?.Clear();
     }
+
+    // Whether NULL makes a key differ from all others. In Oracle, only one that is NULL as a whole does.
+    private bool Escapes(IndexDef index, SqlValue[] key) => index.NullsDistinct && HasNull(key) && !(Def.Dialect.Oracle && Array.Exists(key[..^1], v => !v.IsNull));
 
     private static bool HasNull(SqlValue[] key)
     {

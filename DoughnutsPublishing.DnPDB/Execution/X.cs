@@ -56,6 +56,7 @@ internal sealed class XArith : X
     private readonly BinOp _op;
     private readonly X _l, _r;
     private readonly SqlTypeCode _code;
+    private readonly bool _short;
 
     public XArith(BinOp op, X l, X r, SqlType type)
     {
@@ -64,6 +65,7 @@ internal sealed class XArith : X
         Volatile = l.Volatile || r.Volatile;
         HasSubquery = l.HasSubquery || r.HasSubquery;
         _code = type.Code;
+        _short = type.Variant == Variant.Number;
     }
 
     public override SqlValue Eval(Ctx c)
@@ -90,7 +92,8 @@ internal sealed class XArith : X
                 default:
                     decimal p = a.AsDecimal, q = b.AsDecimal;
                     if (_op == BinOp.Div && q == 0) throw Zero();
-                    return SqlValue.Dec(_op switch { BinOp.Add => p + q, BinOp.Sub => p - q, BinOp.Mul => p * q, _ => p / q });
+                    var n2 = _op switch { BinOp.Add => p + q, BinOp.Sub => p - q, BinOp.Mul => p * q, _ => p / q };
+                    return SqlValue.Dec(_short ? OracleText.Strip(n2) : n2);
             }
         }
         catch (OverflowException) { throw Err.Make("22003", $"The result of {a} {Symbol(_op)} {b} is out of range for {Type}."); }

@@ -15,7 +15,7 @@ public sealed class DnpDbException : DbException
     private bool _located;
     private int _number;
 
-    /// <summary>The number that SQL Server or MySQL has for this error, or the one that THROW gave.</summary>
+    /// <summary>The number that SQL Server, MySQL or Oracle has for this error, or the one that THROW gave.</summary>
     public int Number => _number != 0 ? _number : SqlServerErrors.NumberOf(this);
     /// <summary>Whether it was made with a number, rather than getting one from its state.</summary>
     internal bool IsNumbered => _number != 0;

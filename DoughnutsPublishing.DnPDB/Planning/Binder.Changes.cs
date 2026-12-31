@@ -32,7 +32,7 @@ internal sealed partial class Binder
         if (c.Type.Variant == Variant.RowVersion && x.Type.Code != SqlTypeCode.Null) throw Err.Make("428C9", $"Column {c.Name} is a ROWVERSION, which fills itself.", position);
         if (_dialect.Postgres) return AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"Column {c.Name} is {PostgreSqlText.NameOf(c.Type)}, but the value is {PostgreSqlText.NameOf(x.Type)}. Add a cast.", position);
         x = Assigned(x, c.Type);
-        if (_dialect.MySql) return x;
+        if (_dialect.MySql || _dialect.Oracle) return x;
         if (!Convert.CanAssign(x.Type, c.Type))
         {
             // For its advice on how to write the value

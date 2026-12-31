@@ -14,7 +14,9 @@ namespace DoughnutsPublishing.DnPDB
         /// <summary>PostgreSQL.</summary>
         PostgreSql,
         /// <summary>MySQL.</summary>
-        MySql
+        MySql,
+        /// <summary>Oracle Database.</summary>
+        Oracle
     }
 }
 
@@ -65,7 +67,12 @@ namespace DoughnutsPublishing.DnPDB.Engine
             MySql = true, Modes = modes, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "main", Strings = SqlValue.MySql, RemembersNumbers = true, Functions = MySqlFunctions.Bind
         };
 
-        private static readonly Dialect[] All = [Iso, Db2, SqlServer, PostgreSql, MySqlServer];
+        public static readonly Dialect OracleServer = new(DnpDialect.Oracle, "ORACLE")
+        {
+            Oracle = true, DefaultSchema = "MAIN", NullsHigh = true, EmptyIsNull = true, RemembersNumbers = true, IdentityStays = true, Functions = OracleFunctions.Bind, Views = OracleCatalog.Find
+        };
+
+        private static readonly Dialect[] All = [Iso, Db2, SqlServer, PostgreSql, MySqlServer, OracleServer];
 
         private Dialect(DnpDialect id, string name) => (Id, Name) = (id, name);
 
@@ -82,6 +89,8 @@ namespace DoughnutsPublishing.DnPDB.Engine
         public bool Postgres { get; private init; }
         /// <summary>Names in backticks, strings in double quotes, conditions as numbers, LIMIT and the like.</summary>
         public bool MySql { get; private init; }
+        /// <summary>DUAL, ROWNUM, (+), PL/SQL and the like.</summary>
+        public bool Oracle { get; private init; }
         /// <summary>What sql_mode of MySQL says about reading text. Definitions keep it with their text.</summary>
         public LexModes Modes { get; private init; }
         /// <summary>The same dialect that reads text in another way.</summary>
@@ -101,6 +110,8 @@ namespace DoughnutsPublishing.DnPDB.Engine
 
         /// <summary>Whether NULL sorts above all values, rather than below.</summary>
         public bool NullsHigh { get; private init; }
+        /// <summary>Whether a string without characters is NULL.</summary>
+        public bool EmptyIsNull { get; private init; }
         /// <summary>How strings compare, as in <see cref="SqlValue.Marked"/>.</summary>
         public short Strings { get; private init; }
         /// <summary>Whether strings compare as if the shorter one had blanks at its end.</summary>
@@ -143,11 +154,12 @@ namespace DoughnutsPublishing.DnPDB.Engine
 
         public SqlValue String(string text) => SqlValue.Str(text).Marked(Strings);
 
-        public SqlValue Own(in SqlValue v) => MarksStrings ? v.Marked(Strings) : v;
+        public SqlValue Own(in SqlValue v) => MarksStrings ? v.Marked(Strings) : EmptyIsNull && v.Kind == Kind.String && v.AsString.Length == 0 ? SqlValue.Null : v;
         /// <summary>Marks the strings of a row that comes from a file, so that they compare as the dialect wants.</summary>
         public SqlValue[] Own(SqlValue[] row)
         {
             if (MarksStrings) for (var i = 0; i < row.Length; i++) row[i] = row[i].Marked(Strings);
+            else if (EmptyIsNull) for (var i = 0; i < row.Length; i++) row[i] = Own(row[i]);
             return row;
         }
 

@@ -128,10 +128,10 @@ internal sealed partial class Parser
         if (_strict) throw Err.Make("0A000", $"{what} is not ISO SQL, and Strict=true allows nothing else.", position);
     }
 
-    private bool IsReserved(string word) => (_dialect.TSql ? TSqlReserved : _dialect.Postgres ? PostgresReserved : _dialect.MySql ? MySqlReserved : Reserved).Contains(word);
+    private bool IsReserved(string word) => (_dialect.TSql ? TSqlReserved : _dialect.Postgres ? PostgresReserved : _dialect.MySql ? MySqlReserved : _dialect.Oracle ? OracleReserved : Reserved).Contains(word);
     private bool IsName => Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !IsReserved(Current.Text) && !(_dialect.Db2Syntax && StartsDb2Clause) && !(_variables != null && Current.Text == "LOOP");
     /// <summary>Whether an alias without AS follows.</summary>
-    private bool IsAlias => IsName && !(_dialect.TSql && StartsTSqlClause);
+    private bool IsAlias => IsName && !(_dialect.TSql && StartsTSqlClause) && !(_dialect.Oracle && StartsOracleClause);
 
     private string Name(string what = "a name")
     {
@@ -194,6 +194,7 @@ internal sealed partial class Parser
         if (_dialect.TSql && TSqlType() is { } other) return other;
         if (_dialect.Postgres) return PostgresType();
         if (_dialect.MySql) return MySqlType();
+        if (_dialect.Oracle) return OracleType();
         if (Current.Kind != TokenKind.Word) throw Unexpected("a type");
         var word = _tokens[_i++].Text;
         if (_dialect.Db2Syntax && Db2Type(word, position) is { } special) return special;
@@ -354,7 +355,7 @@ internal sealed partial class Parser
         var recursive = given != null;
         if (Try("WITH"))
         {
-            recursive = Try("RECURSIVE") || _dialect.Db2Syntax || _dialect.TSql;
+            recursive = Try("RECURSIVE") || _dialect.Db2Syntax || _dialect.TSql || _dialect.Oracle;
             with = Separated(() =>
             {
                 var name = Name();
@@ -428,7 +429,7 @@ internal sealed partial class Parser
     private QueryBody ParseSetOperation()
     {
         var left = ParseIntersect();
-        while (Is("UNION") || Is("EXCEPT") || _dialect.Db2Syntax && Is("MINUS"))
+        while (Is("UNION") || Is("EXCEPT") || (_dialect.Db2Syntax || _dialect.Oracle) && Is("MINUS"))
         {
             var kind = _tokens[_i++].Text == "UNION" ? SetKind.Union : SetKind.Except;
             var all = Try("ALL");
@@ -490,7 +491,7 @@ internal sealed partial class Parser
         TopClause? top = null;
         if (!_dialect.TSql && Is("TOP") && Peek().Kind is TokenKind.Number or TokenKind.Parameter || !_dialect.TSql && Is("TOP") && IsSymbolAt(1, "("))
             throw Err.Syntax("ISO SQL limits rows with FETCH FIRST n ROWS ONLY at the end of the query.", Current.Start);
-        var distinct = _dialect.MySql ? MySelectOptions() : Try("DISTINCT");
+        var distinct = _dialect.MySql ? MySelectOptions() : Try("DISTINCT") || _dialect.Oracle && Try("UNIQUE");
         if (!distinct) Try("ALL");
         if (_dialect.TSql) top = ParseTop();
         List<Expr>? distinctOn = null;
@@ -516,6 +517,7 @@ internal sealed partial class Parser
         }
         else if (_dialect.MySql) MyInto();
         if (Is("INTO")) throw Err.Syntax("ISO SQL creates a table from a query with CREATE TABLE name AS (query) WITH DATA.", Current.Start);
+        if (_dialect.Oracle) CheckOracleItems(items);
         var from = Try("FROM") && !(_dialect.MySql && Try("DUAL")) ? Separated(ParseTableRef) : [];
         var where = Try("WHERE") ? ParseExpr() : null;
         List<List<Expr>>? group = null;
@@ -580,11 +582,13 @@ internal sealed partial class Parser
             _i += 2;
             return new SelectItem(ParseExpr(), alias, false, null, position);
         }
+        var first = _i;
         var e = ParseExpr();
         if (_dialect.MySql) return MySelectItem(e, position);
         if (_dialect.TSql && (Current.Kind == TokenKind.String || Is("AS") && Peek().Kind == TokenKind.String)) { Try("AS"); alias = _tokens[_i++].Text; }
         else if (Try("AS")) alias = Current.Kind == TokenKind.Word ? NameOf(_tokens[_i++]) : Name("a column name");
         else if (IsAlias) alias = Name();
+        else if (_dialect.Oracle && e is not ColumnExpr) alias = Unnamed(first);
         return new SelectItem(e, alias, false, null, position);
     }
 
@@ -761,6 +765,7 @@ internal sealed partial class Parser
     private (string?, List<string>?) Correlation()
     {
         string? alias = null;
+        if (_dialect.Oracle && Is("AS") && !IsAt(1, "OF")) throw Err.Syntax("AS cannot stand before the alias of a table.", Current.Start).As(3048);
         if (Try("AS")) alias = Name();
         else if (IsAlias && !Is("CROSS")) alias = Name();
         if (alias == null) return (null, null);

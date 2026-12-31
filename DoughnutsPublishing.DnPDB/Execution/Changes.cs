@@ -46,7 +46,7 @@ internal sealed class TableRules
         {
             if (dialect.Postgres) return Plain(b.AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"The {what} of column {c.Name} is {PostgreSqlText.NameOf(x.Type)}, but the column is {PostgreSqlText.NameOf(c.Type)}."));
             x = b.Assigned(x, c.Type);
-            if (dialect.MySql) return Plain(x);
+            if (dialect.MySql || dialect.Oracle) return Plain(x);
             if (!Convert.CanAssign(x.Type, c.Type)) throw Err.Make("42804", $"The {what} of column {c.Name} is {x.Type}, but the column is {c.Type}.");
             return Plain(x);
         }
@@ -91,7 +91,7 @@ internal sealed class TableRules
         if (c.Identity is { } i)
         {
             var next = data.Identity!.Take(i.Increment, i.Min, i.Max, i.Cycle, c.Name);
-            return c.Type.IsDecimal && data.Def.Dialect.MySql ? SqlValue.Dec(next) : SqlValue.Int(next);
+            return c.Type.IsDecimal && (data.Def.Dialect.MySql || data.Def.Dialect.Oracle) ? SqlValue.Dec(next) : SqlValue.Int(next);
         }
         if (c is { Default: null, Nullable: false, Generated: null } && data.Def.Dialect.MySql)
             return rules.Fit == Fit.Strict && c.Type is not { Code: SqlTypeCode.Enum, Variant: Variant.None } ? throw Err.Make("HY000", $"Field '{c.Name}' doesn't have a default value.").As(1364) : MySqlText.Implicit(c);
@@ -99,7 +99,7 @@ internal sealed class TableRules
     }
 
     /// <summary>A value on its way into a column. In MySQL, the binder has converted it already.</summary>
-    public static SqlValue Stored(in SqlValue v, ColumnDef c, Ctx rules) => rules.Root.Catalog.Dialect.MySql ? v : Convert.Store(v, c.Type, c.Name, rules.Zone);
+    public static SqlValue Stored(in SqlValue v, ColumnDef c, Ctx rules) => rules.Root.Catalog.Dialect is { MySql: true } or { Oracle: true } ? v : Convert.Store(v, c.Type, c.Name, rules.Zone);
 
     /// <summary>Fills in generated columns and tests the row.</summary>
     public void Finish(Ctx rules, TableDef t, SqlValue[] row)
@@ -546,6 +546,7 @@ internal sealed class RowMaker
             var column = _table.Columns[k];
             if (column.Identity != null && overrideUser || column.Generated != null) continue;
             // Here, NULL and 0 ask for the next number
+            if (column.Stored && _table.Dialect.Oracle && values[i].IsNull) continue;
             if (column.Identity != null && _mysql && (values[i].IsNull || values[i].AsDouble == 0 && !_c.Session.KeepsZero)) continue;
             row[k] = TableRules.Stored(values[i], column, _c);
             given[k] = true;

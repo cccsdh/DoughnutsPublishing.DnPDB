@@ -7,11 +7,12 @@ using System.Text;
 //   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- sqlserver <connection string> <database>[,<database>...] <folder with scripts>
 //   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- postgresql <connection string> <database>[,<database>...] <folder with scripts>
 //   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- mysql <connection string> <database>[,<database>...] <folder with scripts>
+//   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- oracle <connection string> <schema>[,<schema>...] <folder with scripts>
 // With - instead of a folder, it reads statements from the input, separated by empty lines, and shows the answers.
-if (args.Length != 4 || args[0] is not ("db2" or "sqlserver" or "postgresql" or "mysql")) { Console.Error.WriteLine("Arguments: db2|sqlserver|postgresql|mysql <container or connection string> <database>[,<database>...] <folder with scripts, or ->"); return 2; }
+if (args.Length != 4 || args[0] is not ("db2" or "sqlserver" or "postgresql" or "mysql" or "oracle")) { Console.Error.WriteLine("Arguments: db2|sqlserver|postgresql|mysql|oracle <container or connection string> <database>[,<database>...] <folder with scripts, or ->"); return 2; }
 var (where, databases, folder) = (args[1], args[2].Split(','), args[3]);
 if (args[0] == "db2") Db2.Prepare(where);
-Func<string, IDatabase> open = args[0] switch { "db2" => name => new Db2(where, name), "sqlserver" => name => new SqlServer(where, name), "mysql" => name => new MySql(where, name), _ => name => new PostgreSql(where, name) };
+Func<string, IDatabase> open = args[0] switch { "db2" => name => new Db2(where, name), "sqlserver" => name => new SqlServer(where, name), "mysql" => name => new MySql(where, name), "oracle" => name => new OracleDb(where, name), _ => name => new PostgreSql(where, name) };
 
 if (folder == "-")
 {
@@ -79,6 +80,8 @@ static IEnumerable<Case> Cases(string file)
 static bool Same(string expected, string actual)
 {
     if (expected == "ok") return !actual.StartsWith("error ");
+    // Oracle has numbers, but no states
+    if (expected.StartsWith("error ") && actual.StartsWith("error - ")) return expected.Split(' ') is [_, _, var number, ..] && actual.StartsWith($"error - {number} ");
     if (expected.StartsWith("error ")) return actual.StartsWith(expected);
     if (expected.StartsWith("count ")) return actual == expected;
     if (expected == "none") return actual == "rows";

@@ -202,10 +202,10 @@ internal sealed partial class Parser
         {
             case TokenKind.Number:
                 _i++;
-                return new LiteralExpr(t.Value, _dialect.TSql ? TSqlNumberType(t) : NumberType(t.Value)) { Pos = t.Start };
+                return new LiteralExpr(t.Value, _dialect.TSql ? TSqlNumberType(t) : _dialect.Oracle ? OracleNumberType(t) : NumberType(t.Value)) { Pos = t.Start };
             case TokenKind.String:
                 _i++;
-                return new LiteralExpr(SqlValue.Str(t.Text), new SqlType(SqlTypeCode.VarChar, t.Text.Length) { Variant = _dialect.TSql && _sql[t.Start] is 'N' or 'n' ? Variant.National : Variant.None }) { Pos = t.Start };
+                return new LiteralExpr(SqlValue.Str(t.Text), new SqlType(_dialect.Oracle ? SqlTypeCode.Char : SqlTypeCode.VarChar, t.Text.Length) { Variant = (_dialect.TSql || _dialect.Oracle) && _sql[t.Start] is 'N' or 'n' ? Variant.National : Variant.None }) { Pos = t.Start };
             case TokenKind.Binary:
                 _i++;
                 return new LiteralExpr(t.Value, new SqlType(SqlTypeCode.VarBinary, t.Value.AsBytes.Length)) { Pos = t.Start };
@@ -226,7 +226,7 @@ internal sealed partial class Parser
             default: throw Unexpected("an expression");
         }
 
-        if ((_dialect.Db2Syntax ? Db2Primary(t) : _dialect.TSql ? TSqlPrimary(t) : null) is { } special) return special;
+        if ((_dialect.Db2Syntax ? Db2Primary(t) : _dialect.TSql ? TSqlPrimary(t) : _dialect.Oracle ? OraclePrimary(t) : null) is { } special) return special;
         switch (t.Text)
         {
             case "NULL": _i++; return new LiteralExpr(SqlValue.Null, SqlType.Null) { Pos = t.Start };
@@ -375,7 +375,7 @@ internal sealed partial class Parser
         if (parts.Count == 4) parts.RemoveAt(0);
         // SYSIBM.LENGTH(x)
         if (_dialect.Db2Syntax && parts is ["SYSIBM" or "SYSFUN", _] && IsSymbol("(")) return ParseCall(Previous);
-        if (_dialect.Db2Syntax && parts.Count > 1 && Previous is { Kind: TokenKind.Word, Text: "NEXTVAL" or "CURRVAL" })
+        if ((_dialect.Db2Syntax || _dialect.Oracle) && parts.Count > 1 && Previous is { Kind: TokenKind.Word, Text: "NEXTVAL" or "CURRVAL" })
         {
             var sequence = new ObjectName(parts.Count > 2 ? parts[0] : null, parts[^2]);
             if (parts[^1] == "CURRVAL") return new PreviousValueExpr(sequence) { Pos = first.Start };

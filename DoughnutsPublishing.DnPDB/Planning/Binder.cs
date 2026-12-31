@@ -113,7 +113,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     public T? Find<T>(ObjectName name) where T : class =>
         _dialect.Postgres ? FindPg(name) as T : _dialect.MySql && root.Temporary != null && (name.Schema == null || root.Catalog.SameSchema(name.Schema, _dialect.DefaultSchema)) && Temporary(name.Name) is T own ? own : _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
-        (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? (_dialect.MySql ? null : root.Catalog.Find(_dialect.DefaultSchema, name.Name))) as T;
+        (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? (_dialect.MySql || _dialect.Oracle ? null : root.Catalog.Find(_dialect.DefaultSchema, name.Name))) as T;
 
     public TableDef Table(ObjectName name, int position = -1)
     {
@@ -615,7 +615,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         throw NoTable(root.Catalog, n.Name, n.Pos);
     }
 
-    private Func<Ctx, IEnumerable<SqlValue[]>> RowsOf(Information view) => _dialect.MarksStrings ? c => view.Rows(c).Select(_dialect.Own) : view.Rows;
+    private Func<Ctx, IEnumerable<SqlValue[]>> RowsOf(Information view) => _dialect.MarksStrings || _dialect.EmptyIsNull ? c => view.Rows(c).Select(_dialect.Own) : view.Rows;
 
     private Bound_ Of(Binder caller, ViewDef v, int position)
     {

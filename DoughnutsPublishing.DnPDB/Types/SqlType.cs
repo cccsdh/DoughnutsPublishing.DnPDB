@@ -47,7 +47,15 @@ internal enum Variant : byte
     /// <summary>Strings of MySQL with another collation than the usual one: with regard to accents, to case too, by character, and older ones that ignore blanks at the end.</summary>
     AsCi, AsCs, Bin, Bin0900, GeneralCi, UnicodeCi,
     /// <summary>What stands for a parameter of MySQL that has no value, and is a variable of the session.</summary>
-    Variable
+    Variable,
+    /// <summary>NUMBER of Oracle, without zeros at the end. Without a length, it holds any number. FLOAT(n) has n as its scale then, and INTEGER the length <see cref="OracleText.WholeLength"/>.</summary>
+    Number,
+    /// <summary>DATE of Oracle: a TIMESTAMP with whole seconds.</summary>
+    OracleDate,
+    /// <summary>TIMESTAMP WITH LOCAL TIME ZONE, which shows the time zone of the session.</summary>
+    LocalZone,
+    /// <summary>A string of Oracle whose length was given in characters, rather than bytes.</summary>
+    Characters
 }
 
 /// <summary>The values of a type made with CREATE TYPE, each with the number by which it sorts. Two are the same type if their names are.</summary>
@@ -98,7 +106,7 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
         Timestamp = new(SqlTypeCode.Timestamp, -1, 7), TimestampTz = new(SqlTypeCode.TimestampTz, -1, 7),
         YearToMonth = new(SqlTypeCode.IntervalYM, 9, 0, IntervalField.Year, IntervalField.Month),
         DayToSecond = new(SqlTypeCode.IntervalDT, 8, 7, IntervalField.Day, IntervalField.Second),
-        Uuid = new(SqlTypeCode.Uuid), Json = new(SqlTypeCode.Json), Interval = new(SqlTypeCode.Interval, -1, 6), Unknown = VarChar with { Variant = Variant.Unknown }, Jsonb = Json with { Variant = Variant.Jsonb };
+        Uuid = new(SqlTypeCode.Uuid), Json = new(SqlTypeCode.Json), Interval = new(SqlTypeCode.Interval, -1, 6), Unknown = VarChar with { Variant = Variant.Unknown }, Number = Numeric with { Variant = Variant.Number }, OracleDate = new(SqlTypeCode.Timestamp, -1, 0) { Variant = Variant.OracleDate }, Jsonb = Json with { Variant = Variant.Jsonb };
 
     public bool IsInteger => Code is >= SqlTypeCode.TinyInt and <= SqlTypeCode.BigInt;
     public bool IsDecimal => Code is SqlTypeCode.Numeric or SqlTypeCode.DecFloat;
@@ -149,7 +157,7 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
         _ => Code.ToString().ToUpperInvariant()
     };
 
-    public override string ToString() => Variant is not (Variant.None or Variant.National or Variant.Json or Variant.Unknown) ? Variant switch { Variant.Byte => "TINYINT", _ => Variant.ToString().ToUpperInvariant() } : (Variant is Variant.None or Variant.Unknown ? "" : "N") + Plain;
+    public override string ToString() => Variant >= Variant.Number ? OracleText.NameOf(this) : Variant is not (Variant.None or Variant.National or Variant.Json or Variant.Unknown) ? Variant switch { Variant.Byte => "TINYINT", _ => Variant.ToString().ToUpperInvariant() } : (Variant is Variant.None or Variant.Unknown ? "" : "N") + Plain;
 
     private string Plain => Code switch
     {

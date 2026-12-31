@@ -15,7 +15,7 @@ public sealed class DnpDatabase : IDisposable
         _name = name;
         Registry.Add(name, root);
         // EF Core reads the dialect of MySQL from here
-        ConnectionString = new DnpDbConnectionStringBuilder { Database = name, Dialect = root.Catalog.Dialect.MySql ? DnpDialect.MySql : null }.ConnectionString;
+        ConnectionString = new DnpDbConnectionStringBuilder { Database = name, Dialect = root.Catalog.Dialect is { MySql: true } or { Oracle: true } ? root.Catalog.Dialect.Id : null }.ConnectionString;
     }
 
     /// <param name="name">A name for connection strings; without one it is unique.</param>

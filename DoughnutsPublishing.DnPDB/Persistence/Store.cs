@@ -598,6 +598,7 @@ internal sealed class Store : IDisposable
         var more = catalog.Dialect != Dialect.Iso;
         var pg = catalog.Dialect.Postgres;
         var my = catalog.Dialect.MySql;
+        var extra = my || catalog.Dialect.Oracle;
         Many(w, [.. catalog.Schemas.Where(s => s != catalog.Dialect.DefaultSchema)], w.Write);
         Many(w, [.. catalog.Sequences], s =>
         {
@@ -625,7 +626,7 @@ internal sealed class Store : IDisposable
                 Text(w, c.Generated);
                 if (more) Text(w, c.DefaultName);
                 if (pg) { Text(w, c.Domain); w.Write(c.Hidden); }
-                if (my) { w.Write(c.Hidden); w.Write(c.Stored); Text(w, c.OnUpdate); Text(w, c.Comment); }
+                if (extra) { w.Write(c.Hidden); w.Write(c.Stored); Text(w, c.OnUpdate); Text(w, c.Comment); }
                 w.Write(c.Identity != null);
                 if (c.Identity is not { } i) return;
                 foreach (var n in new[] { i.Start, i.Increment, i.Min, i.Max }) w.Write(n);
@@ -662,7 +663,8 @@ internal sealed class Store : IDisposable
                 if (f.Missing is { } gone) { w.Write(gone.Schema); w.Write(gone.Name); Many(w, gone.Columns, w.Write); }
             });
             if (pg) { Text(w, t.Materialized); WriteTriggers(w, t.Triggers); }
-            if (my) { Text(w, t.Comment); w.Write((byte)t.Collation); Many(w, t.Triggers, g => WriteProgram(w, g.Program!)); }
+            if (extra) Text(w, t.Comment);
+            if (my) { w.Write((byte)t.Collation); Many(w, t.Triggers, g => WriteProgram(w, g.Program!)); }
             var data = root.Table(t.Id);
             if (data.Identity != null) WriteState(w, data.Identity);
             w.Write(data.Rows.Count);
@@ -733,6 +735,7 @@ internal sealed class Store : IDisposable
         var more = dialect != Dialect.Iso;
         var pg = dialect.Postgres;
         var my = dialect.MySql;
+        var extra = my || dialect.Oracle;
         foreach (var s in Many(r, r.ReadString)) catalog = catalog.WithSchema(s);
         foreach (var s in Many(r, () => new SequenceDef(r.ReadString(), r.ReadString(), ReadType(r), r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadBoolean(), ReadState(r)) { Owner = pg && r.ReadBoolean() ? (r.ReadInt32(), r.ReadString()) : null })) catalog = catalog.With(s.Schema, s.Name, s);
         root = root.WithCatalog(catalog);
@@ -740,8 +743,8 @@ internal sealed class Store : IDisposable
         {
             var t = new TableDef(r.Read7BitEncodedInt(), r.ReadString(), r.ReadString(), Many(r, () => new ColumnDef(r.ReadString(), ReadType(r))
             {
-                Nullable = r.ReadBoolean(), Default = Text(r), Generated = Text(r), DefaultName = more ? Text(r) : null, Domain = pg ? Text(r) : null, Hidden = (pg || my) && r.ReadBoolean(),
-                Stored = my && r.ReadBoolean(), OnUpdate = my ? Text(r) : null, Comment = my ? Text(r) : null,
+                Nullable = r.ReadBoolean(), Default = Text(r), Generated = Text(r), DefaultName = more ? Text(r) : null, Domain = pg ? Text(r) : null, Hidden = (pg || extra) && r.ReadBoolean(),
+                Stored = extra && r.ReadBoolean(), OnUpdate = extra ? Text(r) : null, Comment = extra ? Text(r) : null,
                 Identity = r.ReadBoolean() ? new IdentityDef(r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadBoolean(), r.ReadBoolean()) { Sequence = pg ? Text(r) : null } : null
             }))
             {
@@ -749,7 +752,7 @@ internal sealed class Store : IDisposable
                 Indexes = Many(r, () => new IndexDef(r.ReadString(), Many(r, r.Read7BitEncodedInt), r.ReadBoolean()) { Constraint = r.ReadBoolean(), Primary = r.ReadBoolean(), NullsDistinct = r.ReadBoolean(), Filter = more ? Text(r) : null } is var i && (pg || my) ? i with { Method = r.ReadString(), Options = Many(r, r.ReadString) is { Length: > 0 } o ? o : null, Include = Many(r, r.Read7BitEncodedInt), Deferrable = r.ReadBoolean(), Deferred = r.ReadBoolean() } : i),
                 Checks = Many(r, () => new CheckDef(r.ReadString(), r.ReadString()) { Disabled = more && r.ReadBoolean() }),
                 Foreign = Many(r, () => new ForeignDef(r.ReadString(), Many(r, r.Read7BitEncodedInt), r.Read7BitEncodedInt(), Many(r, r.Read7BitEncodedInt), (RefAction)r.ReadByte(), (RefAction)r.ReadByte()) { Disabled = more && r.ReadBoolean(), Deferrable = pg && r.ReadBoolean(), Deferred = pg && r.ReadBoolean(), Missing = my && r.ReadBoolean() ? new MissingTable(r.ReadString(), r.ReadString(), Many(r, r.ReadString)) : null }),
-                Materialized = pg ? Text(r) : null, Triggers = pg ? ReadTriggers(r) : [], Comment = my ? Text(r) : null, Collation = my ? (Variant)r.ReadByte() : Variant.None
+                Materialized = pg ? Text(r) : null, Triggers = pg ? ReadTriggers(r) : [], Comment = extra ? Text(r) : null, Collation = my ? (Variant)r.ReadByte() : Variant.None
             };
             if (my) t = t with { Triggers = Many(r, () => ReadProgram(r).AsTrigger()) };
             t = t with { RowIdColumn = TableDef.ChooseRowId(t.Columns, t.Indexes) };
@@ -829,7 +832,7 @@ internal sealed class Store : IDisposable
         byte from = r.ReadByte(), to = r.ReadByte();
         if (t.Code == SqlTypeCode.Array) return t with { Element = ReadType(r) };
         if (t.Code == SqlTypeCode.Enum) return t with { Variant = (Variant)from, Enum = r.ReadBoolean() ? ReadEnum(r) : null };
-        return t.IsInterval ? t with { From = (IntervalField)from, To = (IntervalField)to } : from == 0 ? t : t with { Variant = (Variant)from };
+        return t.IsInterval ? t with { From = (IntervalField)from, To = (IntervalField)to } : from == 0 ? t : t with { Variant = (Variant)from, Scale = from == (byte)Variant.Number ? (sbyte)t.Scale : t.Scale };
     }
 
     private static void WriteEnum(BinaryWriter w, EnumDef e)

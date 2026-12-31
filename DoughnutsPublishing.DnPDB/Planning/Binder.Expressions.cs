@@ -57,9 +57,9 @@ internal sealed partial class Binder
         try
         {
             var x = BindCore(e, scope);
-            return _dialect.MySql ? ValueMy(x) : _dialect.MarksStrings ? Marked(x, e is FunctionExpr { Name: "LISTAGG" }) : x;
+            return _dialect.MySql ? ValueMy(x) : _dialect.Oracle ? ValueOra(x) : _dialect.MarksStrings ? Marked(x, e is FunctionExpr { Name: "LISTAGG" }) : x;
         }
-        catch (DnpDbException ex) when (ex.Position < 0 && e.Pos >= 0) { throw _dialect.MySql && ex.IsNumbered ? Err.Make(ex.SqlState, ex.Message, e.Pos).As(ex.Number) : Err.Make(ex.SqlState, ex.Message, e.Pos); }
+        catch (DnpDbException ex) when (ex.Position < 0 && e.Pos >= 0) { throw (_dialect.MySql || _dialect.Oracle) && ex.IsNumbered ? Err.Make(ex.SqlState, ex.Message, e.Pos).As(ex.Number) : Err.Make(ex.SqlState, ex.Message, e.Pos); }
     }
 
     /// <summary>
@@ -129,6 +129,8 @@ internal sealed partial class Binder
         return new XCol(g.KeySlot, at, c.Type, c.Name);
     }
 
+    private DnpDbException NoSequence(ObjectName name, int position) => Err.Make("42704", $"There is no sequence {name}.", position) is var ex && _dialect.Oracle ? ex.As(2289) : ex;
+
     private X BindCore(Expr e, Scope scope)
     {
         switch (e)
@@ -157,6 +159,7 @@ internal sealed partial class Binder
                 var x = Bind(n.E, scope);
                 if (_dialect.Postgres) return NegatedPg(x, n.Pos);
                 if (_dialect.MySql) return NegatedMy(x);
+                if (_dialect.Oracle && !x.Type.IsInterval) x = NumberOra(x);
                 if (x.Type.IsInterval) return Arithmetic(BinOp.Mul, x, new XConst(SqlValue.Int(-1), SqlType.Integer), n.Pos);
                 return Arithmetic(BinOp.Sub, new XConst(SqlValue.Int(0), SqlType.Integer), x, n.Pos);
             }
@@ -272,7 +275,7 @@ internal sealed partial class Binder
             case IntervalOfExpr i: return IntervalOf(i, scope);
             case NextValueExpr n:
             {
-                var s = Find<SequenceDef>(n.Sequence) ?? throw Err.Make("42704", $"There is no sequence {n.Sequence}.", n.Pos);
+                var s = Find<SequenceDef>(n.Sequence) ?? throw NoSequence(n.Sequence, n.Pos);
                 var (schemaName, name) = (s.Schema, s.Name);
                 var remember = _dialect.RemembersNumbers;
                 // A row gets one number, however often it asks
@@ -286,7 +289,7 @@ internal sealed partial class Binder
             }
             case PreviousValueExpr p:
             {
-                var s = Find<SequenceDef>(p.Sequence) ?? throw Err.Make("42704", $"There is no sequence {p.Sequence}.", p.Pos);
+                var s = Find<SequenceDef>(p.Sequence) ?? throw NoSequence(p.Sequence, p.Pos);
                 var key = (s.Schema, s.Name);
                 return new XCall($"PREVIOUS VALUE FOR {s.Name}", s.Type, [], (c, _) =>
                     c.Session.LastNumbers.TryGetValue(key, out var n) ? SqlValue.Int(n) : throw Err.Make("51035", $"This session has not taken a value of sequence {key.Name} yet, so there is no previous one."), true, true);
@@ -353,7 +356,7 @@ internal sealed partial class Binder
     // ---- Types
 
     /// <summary>The type that holds values of both; strings give way to other types where they convert by themselves.</summary>
-    private SqlType? Common(SqlType a, SqlType b) => _dialect.MySql ? MySqlText.Common(a, b) : _dialect.Postgres ? PostgreSqlText.Common(a, b) : _dialect.TSql ? SqlServerTypes.Common(a, b) : SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
+    private SqlType? Common(SqlType a, SqlType b) => _dialect.MySql ? MySqlText.Common(a, b) : _dialect.Postgres ? PostgreSqlText.Common(a, b) : _dialect.TSql ? SqlServerTypes.Common(a, b) : _dialect.Oracle ? OracleText.Common(a, b) : SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
 
     // What a string becomes when it meets a value of another type
     private static SqlType? Other(SqlType t) => t.IsNumber ? SqlType.DecFloat : t.IsDateTime || t.Code is SqlTypeCode.Boolean or SqlTypeCode.Uuid || t.IsBinary ? t : null;
@@ -366,6 +369,7 @@ internal sealed partial class Binder
         if (_dialect.TSql) return AssignedTSql(x, to);
         if (_dialect.MySql) return AssignedMy(x, to);
         if (_dialect.Postgres) return AssignedPg(x, to) ?? x;
+        if (_dialect.Oracle) return AssignedOra(x, to);
         if (_dialect.ConvertsImplicitly)
         {
             if (from.IsString && Other(to) != null) return FromText(x, to);
@@ -400,6 +404,7 @@ internal sealed partial class Binder
     {
         if (x.Type.IsString || x.Type.IsNull) return x;
         if (_dialect.TSql) return To(x, SqlType.VarChar);
+        if (_dialect.Oracle) return ToOra(x, SqlType.VarChar, false);
         if (_dialect.WritesText is not { } write) return new XCast(x, SqlType.VarChar);
         var from = x.Type;
         return Marked(Constant(new XCall("TEXT", SqlType.VarChar, [x], (_, v) => SqlValue.Str(write(v[0], from)))));
@@ -410,6 +415,7 @@ internal sealed partial class Binder
     {
         if (_dialect.Postgres) return ToPg(x, type);
         if (_dialect.MySql) return ToMy(x, type);
+        if (_dialect.Oracle) return CoerceOra(x, type);
         if (_dialect.TSql && !x.Type.IsNull && !type.IsNull && type.Code != SqlTypeCode.Json) return To(x, type.IsBinary || type.IsString && x.Type.IsString ? type with { Length = -1, Code = type.IsBinary ? SqlTypeCode.VarBinary : SqlTypeCode.VarChar } : type);
         if (_dialect.ConvertsImplicitly && x.Type.IsString != type.IsString && x is not XConst { Value.IsNull: true } && !x.Type.IsNull && !type.IsNull) return Assigned(x, type);
         if (x is XConst { Value.IsNull: true }) return new XConst(SqlValue.Null, type);
@@ -430,6 +436,7 @@ internal sealed partial class Binder
     {
         if (_dialect.Postgres) return CastPg(x, type, position);
         if (_dialect.MySql) return CastMy(x, type);
+        if (_dialect.Oracle) return ToOra(x, type, true);
         if (_dialect.TSql) return CastTSql(x, type, null, false, position);
         if (_dialect.ConvertsImplicitly && !x.Type.IsNull)
         {
@@ -458,6 +465,7 @@ internal sealed partial class Binder
     {
         if (_dialect.Postgres) return MatchPg(l, r, position);
         if (_dialect.MySql) return MatchMy(l, r, position);
+        if (_dialect.Oracle) return MatchOra(l, r, position);
         if (_dialect.TSql) (l, r) = MatchTSql(l, r, position);
         if (_dialect is { ConvertsImplicitly: true, TSql: false } && !SqlType.Comparable(l.Type, r.Type))
         {
@@ -543,7 +551,7 @@ internal sealed partial class Binder
         {
             var e = Bind(i.E, scope);
             var items = i.Items.Select(x => Bind(x, scope)).ToArray();
-            var plain = e.Type.Code != SqlTypeCode.Char || _dialect.PadsStrings || _dialect.Postgres || _dialect.MySql;
+            var plain = e.Type.Code != SqlTypeCode.Char || _dialect.PadsStrings || _dialect.Postgres || _dialect.MySql || _dialect.Oracle;
             for (var k = 0; k < items.Length; k++)
             {
                 var (l, r) = Match(e, items[k], i.Pos);
@@ -580,6 +588,7 @@ internal sealed partial class Binder
         if (_dialect.Postgres) return ArithmeticPg(op, l, r, position);
         if (_dialect.MySql) return ArithmeticMy(XArith.Symbol(op), l, r);
         if (_dialect.TSql && op != BinOp.Concat && ArithmeticTSql(XArith.Symbol(op), l, r, position) is { } own) return own;
+        if (_dialect.Oracle && ArithmeticOra(op, ref l, ref r, position) is { } mine) return mine;
         if (_dialect.ConvertsImplicitly) (l, r) = Operands(op, l, r);
         SqlType a = l.Type, b = r.Type;
         if (op == BinOp.Concat)

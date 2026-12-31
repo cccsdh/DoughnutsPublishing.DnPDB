@@ -14,7 +14,7 @@ internal sealed record ColumnDef(string Name, SqlType Type)
     public bool Hidden { get; init; }
     /// <summary>In MySQL, what it gets when another column of the row changes.</summary>
     public string? OnUpdate { get; init; }
-    /// <summary>Whether SHOW says that a generated value is stored.</summary>
+    /// <summary>Whether SHOW says that a generated value is stored. In Oracle, whether NULL gives the default, too.</summary>
     public bool Stored { get; init; }
     public string? Comment { get; init; }
 }

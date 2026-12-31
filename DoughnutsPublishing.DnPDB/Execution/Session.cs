@@ -9,8 +9,9 @@ internal sealed class Database(string name, Store? store, Root root)
 {
     private volatile Root _committed = Called(root, name);
 
-    // A MySQL database has its name as a schema
-    private static Root Called(Root root, string name) => !root.Catalog.Dialect.MySql ? root : root.Named(name.Contains(':') && name.StartsWith(':') || name.Length == 0 || name == "MEMORY" ? root.Catalog.Dialect.DefaultSchema : System.IO.Path.GetFileNameWithoutExtension(name));
+    // A MySQL database has its name as a schema, and one of Oracle its name as a user
+    private static Root Called(Root root, string name) => root.Catalog.Dialect.Oracle ? root.Named(NameOf(root, name).ToUpperInvariant()) : !root.Catalog.Dialect.MySql ? root : root.Named(NameOf(root, name));
+    private static string NameOf(Root root, string name) => name.StartsWith(':') || name.Length == 0 || name == "MEMORY" ? root.Catalog.Dialect.DefaultSchema : System.IO.Path.GetFileNameWithoutExtension(name);
     private readonly SemaphoreSlim _writer = new(1, 1);
     private readonly ConcurrentDictionary<PlanKey, Plan> _plans = new();
 
@@ -387,7 +388,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     public string Schema { get => Dialect.Postgres ? CurrentSchema : _schema; private set => _schema = value; }
     /// <summary>Where names without a schema are looked for: one schema, or several with a \0 behind each.</summary>
     public string SearchPath => Dialect.Postgres ? _searchPath : _schema;
-    public TimeZoneInfo Zone { get; private set; } = database.Dialect.Postgres || database.Dialect.MySql ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
+    public TimeZoneInfo Zone { get; private set; } = database.Dialect.Postgres || database.Dialect.MySql || database.Dialect.Oracle ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
     public bool InTransaction => _tx != null && !_implicit;
     public bool Broken => false;
 
@@ -397,7 +398,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     public void Begin(IsolationLevel? level)
     {
-        if (_implicit || Dialect.MySql) Commit();
+        if (_implicit || Dialect.MySql || Dialect.Oracle) Commit();
         if (_tx != null) throw Err.Make("25001", "A transaction is active already.");
         _tx = new Tx { Level = level ?? _nextLevel ?? _level, Temporary = _temporary };
         if (Dialect.Postgres) (_tx.Now, _tx.Before, _tx.After) = (DateTimeOffset.UtcNow, _settings, _settings);
@@ -440,7 +441,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     public void Save(string name)
     {
-        if (_tx == null && Dialect.MySql) return;
+        if (_tx == null && (Dialect.MySql || Dialect.Oracle)) return;
         if (_tx == null) throw Err.Make("25P01", "A savepoint needs a transaction.");
         // In PostgreSQL, the one before is only hidden
         if (!Dialect.Postgres) _tx.Savepoints.RemoveAll(s => s.Name == name);
@@ -513,7 +514,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     }
 
     public StatementResult Execute(Script script, int index, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel) =>
-        Dialect.Postgres ? ExecutePg(script, index, values, types, deadline, cancel) : Dialect.MySql ? ExecuteMy(script, index, values, types, deadline, cancel) : Dialect.TSql ? ExecuteTSql(script.Statements[index], values, types, deadline, cancel) : Execute(script.Statements[index], values, types, deadline, cancel);
+        Dialect.Postgres ? ExecutePg(script, index, values, types, deadline, cancel) : Dialect.MySql ? ExecuteMy(script, index, values, types, deadline, cancel) : Dialect.Oracle ? ExecuteOra(script.Statements[index], values, types, deadline, cancel) : Dialect.TSql ? ExecuteTSql(script.Statements[index], values, types, deadline, cancel) : Execute(script.Statements[index], values, types, deadline, cancel);
 
     public StatementResult Execute(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
@@ -627,7 +628,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 var (changed, count) = new Ddl(Context(root, null, values, deadline, cancel, types)).Run(s);
                 root = changed;
                 if (s is TruncateStatement) root.Truncated = true;
-                result = new StatementResult(s is CreateTableStatement { As: not null } ? count : -1);
+                result = new StatementResult(s is CreateTableStatement { As: not null } && !Dialect.Oracle ? count : -1);
             }
             if (_tx == null && root.Temporary != null && Dialect.Postgres) EndTemporary(root);
             if (_tx == null) database.Commit(root, log);
@@ -672,6 +673,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 if (on && IdentityInsert != null && IdentityInsert != def.Id && Current.Catalog.Tables.FirstOrDefault(t => t.Id == IdentityInsert) is { } busy) throw Err.Make("55000", $"IDENTITY_INSERT is ON for table {busy.Name} already.");
                 IdentityInsert = on ? def.Id : IdentityInsert == def.Id ? null : IdentityInsert;
                 break;
+            case "ORACLE": SetOra(((string, string)[])s.Value!); break;
             case "NOCOUNT": NoCount = (bool)s.Value!; break;
             case "XACT_ABORT": AbortsAll = (bool)s.Value!; break;
             case "ISOLATION": _levelGiven = true; _level = s.Value as IsolationLevel? ?? _level; break;

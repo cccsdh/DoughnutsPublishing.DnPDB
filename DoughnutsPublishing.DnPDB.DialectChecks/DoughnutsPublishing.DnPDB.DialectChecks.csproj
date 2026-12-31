@@ -8,5 +8,6 @@
     <PackageReference Include="MySqlConnector" Version="2.5.0" />
     <PackageReference Include="Npgsql" Version="10.0.0" />
     <Content Include="Db2Runner.java" CopyToOutputDirectory="PreserveNewest" />
+    <PackageReference Include="Oracle.ManagedDataAccess.Core" Version="23.26.401" />
   </ItemGroup>
 </Project>

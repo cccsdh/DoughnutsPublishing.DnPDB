@@ -12,6 +12,7 @@ internal sealed partial class Parser
         if (_dialect.TSql && TSqlStatement() is { } other) return other;
         if (_dialect.Postgres && PgStatement() is { } own) return own;
         if (_dialect.MySql && MyStatement() is { } mine) return mine;
+        if (_dialect.Oracle && OracleStatement() is { } theirs) return theirs;
         if (IsSymbol("(") || StartsQuery()) return OfQuery(ParseQueryExpression());
         if (t.Kind != TokenKind.Word) throw Unexpected("a statement");
         if (_dialect.Db2Syntax && Db2Statement() is { } special) return special;
@@ -128,7 +129,7 @@ internal sealed partial class Parser
         var name = Name("a column name");
         // Some write the table's name in front
         string? table = null;
-        while (TrySymbol(".")) (table, name) = (name, _dialect.Db2Syntax || _dialect.TSql || _dialect.MySql ? Name("a column name") : throw Err.Syntax("Only the column name stands left of =.", position));
+        while (TrySymbol(".")) (table, name) = (name, _dialect.Db2Syntax || _dialect.TSql || _dialect.MySql || _dialect.Oracle ? Name("a column name") : throw Err.Syntax("Only the column name stands left of =.", position));
         if (_dialect.TSql && Current is { Kind: TokenKind.Symbol, Text: "+=" or "-=" or "*=" or "/=" or "%=" or "&=" or "|=" or "^=" } op) { _i++; return new Assignment([name], ParseExpr(), position) { Op = op.Text[..1] }; }
         if (!(_dialect.MySql && TrySymbol(":="))) ExpectSymbol("=");
         return new Assignment([name], ParseExprOrDefault(), position) { Table = table };
@@ -149,7 +150,7 @@ internal sealed partial class Parser
 
     private DeleteStatement ParseDelete()
     {
-        if (!Try("FROM") && !(_dialect.Db2Syntax && IsName)) throw Unexpected("FROM");
+        if (!Try("FROM") && !((_dialect.Db2Syntax || _dialect.Oracle) && IsName)) throw Unexpected("FROM");
         var position = Current.Start;
         var table = QualifiedName("a table name");
         var alias = Alias();
@@ -355,6 +356,7 @@ internal sealed partial class Parser
         {
             if (_dialect.Db2Syntax && Db2ColumnOption(column) is { } changed) { column = changed; continue; }
             if (_dialect.TSql && TSqlColumnOption(column) is { } other) { column = other; continue; }
+            if (_dialect.Oracle && OracleColumnOption(column) is { } theirs) { column = theirs; continue; }
             if (Try("DEFAULT")) { column = column with { Default = Source(ParseAdditive) }; continue; }
             if (Try("GENERATED"))
             {
@@ -488,6 +490,7 @@ internal sealed partial class Parser
             else if (Try("RESTART")) o = o with { Restart = true, RestartWith = Try("WITH") ? Whole() : null };
             else if (!identity && Try("AS")) o = o with { Type = ParseType() };
             else if (_dialect.Db2Syntax && (Try("NO", "CACHE") || Try("NO", "ORDER") || Try("ORDER") || Try("NOCACHE") || Try("NOORDER"))) { }
+            else if (_dialect.Oracle && OracleSequenceOption(identity, given, ref o)) { }
             else if (_dialect.TSql && Try("NO", "CACHE")) { }
             else if (Try("CACHE")) { Extension("CACHE", position); if (!_dialect.TSql || Current.Kind == TokenKind.Number) Whole(); }
             else if (identity && TrySymbol(",")) { }

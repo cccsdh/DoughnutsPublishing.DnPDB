@@ -59,7 +59,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
     private T? Find<T>(ObjectName n) where T : class =>
         temporary != null ? Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name) as T :
         IsPg && n.Schema == null ? c.Session.Path.Select(s => Catalog.Find(s, n.Name)).FirstOrDefault(o => o != null) as T :
-        (n.Schema != null ? Catalog.Find(n.Schema, n.Name) : Catalog.Find(c.Session.Schema, n.Name) ?? (Catalog.Dialect.MySql ? null : Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name))) as T;
+        (n.Schema != null ? Catalog.Find(n.Schema, n.Name) : Catalog.Find(c.Session.Schema, n.Name) ?? (Catalog.Dialect.MySql || Catalog.Dialect.Oracle ? null : Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name))) as T;
 
     private TableDef Table(ObjectName n) => Find<TableDef>(n) ?? throw Binder.NoTable(Catalog, n);
 
@@ -229,7 +229,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
         return new ColumnDef(s.Name, s.Type)
         {
             Nullable = !s.NotNull && s.Identity == null && !s.Constraints.Exists(k => k is KeySpec { Primary: true }),
-            Default = s.Default?.Sql, DefaultName = s.DefaultName, Generated = s.Generated?.Sql, Identity = s.Identity == null ? null : Identity(s.Type, s.Identity, s.IdentityAlways)
+            Default = s.Default?.Sql, DefaultName = s.DefaultName, Generated = s.Generated?.Sql, Identity = s.Identity == null ? null : Identity(s.Type, s.Identity, s.IdentityAlways), Stored = s.Stored
         };
     }
 
@@ -254,6 +254,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
             SqlTypeCode.SmallInt => (short.MinValue, short.MaxValue),
             SqlTypeCode.Integer => (int.MinValue, int.MaxValue),
             SqlTypeCode.BigInt => (long.MinValue, long.MaxValue),
+            SqlTypeCode.Numeric when type.Variant == Variant.Number => (long.MinValue, long.MaxValue),
             _ => throw Err.Make("42804", $"Generated numbers need a whole-number type, not {type}.")
         };
         var up = o.Increment > 0;
