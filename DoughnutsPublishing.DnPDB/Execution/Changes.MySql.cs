@@ -120,6 +120,6 @@ internal sealed class RowsMyPlan(RowsOfTable[] tables, Op source, bool ignores) 
             else foreach (var (old, row) in all[i]) if (!c.Root.Table(t.Id).Taken(row!, old[^1].Bits) && w.HasTargets(t, row!)) w.Update(t, [(old, row!)]);
         }
         w.Finish();
-        return new ChangeResult(count, None, None);
+        return tables.Length > 1 ? new ChangeResult(count, None, None) : new ChangeResult(count, all[0].ConvertAll(p => p.Old), tables[0].Set == null ? None : all[0].ConvertAll(p => p.New!));
     }
 }

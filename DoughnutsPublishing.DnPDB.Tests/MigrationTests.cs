@@ -76,6 +76,7 @@ public class MigrationTests
     [DataRow("Dialect=DB2;Database=")]
     [DataRow("Dialect=SQLSERVER;Database=")]
     [DataRow("Dialect=POSTGRESQL;Database=")]
+    [DataRow("Dialect=MYSQL;Database=")]
     public async Task Migrate_UpDownAndUp(string kind)
     {
         var text = kind + (kind == "File=" ? Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".db") : Guid.NewGuid().ToString());
@@ -83,14 +84,16 @@ public class MigrationTests
         Assert.AreEqual(2, (await db.Database.GetPendingMigrationsAsync()).Count());
         var migrator = db.GetService<IMigrator>();
         await migrator.MigrateAsync("First");
-        await db.Database.ExecuteSqlRawAsync("INSERT INTO \"People\"(\"Name\") VALUES ('Bob'), (NULL)");
+        // MySQL has backticks for names, and CONCAT
+        string Sql(string text) => kind.Contains("MYSQL") ? text.Replace('"', '`') : text;
+        await db.Database.ExecuteSqlRawAsync(Sql("INSERT INTO \"People\"(\"Name\") VALUES ('Bob'), (NULL)"));
         db.Database.Migrate();
         Assert.AreEqual("", string.Join(',', db.Database.GetPendingMigrations()));
-        Assert.AreEqual("Ann|30,Bob|18,|18", string.Join(',', db.Database.SqlQueryRaw<string>("SELECT \"FullName\" || '|' || CAST(\"Age\" AS VARCHAR(5)) AS \"Value\" FROM \"People\"").AsEnumerable().Order(StringComparer.Ordinal)));
+        Assert.AreEqual("Ann|30,Bob|18,|18", string.Join(',', db.Database.SqlQueryRaw<string>(kind.Contains("MYSQL") ? "SELECT CONCAT(FullName, '|', Age) AS Value FROM People" : "SELECT \"FullName\" || '|' || CAST(\"Age\" AS VARCHAR(5)) AS \"Value\" FROM \"People\"").AsEnumerable().Order(StringComparer.Ordinal)));
         await migrator.MigrateAsync("First");
-        Assert.AreEqual(2, db.Database.SqlQueryRaw<long>("SELECT COUNT(\"Id\") AS \"Value\" FROM \"People\"").Single());
+        Assert.AreEqual(2, db.Database.SqlQueryRaw<long>(Sql("SELECT COUNT(\"Id\") AS \"Value\" FROM \"People\"")).Single());
         await migrator.MigrateAsync("0");
-        Assert.AreEqual(0, db.Database.SqlQueryRaw<long>("SELECT COUNT(*) AS \"Value\" FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'People'").Single());
+        Assert.AreEqual(0, db.Database.SqlQueryRaw<long>(Sql("SELECT COUNT(*) AS \"Value\" FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'People'")).Single());
         await migrator.MigrateAsync();
         Assert.IsTrue(await db.Database.EnsureDeletedAsync());
     }

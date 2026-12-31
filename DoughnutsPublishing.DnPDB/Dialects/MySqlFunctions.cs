@@ -17,6 +17,8 @@ internal static class MySqlFunctions
         ["LN"] = x => x <= 0 ? double.NaN : Math.Log(x), ["LOG10"] = x => x <= 0 ? double.NaN : Math.Log10(x), ["LOG2"] = x => x <= 0 ? double.NaN : Math.Log2(x), ["SQRT"] = Math.Sqrt, ["ASIN"] = Math.Asin, ["ACOS"] = Math.Acos
     };
 
+    private static readonly HashSet<string> OnBytes = ["UPPER", "UCASE", "LOWER", "LCASE", "LEFT", "RIGHT", "SUBSTRING_INDEX", "REPLACE", "INSERT", "TRIM", "LTRIM", "RTRIM", "LPAD", "RPAD", "REVERSE"];
+
     public static X? Bind(Binder b, FunctionExpr f, X[] a)
     {
         if (Floats.TryGetValue(f.Name, out var math) && !(f.Name == "ATAN" && a.Length == 2))
@@ -24,6 +26,15 @@ internal static class MySqlFunctions
             Need(1);
             var one = N(0);
             return Call(SqlType.Double, [one], v => Finite(math(v[0].AsDouble), f.Name));
+        }
+        if (OnBytes.Contains(f.Name) && Array.Exists(a, x => x.Type.IsBinary))
+        {
+            // Bytes have no case, and in between they are characters, so that each stays what it is
+            if (f.Name is "UPPER" or "UCASE" or "LOWER" or "LCASE") return a[0];
+            var each = SqlType.VarChar with { Variant = Variant.Bin0900 };
+            // The side for TRIM is a constant, and stays one
+            var texts = Array.ConvertAll(a, x => f.Name == "TRIM" && a.Length == 3 && ReferenceEquals(x, a[2]) ? x : x.Type.IsBinary || x.Type.IsString ? new XCall("BYTES", each, [b.ToMy(x, SqlType.VarBinary)], (_, v) => SqlValue.Str(Encoding.Latin1.GetString(v[0].AsBytes))) : x);
+            return new XCall(f.Name, SqlType.VarBinary, [Bind(b, f, texts)!], (_, v) => SqlValue.Bytes(Encoding.Latin1.GetBytes(v[0].AsString)));
         }
         switch (f.Name)
         {
@@ -121,6 +132,15 @@ internal static class MySqlFunctions
                 var scale = places is XConst { Value: { IsNull: false } n } ? (int)Math.Clamp(n.Bits, 0, most) : most;
                 return Call(MySqlText.Decimals(scale), [x, places], v => SqlValue.Dec(Round(v[0].AsDecimal, v[1].Bits, cuts, scale)));
             }
+            // As Math.Round of .NET, for EF Core
+            case "DNPDB_ROUND":
+            {
+                Need(1, 2);
+                var x = N(0);
+                var places = a.Length == 1 ? new XConst(SqlValue.Int(0), SqlType.BigInt) : I(1);
+                if (x.Type.IsFloat) return Call(SqlType.Double, [x, places], v => SqlValue.Dbl(Math.Round(v[0].AsDouble, (int)Math.Clamp(v[1].Bits, 0, 15))));
+                return MySqlText.IsWhole(x.Type) ? x : Call(x.Type, [x, places], v => SqlValue.Dec(Convert.Rescale(decimal.Round(v[0].AsDecimal, (int)Math.Clamp(v[1].Bits, 0, 28)), x.Type.Scale)));
+            }
             case "POW" or "POWER":
                 Need(2);
                 return Call(SqlType.Double, [N(0), N(1)], v => Math.Pow(v[0].AsDouble, v[1].AsDouble) is var p && double.IsInfinity(p) ? throw Err.Make("22003", $"The result of {f.Name} is out of range for double.").As(1690) : Finite(p, f.Name));
@@ -200,6 +220,16 @@ internal static class MySqlFunctions
             case "LOCATE" or "INSTR":
             {
                 if (f.Name == "LOCATE") Need(2, 3); else Need(2);
+                // In bytes, a character without a meaning counts too
+                if (a[0].Type.IsBinary || a[1].Type.IsBinary)
+                {
+                    X[] bytes = f.Name == "LOCATE" ? [B(0), B(1)] : [B(1), B(0)];
+                    return Call(SqlType.BigInt, a.Length == 3 ? [.. bytes, I(2)] : bytes, v =>
+                    {
+                        var (w, s, from) = (v[0].AsBytes, v[1].AsBytes, v.Length == 3 ? v[2].Bits - 1 : 0);
+                        return SqlValue.Int(from < 0 || from > s.Length || s.AsSpan((int)from).IndexOf(w) is not (>= 0 and var at) ? 0 : from + at + 1);
+                    });
+                }
                 var (what, where) = f.Name == "LOCATE" ? (T(0), T(1)) : (T(1), T(0));
                 return Call(SqlType.BigInt, a.Length == 3 ? [what, where, I(2)] : [what, where], v =>
                 {
@@ -252,6 +282,7 @@ internal static class MySqlFunctions
             case "REVERSE":
                 Need(1);
                 return Call(OfText(0), [T(0)], v => { var e = StringInfo.GetTextElementEnumerator(v[0].AsString); var s = new Stack<string>(); while (e.MoveNext()) s.Push(e.GetTextElement()); return SqlValue.Str(string.Concat(s)); });
+            case "STRCMP" when a.Length == 2 && (a[0].Type.IsBinary || a[1].Type.IsBinary): return Call(SqlType.BigInt, [B(0), B(1)], v => SqlValue.Int(Math.Sign(v[0].AsBytes.AsSpan().SequenceCompareTo(v[1].AsBytes))));
             case "STRCMP": { Need(2); var (l, r) = b.MatchTexts(a[0], a[1], f.Pos); return Call(SqlType.BigInt, [l, r], v => SqlValue.Int(Math.Sign(SqlValue.Compare(v[0], v[1])))); }
             case "ASCII": Need(1); return Call(SqlType.BigInt, [B(0)], v => SqlValue.Int(v[0].AsBytes is [var c, ..] ? c : 0));
             case "ORD":

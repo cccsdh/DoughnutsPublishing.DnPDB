@@ -133,6 +133,8 @@ internal static class Clr
                 if (type == typeof(DateTime)) return v.AsDateTimeOffset.UtcDateTime;
                 break;
             case Kind.IntervalDT when type == typeof(TimeSpan): return new TimeSpan(v.Bits);
+            // TIME of MySQL
+            case Kind.IntervalDT when type == typeof(TimeOnly) && t == MySqlText.Time(t.Scale) && v.Bits is >= 0 and < TimeSpan.TicksPerDay: return new TimeOnly(v.Bits);
             case Kind.Interval:
                 if (type == typeof(TimeSpan)) return Span(v);
                 if (type == typeof(DnpDbInterval)) return new DnpDbInterval(v.IntervalMonths, v.IntervalDays, new TimeSpan(v.Bits));

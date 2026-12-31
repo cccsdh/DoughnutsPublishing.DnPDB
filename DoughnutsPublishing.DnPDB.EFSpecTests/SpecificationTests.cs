@@ -33,14 +33,14 @@ public class DnpNorthwindContext(DbContextOptions options) : NorthwindRelational
     public async Task SeedAsync()
     {
         await NorthwindData.SeedAsync(this);
-        await Database.ExecuteSqlRawAsync("""
+        await Database.ExecuteSqlRawAsync(DnpTestStore.InDialect("""
             CREATE TABLE "ProductViews"("ProductID" INTEGER, "ProductName" VARCHAR, "CategoryName" VARCHAR);
             CREATE VIEW "Alphabetical list of products" AS SELECT * FROM "ProductViews";
             ALTER TABLE "Products" ADD COLUMN "UnitsOnOrder" INTEGER DEFAULT 0;
             ALTER TABLE "Products" ADD COLUMN "ReorderLevel" INTEGER DEFAULT 0;
-            """);
+            """));
         foreach (var p in new NorthwindData().Set<ProductView>())
-            await Database.ExecuteSqlInterpolatedAsync($"INSERT INTO \"ProductViews\" VALUES ({p.ProductID}, {p.ProductName}, {p.CategoryName})");
+            await Database.ExecuteSqlRawAsync(DnpTestStore.InDialect("INSERT INTO \"ProductViews\" VALUES ({0}, {1}, {2})"), p.ProductID, p.ProductName, p.CategoryName);
     }
 }
 
@@ -215,7 +215,7 @@ public partial class UpdatesTests(UpdatesTests.UpdatesFixture fixture) : Updates
         protected override void OnModelCreating(ModelBuilder model, DbContext context)
         {
             base.OnModelCreating(model, context);
-            model.Entity<ProductBase>().Property(p => p.Id).HasDefaultValueSql("RANDOM_UUID()");
+            model.Entity<ProductBase>().Property(p => p.Id).HasDefaultValueSql(DnpTestStore.MySql ? "UUID()" : "RANDOM_UUID()");
         }
 
         protected override ITestStoreFactory TestStoreFactory => DnpTestStoreFactory.Instance;

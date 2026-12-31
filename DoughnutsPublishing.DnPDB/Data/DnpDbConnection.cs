@@ -34,6 +34,8 @@ public sealed class DnpDbConnection : DbConnection
     }
 
     public override string Database => _settings.Database;
+    /// <summary>The SQL dialect of the open database. Before, that of the connection string, or null when it does not say.</summary>
+    public DnpDialect? Dialect => Session?.Dialect.Id ?? _settings.Dialect;
     public override string DataSource => _settings.Server is { } server ? $"{server}:{_settings.Port}" : _settings.File ?? "";
     public override string ServerVersion => typeof(DnpDbConnection).Assembly.GetName().Version!.ToString(3);
     public override ConnectionState State => Session == null ? ConnectionState.Closed : Session.Broken ? ConnectionState.Broken : ConnectionState.Open;
@@ -114,7 +116,8 @@ public sealed class DnpDbConnection : DbConnection
             _ => throw new NotSupportedException($"Isolation level {isolationLevel} is not supported.")
         };
         var session = Require();
-        if (session.InTransaction) throw new InvalidOperationException("The connection has a transaction already.");
+        // One that SET autocommit = 0 of MySQL has begun ends here
+        if (session.InTransaction && !(session.Dialect.MySql && Transaction == null)) throw new InvalidOperationException("The connection has a transaction already.");
         session.Begin(level);
         return Transaction = new DnpDbTransaction(this, level);
     }
@@ -179,7 +182,7 @@ public sealed class DnpDbConnection : DbConnection
     /// <summary>A view of INFORMATION_SCHEMA by its name, such as Tables or Columns. Restrictions compare its first columns.</summary>
     public override DataTable GetSchema(string collectionName, string?[]? restrictionValues)
     {
-        var view = Information.Find(collectionName.ToUpperInvariant(), Dialect.Iso) ?? throw new ArgumentException($"There is no collection {collectionName}.", nameof(collectionName));
+        var view = Information.Find(collectionName.ToUpperInvariant(), Engine.Dialect.Iso) ?? throw new ArgumentException($"There is no collection {collectionName}.", nameof(collectionName));
         using var c = CreateCommand();
         c.CommandText = $"SELECT * FROM INFORMATION_SCHEMA.{view.Name}";
         for (var i = 0; i < (restrictionValues?.Length ?? 0); i++)

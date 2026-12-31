@@ -124,13 +124,18 @@ internal static class MySqlDates
             }
             case "FROM_DAYS": Need(1); return Call(SqlType.Date, [I(0)], v => v[0].Bits - 366 is >= 0 and <= 3652058 and var n ? SqlValue.Date(DateOnly.FromDayNumber((int)n)) : SqlValue.Null);
             case "DATEDIFF": Need(2); return Call(SqlType.BigInt, [D(0), D(1)], v => SqlValue.Int(v[0].Bits / TimeSpan.TicksPerDay - v[1].Bits / TimeSpan.TicksPerDay));
-            case "TIMEDIFF":
+            // What .NET has and MySQL has not, for EF Core. A span has no limit here
+            case "DNPDB_SECONDS": Need(1); return Call(SqlType.Double, [Span(0)], v => SqlValue.Dbl(v[0].Bits / (double)TimeSpan.TicksPerSecond));
+            case "DNPDB_SPAN": Need(1); return Call(MySqlText.Time(6), [b.NumberMy(a[0])], v => SqlValue.Span((long)Math.Round(v[0].AsDouble * 1_000_000) * TimeSpan.TicksPerMicrosecond));
+            case "DNPDB_CLOCK": Need(1); return Call(MySqlText.Time(6), [Span(0)], v => SqlValue.Span((v[0].Bits % TimeSpan.TicksPerDay + TimeSpan.TicksPerDay) % TimeSpan.TicksPerDay));
+            case "TIMEDIFF" or "DNPDB_DIFFERENCE":
             {
                 Need(2);
                 var type = MySqlText.Time(Math.Max(ScaleOf(0), ScaleOf(1)));
                 bool Dated(X x) => x.Type.IsDateTime || x is XConst { Value: { Kind: Kind.String } s } && s.AsString.IndexOf('-', 1) > 0;
                 var dated = a[0].Type.IsNull || a[1].Type.IsNull || Dated(a[0]) || Dated(a[1]);
                 if (dated && (a[0].Type.Code == SqlTypeCode.IntervalDT || a[1].Type.Code == SqlTypeCode.IntervalDT)) return new XConst(SqlValue.Null, type);
+                if (f.Name != "TIMEDIFF") return Call(type, dated ? [D(0), D(1)] : [Span(0), Span(1)], v => SqlValue.Span(v[0].Bits - v[1].Bits));
                 return Call(type, dated ? [D(0), D(1)] : [Span(0), Span(1)], v => SqlValue.Span(Math.Clamp(v[0].Bits - v[1].Bits, -MySqlText.MaxTime, MySqlText.MaxTime)));
             }
             case "TIMESTAMPDIFF":

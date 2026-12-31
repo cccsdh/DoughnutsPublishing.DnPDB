@@ -1,10 +1,11 @@
 using System.Data;
+using DoughnutsPublishing.DnPDB.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 
 namespace DoughnutsPublishing.DnPDB.EntityFrameworkCore.Storage;
 
 /// <summary>.NET types and the DnPDB types that store them.</summary>
-public sealed class DnpTypeMappingSource(TypeMappingSourceDependencies dependencies, RelationalTypeMappingSourceDependencies relationalDependencies)
+public sealed class DnpTypeMappingSource(TypeMappingSourceDependencies dependencies, RelationalTypeMappingSourceDependencies relationalDependencies, DnpSingletonOptions options)
     : RelationalTypeMappingSource(dependencies, relationalDependencies)
 {
     private static readonly RelationalTypeMapping
@@ -48,6 +49,7 @@ public sealed class DnpTypeMappingSource(TypeMappingSourceDependencies dependenc
 
     protected override RelationalTypeMapping? FindMapping(in RelationalTypeMappingInfo info)
     {
+        if (options.MySql) return MySqlTypes.Find(info) ?? base.FindMapping(info);
         var clr = info.ClrType;
         if (info.StoreTypeName is { } store)
         {

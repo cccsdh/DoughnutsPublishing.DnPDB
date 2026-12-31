@@ -1,13 +1,14 @@
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
+using DoughnutsPublishing.DnPDB.EntityFrameworkCore.Infrastructure;
 
 namespace DoughnutsPublishing.DnPDB.EntityFrameworkCore.Migrations;
 
 /// <summary>The table of applied migrations, and the lock that lets one migrator work at a time.</summary>
-public sealed class DnpHistoryRepository(HistoryRepositoryDependencies dependencies) : HistoryRepository(dependencies)
+public sealed class DnpHistoryRepository(HistoryRepositoryDependencies dependencies, DnpSingletonOptions options) : HistoryRepository(dependencies)
 {
     protected override string ExistsSql => $"""
-        SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = {Literal(TableName)} AND TABLE_SCHEMA = {(TableSchema == null ? "CURRENT_SCHEMA" : Literal(TableSchema))}
+        SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = {Literal(TableName)} AND TABLE_SCHEMA = {(TableSchema == null ? (options.MySql ? "DATABASE()" : "CURRENT_SCHEMA") : Literal(TableSchema))}
         """;
 
     private string Literal(string s) => Dependencies.TypeMappingSource.GetMapping(typeof(string)).GenerateSqlLiteral(s);

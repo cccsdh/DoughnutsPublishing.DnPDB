@@ -395,7 +395,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     public void Begin(IsolationLevel? level)
     {
-        if (_implicit) Commit();
+        if (_implicit || Dialect.MySql) Commit();
         if (_tx != null) throw Err.Make("25001", "A transaction is active already.");
         _tx = new Tx { Level = level ?? _nextLevel ?? _level, Temporary = _temporary };
         if (Dialect.Postgres) (_tx.Now, _tx.Before, _tx.After) = (DateTimeOffset.UtcNow, _settings, _settings);
@@ -438,6 +438,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     public void Save(string name)
     {
+        if (_tx == null && Dialect.MySql) return;
         if (_tx == null) throw Err.Make("25P01", "A savepoint needs a transaction.");
         // In PostgreSQL, the one before is only hidden
         if (!Dialect.Postgres) _tx.Savepoints.RemoveAll(s => s.Name == name);

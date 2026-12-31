@@ -23,7 +23,8 @@ public sealed class DnpDbTransaction : DbTransaction
     public override void Commit()
     {
         var session = Session;
-        if (!session.InTransaction) throw new InvalidOperationException("The transaction was ended by an SQL statement.");
+        // In MySQL, a change of a definition commits, and the program goes on as if nothing were
+        if (!session.InTransaction && !session.Dialect.MySql) throw new InvalidOperationException("The transaction was ended by an SQL statement.");
         End();
         session.Commit();
     }

@@ -97,6 +97,17 @@ public class EntityFrameworkOnPostgreSqlTests : EntityFrameworkTests
 }
 
 [TestClass]
+public class EntityFrameworkOnMySqlTests : EntityFrameworkTests
+{
+    protected override DnpDialect Dialect => DnpDialect.MySql;
+    protected override int SmallestTicks => 10;
+    protected override bool KeepsOffsets => false;
+    protected override bool BackslashEscapes => true;
+    protected override int QuotientScale => 6;
+    protected override string DuplicateKey => "23000";
+}
+
+[TestClass]
 public class DialectTests
 {
     private readonly string _folder = Path.Combine(Path.GetTempPath(), "dnpdb_" + Guid.NewGuid().ToString("N"));

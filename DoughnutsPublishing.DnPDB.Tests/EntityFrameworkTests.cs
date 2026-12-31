@@ -4,7 +4,7 @@ using DoughnutsPublishing.DnPDB.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 
-#pragma warning disable EF1002 // the interpolated parts are names made up here
+#pragma warning disable EF1002, EF1003 // the interpolated parts are names made up here
 
 namespace DoughnutsPublishing.DnPDB.Tests;
 
@@ -124,6 +124,9 @@ public class EntityFrameworkTests
     protected virtual bool KeepsOffsets => true;
     /// <summary>Whether LIKE without ESCAPE takes a backslash as one.</summary>
     protected virtual bool BackslashEscapes => false;
+    protected virtual string DuplicateKey => "23505";
+    /// <summary>Names as the dialect writes them.</summary>
+    private string Sql(string text) => Dialect == DnpDialect.MySql ? text.Replace('"', '`') : text;
 
     /// <summary>Lets the same tests run through a server.</summary>
     protected virtual string Through(string text) => text;
@@ -213,7 +216,7 @@ public class EntityFrameworkTests
                 var value = property.PropertyInfo!.GetValue(e);
                 if (value == null) continue;
                 var literal = property.GetRelationalTypeMapping().GenerateSqlLiteral(value);
-                var count = (await db.Database.SqlQueryRaw<int>($"SELECT COUNT(*) AS \"Value\" FROM \"{_schema}\".\"Everythings\" WHERE \"{property.Name}\" = {literal}").ToListAsync()).Single();
+                var count = (await db.Database.SqlQueryRaw<int>(Sql($"SELECT COUNT(*) AS \"Value\" FROM \"{_schema}\".\"Everythings\" WHERE \"{property.Name}\" = ") + literal).ToListAsync()).Single();
                 Assert.AreEqual(1, count, $"{property.Name} = {literal}");
             }
             Assert.IsTrue(await db.Everythings.AnyAsync(x => x.Id == e.Id && x.Zoned == e.Zoned.ToUniversalTime() && x.Span == e.Span && x.Precise == e.Precise && x.Time == e.Time));
@@ -265,7 +268,7 @@ public class EntityFrameworkTests
         Assert.HasCount(3, await db.Batches.Include(b => b.Items).OrderBy(b => b.Id).Take(5).ToListAsync());
         Assert.AreEqual(3, await db.Items.Select(i => i.Batch!.Name).Union(db.Batches.Select(b => b.Name)).CountAsync());
         Assert.HasCount(2, await db.Items.GroupBy(i => i.BatchId).Select(g => g.OrderByDescending(i => i.Amount).First()).ToListAsync());
-        Assert.HasCount(1, await db.Batches.FromSqlRaw($"SELECT * FROM \"{_schema}\".\"Batches\" WHERE \"Name\" = {{0}}", "two").Where(b => b.Id > 0).ToListAsync());
+        Assert.HasCount(1, await db.Batches.FromSqlRaw(Sql($"SELECT * FROM \"{_schema}\".\"Batches\" WHERE \"Name\" = {{0}}"), "two").Where(b => b.Id > 0).ToListAsync());
     }
 
     [TestMethod]
@@ -330,6 +333,23 @@ public class EntityFrameworkTests
     }
 
     [TestMethod]
+    public async Task Arguments_CanBeCalculated()
+    {
+        await SeedAsync();
+        await using var db = Open();
+        var (one, two) = (1, 2);
+        var r = await db.Items.Where(i => i.Code == "A-1").Select(i => new
+        {
+            Days = i.Created.AddDays(i.Code!.Length - one), Months = i.Created.AddMonths(i.Code.Length + one), Span = i.Created - i.Created.AddHours(-(i.Code.Length + one)),
+            Cut = i.Code.Substring(i.Code.Length - two, one), Left = (i.Code.Length + one) << (one + one), Right = -(i.Code.Length + two) >> one, Whole = (i.Code.Length + two) / two,
+            Far = (i.Created - new DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero)).TotalDays
+        }).SingleAsync();
+        Assert.AreEqual((Noon.AddDays(2), Noon.AddMonths(4), TimeSpan.FromHours(4)), (r.Days, r.Months, r.Span));
+        Assert.AreEqual(("-", 16, -5 >> 1, 2, 8825.5), (r.Cut, r.Left, r.Right, r.Whole, r.Far));
+        Assert.AreEqual(1, await db.Items.CountAsync(i => i.Created - new DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero) > TimeSpan.FromDays(8827)));
+    }
+
+    [TestMethod]
     public async Task ExecuteUpdateAndDelete()
     {
         await SeedAsync();
@@ -370,7 +390,7 @@ public class EntityFrameworkTests
         db.ChangeTracker.Clear();
         db.Add(new Account { Key = "k" });
         var error = await Assert.ThrowsExactlyAsync<DbUpdateException>(() => db.SaveChangesAsync());
-        Assert.AreEqual("23505", ((DnpDbException)error.InnerException!).SqlState);
+        Assert.AreEqual(DuplicateKey, ((DnpDbException)error.InnerException!).SqlState);
     }
 
     [TestMethod]

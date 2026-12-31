@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
+using DoughnutsPublishing.DnPDB.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Metadata;
@@ -12,7 +13,7 @@ using Microsoft.Extensions.Logging;
 namespace DoughnutsPublishing.DnPDB.EntityFrameworkCore.Design;
 
 /// <summary>Reads the tables, views and sequences of a database, for dotnet ef dbcontext scaffold.</summary>
-public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.Scaffolding> logger) : DatabaseModelFactory
+public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.Scaffolding> logger, DnpSingletonOptions singleton) : DatabaseModelFactory
 {
     public override DatabaseModel Create(string connectionString, DatabaseModelFactoryOptions options)
     {
@@ -34,8 +35,11 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
 
     private DatabaseModel Read(DbConnection connection, DatabaseModelFactoryOptions options)
     {
+        var mySql = connection is DnpDbConnection { Dialect: DnpDialect.MySql };
+        // Types are looked up afterwards
+        singleton.Dialect = mySql ? DnpDialect.MySql : DnpDialect.Iso;
         // Without a schema, EF means that of the connection
-        var normal = Query(connection, "VALUES (CURRENT_SCHEMA)").Single().Text(0);
+        var normal = Query(connection, mySql ? "SELECT DATABASE()" : "VALUES (CURRENT_SCHEMA)").Single().Text(0);
         var model = new DatabaseModel { DatabaseName = connection.Database };
         var tables = new Dictionary<(string Schema, string Name), DatabaseTable>();
         var wanted = new Filter(options);
@@ -50,7 +54,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         }
         foreach (var missing in wanted.Unused()) logger.Logger.LogWarning("There is no {What}, so nothing was made for it.", missing);
 
-        foreach (var r in Query(connection, """
+        foreach (var r in Query(connection, mySql ? MySqlColumns : """
             SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, IS_IDENTITY, GENERATION_EXPRESSION
             FROM INFORMATION_SCHEMA.COLUMNS WHERE UPPER(TABLE_SCHEMA) NOT IN ('INFORMATION_SCHEMA', 'PG_CATALOG') ORDER BY 1, 2, ORDINAL_POSITION
             """))
@@ -73,7 +77,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         foreach (var r in Query(connection, "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, CONSTRAINT_TYPE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE')"))
             constraints[(r.Text(0), r.Text(1), r.Text(2))] = r.Text(3);
 
-        var indexes = Query(connection, """
+        var indexes = Query(connection, mySql ? MySqlIndexes : """
             SELECT i.TABLE_SCHEMA, i.TABLE_NAME, i.INDEX_NAME, i.IS_UNIQUE, i.IS_CONSTRAINT, c.COLUMN_NAME
             FROM INFORMATION_SCHEMA.INDEXES i JOIN INFORMATION_SCHEMA.INDEX_COLUMNS c
               ON c.TABLE_SCHEMA = i.TABLE_SCHEMA AND c.TABLE_NAME = i.TABLE_NAME AND c.INDEX_NAME = i.INDEX_NAME
@@ -82,6 +86,8 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         foreach (var group in indexes.GroupBy(r => (Schema: r.Text(0), Table: r.Text(1), Name: r.Text(2))))
         {
             if (!tables.TryGetValue((group.Key.Schema, group.Key.Table), out var table)) continue;
+            // One on an expression has no place in a model
+            if (group.Any(r => r.Maybe(5) == null)) continue;
             var columns = group.Select(r => Column(table, r.Text(5))).ToList();
             if (group.First().Text(4) == "NO")
             {
@@ -102,7 +108,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
             }
         }
 
-        var foreign = Query(connection, """
+        var foreign = Query(connection, mySql ? MySqlKeys : """
             SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME, DELETE_RULE
             FROM INFORMATION_SCHEMA.FOREIGN_KEY_COLUMNS ORDER BY 1, 2, 3, ORDINAL_POSITION
             """);
@@ -135,7 +141,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
             table.ForeignKeys.Add(key);
         }
 
-        foreach (var r in Query(connection, "SELECT SEQUENCE_SCHEMA, SEQUENCE_NAME, DATA_TYPE, START_VALUE, MINIMUM_VALUE, MAXIMUM_VALUE, INCREMENT, CYCLE_OPTION FROM INFORMATION_SCHEMA.SEQUENCES ORDER BY 1, 2"))
+        foreach (var r in mySql ? [] : Query(connection, "SELECT SEQUENCE_SCHEMA, SEQUENCE_NAME, DATA_TYPE, START_VALUE, MINIMUM_VALUE, MAXIMUM_VALUE, INCREMENT, CYCLE_OPTION FROM INFORMATION_SCHEMA.SEQUENCES ORDER BY 1, 2"))
         {
             if (!wanted.HasSchema(r.Text(0))) continue;
             var (type, start, min, max, step) = (r.Text(2), r.Number(3), r.Number(4), r.Number(5), r.Number(6));
@@ -151,6 +157,27 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         return model;
     }
 
+    // ---- What MySQL has in its place
+
+    private const string MySqlColumns = """
+        SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE,
+            CASE WHEN COLUMN_DEFAULT IS NULL OR EXTRA LIKE '%DEFAULT_GENERATED%' OR COLUMN_DEFAULT LIKE 'b''%' THEN COLUMN_DEFAULT ELSE CONCAT('''', REPLACE(REPLACE(COLUMN_DEFAULT, '\\', '\\\\'), '''', ''''''), '''') END,
+            IF(EXTRA LIKE '%auto_increment%', 'YES', 'NO'), NULLIF(GENERATION_EXPRESSION, '')
+        FROM INFORMATION_SCHEMA.COLUMNS WHERE UPPER(TABLE_SCHEMA) <> 'INFORMATION_SCHEMA' ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION
+        """;
+
+    private const string MySqlIndexes = """
+        SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, IF(NON_UNIQUE = 0, 'YES', 'NO'), IF(INDEX_NAME = 'PRIMARY', 'YES', 'NO'), COLUMN_NAME
+        FROM INFORMATION_SCHEMA.STATISTICS ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX
+        """;
+
+    private const string MySqlKeys = """
+        SELECT k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, r.DELETE_RULE
+        FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE k JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS r
+          ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.TABLE_NAME = k.TABLE_NAME AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+        WHERE k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION
+        """;
+
     private static string? Short(string schema, string normal) => schema == normal ? null : schema;
     private static IEnumerable<IList<DatabaseColumn>> Keys(DatabaseTable t) =>
         (t.PrimaryKey is { } primary ? new[] { primary.Columns } : []).Concat(t.UniqueConstraints.Select(u => u.Columns)).Concat(t.Indexes.Where(i => i.IsUnique).Select(i => i.Columns));
@@ -163,19 +190,22 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
     private static object? Literal(string sql, string type)
     {
         var c = CultureInfo.InvariantCulture;
-        switch (type.Split('(')[0])
+        // MySQL shows any plain value as a text
+        if (type.Length > 0 && char.IsLower(type[0]) && sql is ['\'', .. var plain, '\''] && !type.Contains("char") && !type.Contains("text")) sql = plain;
+        if (type == "tinyint(1)") return sql switch { "1" => true, "0" => false, _ => null };
+        switch (type.Split('(')[0].ToUpperInvariant())
         {
             case "BOOLEAN": return sql.ToUpperInvariant() switch { "TRUE" => true, "FALSE" => false, _ => null };
             case "TINYINT": return sbyte.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var i8) ? i8 : null;
             case "SMALLINT": return short.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var i16) ? i16 : null;
-            case "INTEGER": return int.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var i32) ? i32 : null;
+            case "INTEGER" or "INT": return int.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var i32) ? i32 : null;
             case "BIGINT": return long.TryParse(sql, NumberStyles.AllowLeadingSign, c, out var i64) ? i64 : null;
-            case "NUMERIC": return decimal.TryParse(sql, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, c, out var d) ? d : null;
+            case "NUMERIC" or "DECIMAL": return decimal.TryParse(sql, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, c, out var d) ? d : null;
             case "VARCHAR" or "CLOB":
                 if (sql.Length < 2 || sql[0] != '\'' || sql[^1] != '\'') return null;
                 var text = sql[1..^1];
                 // A lone quote means that it is more than one literal
-                return text.Replace("''", "").Contains('\'') ? null : text.Replace("''", "'");
+                return text.Replace("''", "").Contains('\'') ? null : char.IsLower(type[0]) ? text.Replace("''", "'").Replace(@"\\", @"\") : text.Replace("''", "'");
             default: return null;
         }
     }

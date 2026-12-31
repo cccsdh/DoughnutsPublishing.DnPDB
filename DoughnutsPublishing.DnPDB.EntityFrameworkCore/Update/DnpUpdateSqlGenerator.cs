@@ -1,4 +1,5 @@
 using System.Text;
+using DoughnutsPublishing.DnPDB.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Update;
 
 namespace DoughnutsPublishing.DnPDB.EntityFrameworkCore.Update;
@@ -7,7 +8,7 @@ namespace DoughnutsPublishing.DnPDB.EntityFrameworkCore.Update;
 /// INSERT, UPDATE and DELETE for SaveChanges. ISO SQL has no RETURNING; it selects from the change instead:
 /// <c>SELECT ... FROM FINAL TABLE (INSERT ...)</c>.
 /// </summary>
-public sealed class DnpUpdateSqlGenerator(UpdateSqlGeneratorDependencies dependencies) : UpdateSqlGenerator(dependencies)
+public sealed class DnpUpdateSqlGenerator(UpdateSqlGeneratorDependencies dependencies, DnpSingletonOptions options) : UpdateSqlGenerator(dependencies)
 {
     public override ResultSetMapping AppendInsertOperation(StringBuilder sql, IReadOnlyModificationCommand command, int commandPosition, out bool requiresTransaction)
     {
@@ -16,8 +17,13 @@ public sealed class DnpUpdateSqlGenerator(UpdateSqlGeneratorDependencies depende
         var reads = command.ColumnModifications.Where(c => c.IsRead).ToList();
         if (reads.Count > 0) AppendSelect(sql, reads, "FINAL");
         AppendInsertCommandHeader(sql, command.TableName, command.Schema, writes);
-        AppendValuesHeader(sql, writes);
-        AppendValues(sql, command.TableName, command.Schema, writes);
+        // MySQL has no DEFAULT VALUES
+        if (writes.Count == 0 && options.MySql) sql.Append(" () VALUES ()");
+        else
+        {
+            AppendValuesHeader(sql, writes);
+            AppendValues(sql, command.TableName, command.Schema, writes);
+        }
         return End(sql, reads.Count > 0 ? ResultSetMapping.LastInResultSet : ResultSetMapping.NoResults);
     }
 
