@@ -22,6 +22,8 @@ internal sealed record ColumnExpr(string[] Parts) : Expr
     public string Name => Parts[^1];
     /// <summary>Whether it was written with .*, and stands for all columns in a list of values.</summary>
     public bool Star { get; init; }
+    /// <summary>Whether (+) follows, the older way of Oracle to write an outer join.</summary>
+    public bool Outer { get; init; }
 }
 /// <summary>(expression).name</summary>
 internal sealed record FieldExpr(Expr E, string Name) : Expr { public override IEnumerable<Expr> Kids => [E]; }
@@ -88,11 +90,13 @@ internal sealed record FunctionExpr(string Name, List<Expr> Args) : Expr
     public List<SortItem>? WithinGroup { get; init; }
     public WindowSpec? Over { get; init; }
     public bool IgnoreNulls { get; init; }
+    /// <summary>KEEP (DENSE_RANK FIRST ORDER BY ...) of Oracle: only the rows that come first count, or with Last those that come last.</summary>
+    public (List<SortItem> Order, bool Last)? Keep { get; init; }
     /// <summary>Options of the JSON functions, such as ABSENT ON NULL.</summary>
     public Dictionary<string, object?>? Options { get; init; }
     public override IEnumerable<Expr> Kids =>
     [
-        .. Args, .. Filter == null ? [] : new[] { Filter }, .. (WithinGroup ?? []).Select(s => s.E),
+        .. Args, .. Filter == null ? [] : new[] { Filter }, .. (WithinGroup ?? []).Select(s => s.E), .. (Keep?.Order ?? []).Select(s => s.E),
         .. (Over?.Partition ?? []), .. (Over?.Order ?? []).Select(s => s.E)
     ];
 }
@@ -148,7 +152,11 @@ internal sealed record SelectBody : QueryBody
     public TopClause? Top { get; init; }
     /// <summary>The table to make, for SELECT INTO.</summary>
     public ObjectName? Into { get; init; }
+    public ConnectClause? Connect { get; init; }
 }
+
+/// <summary>START WITH and CONNECT BY of Oracle, with ORDER SIBLINGS BY.</summary>
+internal sealed record ConnectClause(Expr? Start, Expr By, bool NoCycle, List<SortItem>? Siblings, int Pos);
 
 internal sealed record TopClause(Expr Count, bool Percent, bool Ties);
 
@@ -180,6 +188,9 @@ internal sealed record JsonColumn(string Name, SqlType? Type, string Path, List<
 internal sealed record ShowTable(string Kind, ObjectName? Of, string? Db, string? Like) : TableRef;
 internal sealed record PivotTable(TableRef Source, FunctionExpr Call, ColumnExpr For, List<string> Values, string Alias) : TableRef;
 internal sealed record UnpivotTable(TableRef Source, string Value, string For, List<string> Columns, string Alias) : TableRef;
+/// <summary>PIVOT of Oracle: several aggregates, for several columns. The name of a value is its alias or its text.</summary>
+internal sealed record OraclePivot(TableRef Source, List<(FunctionExpr Call, string? Alias)> Calls, List<ColumnExpr> For, List<(List<Expr> Values, string Name)> In, string? Alias) : TableRef;
+internal sealed record OracleUnpivot(TableRef Source, bool Nulls, List<string> Values, List<string> For, List<(List<string> Columns, List<Expr>? As)> In, string? Alias) : TableRef;
 internal enum DeltaKind : byte { Final, New, Old }
 internal sealed record DeltaTable(DeltaKind Kind, Statement Change, string? Alias, List<string>? Columns) : TableRef;
 
@@ -222,6 +233,8 @@ internal abstract record ChangeStatement : Statement
     /// <summary>The other name of the table in INSERT, and what to do with rows that exist.</summary>
     public string? As { get; init; }
     public ConflictClause? Conflict { get; init; }
+    /// <summary>The parameters that RETURNING ... INTO of Oracle fills.</summary>
+    public int[]? ReturnsInto { get; init; }
 }
 /// <summary>ON CONFLICT: which keys or constraint, and what to set; nothing without Set.</summary>
 internal sealed record ConflictClause(List<Expr>? Keys, Expr? KeysWhere, string? Constraint, List<Assignment>? Set, Expr? Where)
@@ -265,7 +278,12 @@ internal sealed record MergeClause(bool Matched, Expr? Condition, List<Assignmen
     public bool BySource { get; init; }
     /// <summary>DO NOTHING.</summary>
     public bool Nothing { get; init; }
+    /// <summary>DELETE WHERE of Oracle: which of the rows just changed go.</summary>
+    public Expr? Gone { get; init; }
 }
+/// <summary>INSERT ALL and INSERT FIRST of Oracle. A branch without a condition takes every row, or as ELSE those that no other took.</summary>
+internal sealed record InsertAllStatement(bool First, List<InsertBranch> Branches, Query Source) : ChangeStatement;
+internal sealed record InsertBranch(Expr? When, bool Else, List<(ObjectName Table, List<string>? Columns, List<Expr>? Values, int Pos)> Into);
 internal sealed record TruncateStatement(ObjectName Table, bool RestartIdentity) : Statement
 {
     public List<ObjectName>? Also { get; init; }

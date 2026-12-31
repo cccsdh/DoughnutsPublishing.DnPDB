@@ -50,7 +50,7 @@ public sealed class DnpDbCommand : DbCommand
     {
         if (string.IsNullOrWhiteSpace(CommandText)) throw new InvalidOperationException("The command has no text.");
         var session = (Connection ?? throw new InvalidOperationException("The command has no connection.")).Require();
-        if (!session.Dialect.TSql && !session.Dialect.Postgres && !session.Dialect.MySql && (CommandType != CommandType.Text || Parameters.HasOutput)) throw new NotSupportedException("Only databases with the dialect of SQL Server, PostgreSQL or MySQL have procedures and output parameters.");
+        if (!session.Dialect.TSql && !session.Dialect.Postgres && !session.Dialect.MySql && (CommandType != CommandType.Text || Parameters.HasOutput && !session.Dialect.Oracle)) throw new NotSupportedException("Only databases with the dialect of SQL Server, PostgreSQL or MySQL have procedures and output parameters.");
         var text = CommandType == CommandType.StoredProcedure ? Call(session.Dialect) : CommandText;
         try { return Database.ScriptFor(text, session.Strict, session.Dialect); }
         catch (DnpDbException ex)
@@ -159,7 +159,7 @@ public sealed class DnpDbCommand : DbCommand
             var k = name == null ? next++ : Find(name);
             if (k < 0 && script.Dialect.MySql) { types[i] = SqlType.Null with { Variant = Variant.Variable }; continue; }
             if (k < 0 && script.Dialect.TSql) throw Err.Make("42P02", $"The variable @{name} is not declared, and there is no parameter with this name.");
-            if (k < 0 || k >= Parameters.Count) throw Err.Make("07001", name == null ? $"Parameter {i + 1} has no value." : $"Parameter {name} has no value.");
+            if (k < 0 || k >= Parameters.Count) throw Err.Make("07001", name == null ? $"Parameter {i + 1} has no value." : $"Parameter {name} has no value.") is var missing && script.Dialect.Oracle ? OracleErrors.Translated(missing) : missing;
             var p = (DnpDbParameter)Parameters[k];
             (values[i], types[i]) = Clr.From(p.Direction is ParameterDirection.Output or ParameterDirection.ReturnValue ? null : p.Value, p.Declared);
         }

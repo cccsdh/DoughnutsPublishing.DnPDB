@@ -639,12 +639,22 @@ internal sealed record MergeAction(bool Matched, X? Condition, Assign[]? Set, in
     /// <summary>For rows of the target that no source row matches.</summary>
     public bool BySource { get; init; }
     public bool Nothing { get; init; }
+    /// <summary>Which of the rows just changed go.</summary>
+    public X? Gone { get; init; }
 }
 
 internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction[] actions, int[] sources) : ChangePlan(table)
 {
     public override Op Source => source;
     public override string Label => $"Merge into {Table.Name}";
+
+    // Whether the condition of DELETE WHERE holds for the changed row
+    private bool Goes(Ctx c, X gone, SqlValue[] old, SqlValue[] now)
+    {
+        c.Rows[slot] = now;
+        try { return gone.Eval(c).IsTrue; }
+        finally { c.Rows[slot] = old; }
+    }
 
     // One change after the other, with triggers
     private ChangeResult Fire(Ctx c)
@@ -655,7 +665,7 @@ internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction
         var output = Output?.Begin(c);
         var insert = Array.Exists(actions, a => a.Columns != null) ? new Firing(c, w, Table, TriggerEvent.Insert) : null;
         var update = Array.Exists(actions, a => a.Set != null) ? new Firing(c, w, Table, TriggerEvent.Update, actions.Where(a => a.Set != null).SelectMany(a => a.Set!).Select(s => s.Column)) : null;
-        var delete = Array.Exists(actions, a => a is { Matched: true, Set: null, Nothing: false }) ? new Firing(c, w, Table, TriggerEvent.Delete) : null;
+        var delete = Array.Exists(actions, a => a is { Matched: true, Set: null, Nothing: false } or { Gone: not null }) ? new Firing(c, w, Table, TriggerEvent.Delete) : null;
         var (old, made, touched, matched) = (new List<SqlValue[]>(), new List<SqlValue[]>(), new HashSet<long>(), new HashSet<long>());
         var count = 0;
         foreach (var _ in source.Run(c))
@@ -691,6 +701,7 @@ internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction
                 else if (a.Set != null) { if ((now = update!.Update(maker, was, a.Set, c)) == null) break; }
                 else if (!delete!.Delete(was)) break;
                 if (was != null) old.Add(was);
+                if (a.Gone != null && Goes(c, a.Gone, was!, now!)) { delete!.Delete(now!); now = null; }
                 if (now != null) made.Add(now);
                 output?.Add(count, was, now, was == null ? "INSERT" : now == null ? "DELETE" : "UPDATE");
                 count++;
@@ -735,7 +746,12 @@ internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction
                 if (old != null && !touched.Add(old[^1].Bits)) throw Err.Make("21000", $"MERGE would change a row of \"{Table.Name}\" twice.");
                 SqlValue[]? made = null;
                 if (old == null) inserts.Add(made = maker.Make(a.Columns!, Array.ConvertAll(a.Values!, x => x.Eval(c)), false));
-                else if (a.Set != null) updates.Add((old, made = maker.Change(old, a.Set, c)));
+                else if (a.Set != null)
+                {
+                    made = maker.Change(old, a.Set, c);
+                    if (a.Gone != null && Goes(c, a.Gone, old, made)) { deletes.Add(old); made = null; }
+                    else updates.Add((old, made));
+                }
                 else deletes.Add(old);
                 output?.Add(count++, old, made, old == null ? "INSERT" : made == null ? "DELETE" : "UPDATE");
                 break;
@@ -747,6 +763,49 @@ internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction
         w.Insert(Table, inserts);
         w.Finish();
         return new ChangeResult(deletes.Count + updates.Count + inserts.Count, [.. deletes, .. updates.Select(p => p.Old)], [.. updates.Select(p => p.New), .. inserts]) { Shown = output?.Finish() ?? None };
+    }
+}
+
+/// <summary>INSERT ALL and INSERT FIRST of Oracle: each row of a query goes into any number of tables.</summary>
+internal sealed class InsertAllPlan(Op source, List<InsertAllPlan.Branch> branches, bool first) : ChangePlan(branches[0].Into[0].Table)
+{
+    public sealed record Branch(X? When, bool Else, List<(TableDef Table, int[] Columns, X[] Values, int Slot)> Into);
+
+    public override Op Source => source;
+    public override string Label => "Insert into several tables";
+    public override IEnumerable<TableDef> Changed => branches.SelectMany(b => b.Into).Select(i => i.Table).DistinctBy(t => t.Id);
+
+    public override ChangeResult Execute(Ctx c)
+    {
+        var rows = branches.ConvertAll(b => b.Into.ConvertAll(_ => new List<SqlValue[]>()));
+        foreach (var _ in source.Run(c))
+        {
+            var taken = false;
+            for (var i = 0; i < branches.Count; i++)
+            {
+                if (branches[i].Else ? taken : branches[i].When is { } when && !when.Eval(c).IsTrue) continue;
+                taken = true;
+                for (var k = 0; k < branches[i].Into.Count; k++) rows[i][k].Add(Array.ConvertAll(branches[i].Into[k].Values, x => x.Eval(c)));
+                if (first) break;
+            }
+        }
+        var count = 0;
+        for (var i = 0; i < branches.Count; i++)
+            for (var k = 0; k < branches[i].Into.Count; k++)
+            {
+                var (table, columns, _, slot) = branches[i].Into[k];
+                if (rows[i][k].Count > 0) count += new InsertPlan(table, new RowsOf_(slot, rows[i][k]), slot, columns, false).Execute(c).Count;
+            }
+        return new ChangeResult(count, None, None);
+    }
+
+    private sealed class RowsOf_ : Op
+    {
+        private readonly List<SqlValue[]> _rows;
+        private readonly int _slot;
+        public RowsOf_(int slot, List<SqlValue[]> rows) { (_slot, _rows) = (slot, rows); Out = [slot]; Fills(slot); }
+        public override IEnumerable<bool> Run(Ctx c) { foreach (var row in _rows) { c.Rows[_slot] = row; yield return true; } }
+        protected override string Label => "Rows";
     }
 }
 
@@ -825,6 +884,7 @@ internal sealed class RowsPlan(TableDef table, Op source, int slot, bool byId, A
             if (row == null || row[^1].IsNull || byId && !data.Rows.TryGet(row[^1].Bits, out row)) continue;
             // A row that the join gives several times is changed once, as the last of them says
             var again = known.TryGetValue(row[^1].Bits, out var at);
+            if (again && dialect.Oracle) throw Err.Make("21000", "The operation attempted to update the same row twice.").As(30926);
             // In PostgreSQL, the first
             if (again && (set == null || dialect.Postgres)) continue;
             // Another change of the same statement was first

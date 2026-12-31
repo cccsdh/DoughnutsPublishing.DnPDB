@@ -6,7 +6,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 internal sealed partial class Parser
 {
     private static readonly HashSet<string> OracleReserved = new(
-        ("ACCESS ADD ALL ALTER AND ANY AS ASC AUDIT BETWEEN BY CHAR CHECK CLUSTER COLUMN COLUMN_VALUE COMMENT COMPRESS CONNECT CREATE CURRENT DATE DECIMAL DEFAULT DELETE DESC DISTINCT DROP ELSE EXCLUSIVE EXISTS " +
+        ("ACCESS ADD ALL ALTER AND ANY AS ASC AUDIT BETWEEN BY CHAR CHECK CLUSTER COLUMN COMMENT COMPRESS CONNECT CREATE CURRENT DATE DECIMAL DEFAULT DELETE DESC DISTINCT DROP ELSE EXCLUSIVE EXISTS " +
          "FILE FLOAT FOR FROM GRANT GROUP HAVING IDENTIFIED IMMEDIATE IN INCREMENT INDEX INITIAL INSERT INTEGER INTERSECT INTO IS LEVEL LIKE LOCK LONG MAXEXTENTS MINUS MLSLABEL MODE MODIFY NESTED_TABLE_ID " +
          "NOAUDIT NOCOMPRESS NOT NOWAIT NULL NUMBER OF OFFLINE ON ONLINE OPTION OR ORDER PCTFREE PRIOR PUBLIC RAW RENAME RESOURCE REVOKE ROW ROWID ROWNUM ROWS SELECT SESSION SET SHARE SIZE SMALLINT START " +
          "SUCCESSFUL SYNONYM SYSDATE TABLE THEN TO TRIGGER UID UNION UNIQUE UPDATE USER VALIDATE VALUES VARCHAR VARCHAR2 VIEW WHENEVER WHERE WITH").Split(' '));
@@ -152,6 +152,13 @@ internal sealed partial class Parser
             case "SYSDATE" or "SYSTIMESTAMP" or "USER" or "UID" or "SESSIONTIMEZONE" or "DBTIMEZONE" or "CURRENT_DATE" when !IsSymbolAt(1, ".") && !IsSymbolAt(1, "("):
                 _i++;
                 return new FunctionExpr(t.Text, []) { Pos = t.Start };
+            case "ROWNUM" or "LEVEL" or "CONNECT_BY_ISLEAF" or "CONNECT_BY_ISCYCLE" when !IsSymbolAt(1, "."):
+                _i++;
+                return new FunctionExpr(t.Text, []) { Pos = t.Start };
+            case "ROWID": _i++; return new ColumnExpr(["ROWID"]) { Pos = t.Start };
+            case "PRIOR" or "CONNECT_BY_ROOT" when !IsSymbolAt(1, "."):
+                _i++;
+                return new FunctionExpr(t.Text, [ParsePrimary()]) { Pos = t.Start };
             case "SYSTIMESTAMP" when IsSymbolAt(1, "("):
                 _i += 2;
                 Size();
@@ -171,6 +178,291 @@ internal sealed partial class Parser
             }
         }
         return null;
+    }
+
+    private bool IsPlus => IsSymbol("(") && IsSymbolAt(1, "+") && IsSymbolAt(2, ")");
+
+    // KEEP (DENSE_RANK LAST ORDER BY ...)
+    private (List<SortItem>, bool) OracleKeep()
+    {
+        _i += 2;
+        Expect("DENSE_RANK");
+        var last = Try("LAST");
+        if (!last) Expect("FIRST");
+        Expect("ORDER");
+        Expect("BY");
+        var order = ParseSortList();
+        ExpectSymbol(")");
+        return (order, last);
+    }
+
+    // x = ANY (1, 2), and x > ALL (1, 2)
+    private Expr OracleAny(Expr left, BinOp op, bool all, int position)
+    {
+        ExpectSymbol("(");
+        var items = Separated(ParseExpr);
+        ExpectSymbol(")");
+        return items.Select(i => (Expr)new BinaryExpr(op, left, i) { Pos = position }).Aggregate((a, b) => new BinaryExpr(all ? BinOp.And : BinOp.Or, a, b) { Pos = position });
+    }
+
+    // ---- Queries
+
+    // START WITH and CONNECT BY, in any order
+    private ConnectClause? Connection()
+    {
+        if (!(Is("START") && IsAt(1, "WITH")) && !(Is("CONNECT") && IsAt(1, "BY"))) return null;
+        var position = Current.Start;
+        var start = Try("START", "WITH") ? ParseExpr() : null;
+        Expect("CONNECT");
+        Expect("BY");
+        var noCycle = Try("NOCYCLE");
+        var by = ParseExpr();
+        if (start == null && Try("START", "WITH")) start = ParseExpr();
+        return new ConnectClause(start, by, noCycle, null, position);
+    }
+
+    private List<SortItem>? Siblings()
+    {
+        if (!Is("ORDER") || !IsAt(1, "SIBLINGS")) return null;
+        _i += 2;
+        Expect("BY");
+        return ParseSortList();
+    }
+
+    // Locks are taken for the whole database, so that FOR UPDATE has nothing to do
+    private void OracleQueryEnd()
+    {
+        if (!Is("FOR") || !IsAt(1, "UPDATE")) return;
+        _i += 2;
+        if (Try("OF")) Separated(() => { ParseNameOrCall(); return 0; });
+        if (Try("NOWAIT")) return;
+        if (Try("WAIT")) Size();
+        else if (Try("SKIP")) Expect("LOCKED");
+    }
+
+    // Every row belongs to the sample
+    private void OracleSample()
+    {
+        if (Is("PARTITION") && IsSymbolAt(1, "(") || Is("SUBPARTITION") && IsSymbolAt(1, "(")) throw Err.Unsupported("Reading one partition", Current.Start);
+        if (Is("AS") && IsAt(1, "OF") || Is("VERSIONS") && IsAt(1, "BETWEEN")) throw Err.Unsupported("Flashback", Current.Start);
+        if (!Is("SAMPLE") || !IsSymbolAt(1, "(") && !IsAt(1, "BLOCK")) return;
+        _i++;
+        Try("BLOCK");
+        ExpectSymbol("(");
+        ParseAdditive();
+        ExpectSymbol(")");
+        if (Try("SEED")) { ExpectSymbol("("); ParseAdditive(); ExpectSymbol(")"); }
+    }
+
+    private TableRef? OracleTable(TableRef left, int position)
+    {
+        if (Try("CROSS", "APPLY")) return new JoinTable(JoinKind.Inner, left, ParseTablePrimary(StartsQuery(1)), null, null, false) { Pos = position };
+        if (Try("OUTER", "APPLY")) return new JoinTable(JoinKind.Left, left, ParseTablePrimary(StartsQuery(1)), new LiteralExpr(SqlValue.True, SqlType.Boolean), null, false) { Pos = position };
+        if (Is("MODEL") || Is("MATCH_RECOGNIZE")) throw Err.Unsupported(Current.Text, position);
+        if (Is("PIVOT") && (IsSymbolAt(1, "(") || IsAt(1, "XML"))) return Pivot();
+        if (Is("UNPIVOT") && (IsSymbolAt(1, "(") || IsAt(2, "NULLS"))) return Unpivot();
+        return null;
+
+        OraclePivot Pivot()
+        {
+            _i++;
+            if (Is("XML")) throw Err.Unsupported("PIVOT XML", position);
+            ExpectSymbol("(");
+            var calls = Separated(() =>
+            {
+                if (ParsePrimary() is not FunctionExpr call) throw Err.Make("42601", "expect aggregate function inside pivot operation", position).As(56902);
+                return (call, Try("AS") || Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !Is("FOR") ? Name() : null);
+            });
+            Expect("FOR");
+            var by = Columns().ConvertAll(n => new ColumnExpr([n]) { Pos = position });
+            Expect("IN");
+            ExpectSymbol("(");
+            if (StartsQuery() || Is("ANY")) throw Err.Unsupported("PIVOT without a list of values", Current.Start);
+            var values = Separated(() =>
+            {
+                var first = _i;
+                var e = ParseExpr();
+                // Unlike in SELECT, strings keep their case
+                var name = string.Concat(_tokens[first.._i].Select(t => t.Kind == TokenKind.Word ? t.Text : _sql[t.Start..t.End]));
+                if (Try("AS") || Current.Kind is TokenKind.Quoted or TokenKind.Word) name = Name();
+                return (e is RowExpr row ? row.Items : [e], name);
+            });
+            ExpectSymbol(")");
+            ExpectSymbol(")");
+            return new OraclePivot(left, calls, by, values, Correlation().Item1) { Pos = position };
+        }
+
+        OracleUnpivot Unpivot()
+        {
+            _i++;
+            var nulls = Try("INCLUDE");
+            if (nulls || Try("EXCLUDE")) Expect("NULLS");
+            ExpectSymbol("(");
+            var values = Columns();
+            Expect("FOR");
+            var by = Columns();
+            Expect("IN");
+            ExpectSymbol("(");
+            var rows = Separated(() =>
+            {
+                var columns = Columns();
+                List<Expr>? named = null;
+                if (Try("AS")) named = ParsePrimary() is var e && e is RowExpr row ? row.Items : [e];
+                return (columns, named);
+            });
+            ExpectSymbol(")");
+            ExpectSymbol(")");
+            return new OracleUnpivot(left, nulls, values, by, rows, Correlation().Item1) { Pos = position };
+        }
+
+        List<string> Columns() => IsSymbol("(") ? NameList() : [Name("a column name")];
+    }
+
+    // ---- Changes
+
+    private ChangeStatement OracleChange()
+    {
+        _writes = true;
+        var position = Current.Start;
+        switch (_tokens[_i++].Text)
+        {
+            case "INSERT":
+            {
+                if (Is("ALL") || Is("FIRST")) return InsertAll();
+                Expect("INTO");
+                var (table, of, alias) = Target();
+                if (of != null) throw Err.Unsupported("INSERT into a query", position);
+                var columns = IsSymbol("(") && !StartsNestedQuery() ? NamesOfColumns() : null;
+                return Returning(new InsertStatement(table, columns, ParseQueryExpression(), null) { Pos = position, As = alias });
+            }
+            case "UPDATE":
+            {
+                var (table, of, alias) = Target();
+                Expect("SET");
+                var set = ParseAssignments();
+                return Returning(new UpdateStatement(table, alias, set, Try("WHERE") ? ParseExpr() : null) { Pos = position, From = of });
+            }
+            case "DELETE":
+            {
+                Try("FROM");
+                var (table, of, alias) = Target();
+                return Returning(new DeleteStatement(table, alias, Try("WHERE") ? ParseExpr() : null) { Pos = position, From = of });
+            }
+            default: return Merge();
+        }
+
+        // A table, or a query in parentheses that shows its rows
+        (ObjectName, List<TableRef>?, string?) Target()
+        {
+            var only = Try("ONLY");
+            var at = Current.Start;
+            if (IsSymbol("(") && StartsQuery(1))
+            {
+                _i++;
+                var q = ParseQueryExpression();
+                ExpectSymbol(")");
+                var name = Alias();
+                return (new ObjectName(null, name ?? ""), [new DerivedTable(q, false, name, null) { Pos = at }], name);
+            }
+            if (only) ExpectSymbol("(");
+            var table = QualifiedName("a table name");
+            if (only) ExpectSymbol(")");
+            return (table, null, IsAlias && !Is("SET") && !Is("LOG") ? Name() : null);
+        }
+
+        List<string> NamesOfColumns()
+        {
+            ExpectSymbol("(");
+            // Some write the name of the table in front
+            var names = Separated(() => { var n = Name("a column name"); while (TrySymbol(".")) n = Name("a column name"); return n; });
+            ExpectSymbol(")");
+            return names;
+        }
+
+        ChangeStatement Returning(ChangeStatement s)
+        {
+            if (Is("LOG") && IsAt(1, "ERRORS")) throw Err.Unsupported("LOG ERRORS", Current.Start);
+            if (!Try("RETURNING") && !Try("RETURN")) return s;
+            var items = Separated(ParseSelectItem);
+            if (Is("BULK")) throw Err.Unsupported("BULK COLLECT outside PL/SQL", Current.Start);
+            Expect("INTO");
+            var into = Separated(() => ParsePrimary() is ParamExpr p ? p.Index : throw Err.Syntax("RETURNING ... INTO takes parameters.", Previous.Start));
+            if (into.Count != items.Count) throw Err.Make("42601", $"RETURNING gives {items.Count} value(s) for {into.Count} parameter(s).", position).As(into.Count < items.Count ? 947 : 913);
+            return s with { Output = new OutputClause(items, null, null), ReturnsInto = [.. into] };
+        }
+
+        InsertAllStatement InsertAll()
+        {
+            var first = _tokens[_i++].Text == "FIRST";
+            var branches = new List<InsertBranch>();
+            if (Is("INTO")) branches.Add(new InsertBranch(null, false, Into()));
+            else
+            {
+                while (Try("WHEN"))
+                {
+                    var when = ParseExpr();
+                    Expect("THEN");
+                    branches.Add(new InsertBranch(when, false, Into()));
+                }
+                if (branches.Count == 0) throw Unexpected("INTO");
+                if (Try("ELSE")) branches.Add(new InsertBranch(null, true, Into()));
+            }
+            return new InsertAllStatement(first, branches, ParseQueryExpression()) { Pos = position };
+
+            List<(ObjectName, List<string>?, List<Expr>?, int)> Into()
+            {
+                var all = new List<(ObjectName, List<string>?, List<Expr>?, int)>();
+                while (Try("INTO"))
+                {
+                    var at = Current.Start;
+                    var table = QualifiedName("a table name");
+                    var columns = IsSymbol("(") && !StartsNestedQuery() ? NamesOfColumns() : null;
+                    List<Expr>? values = null;
+                    if (Try("VALUES")) { ExpectSymbol("("); values = Separated(ParseExprOrDefault); ExpectSymbol(")"); }
+                    all.Add((table, columns, values, at));
+                }
+                return all.Count > 0 ? all : throw Unexpected("INTO");
+            }
+        }
+
+        ChangeStatement Merge()
+        {
+            Expect("INTO");
+            var table = QualifiedName("a table name");
+            var alias = IsName && !Is("USING") ? Name() : null;
+            Expect("USING");
+            var source = ParseTableRef();
+            Expect("ON");
+            if (!IsSymbol("(")) throw Unexpected("'('").As(969);
+            var on = ParseExpr();
+            var clauses = new List<MergeClause>();
+            while (Try("WHEN"))
+            {
+                var matched = !Try("NOT");
+                Expect("MATCHED");
+                Expect("THEN");
+                if (matched)
+                {
+                    Expect("UPDATE");
+                    Expect("SET");
+                    var set = ParseAssignments();
+                    var where = Try("WHERE") ? ParseExpr() : null;
+                    Expr? gone = null;
+                    if (Try("DELETE")) { Expect("WHERE"); gone = ParseExpr(); }
+                    clauses.Add(new MergeClause(true, where, set, null, null) { Gone = gone });
+                    continue;
+                }
+                Expect("INSERT");
+                var columns = IsSymbol("(") ? NamesOfColumns() : null;
+                Expect("VALUES");
+                ExpectSymbol("(");
+                var values = Separated(ParseExprOrDefault);
+                ExpectSymbol(")");
+                clauses.Add(new MergeClause(false, Try("WHERE") ? ParseExpr() : null, null, columns, values));
+            }
+            if (clauses.Count == 0) throw Unexpected("WHEN");
+            return Returning(new MergeStatement(table, alias, source, on, clauses) { Pos = position });
+        }
     }
 
     // ---- Definitions
@@ -247,6 +539,16 @@ internal sealed partial class Parser
 
     private Statement? OracleStatement()
     {
+        if (Current.Kind == TokenKind.Word && Current.Text is "INSERT" or "UPDATE" or "DELETE" or "MERGE") return OracleChange();
+        if (Try("LOCK", "TABLE"))
+        {
+            Separated(() => QualifiedName("a table name"));
+            Expect("IN");
+            while (Current.Kind == TokenKind.Word && !Is("MODE")) _i++;
+            Expect("MODE");
+            if (Try("WAIT")) Size(); else Try("NOWAIT");
+            return new NoStatement();
+        }
         if (Is("ALTER") && IsAt(1, "SESSION"))
         {
             _i += 2;

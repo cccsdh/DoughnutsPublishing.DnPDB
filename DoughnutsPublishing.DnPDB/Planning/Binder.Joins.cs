@@ -168,6 +168,15 @@ internal sealed partial class Binder
         Sizes[t.Id] = count;
         var scan = new Scan(slot, t) { Estimate = count };
         if (conditions.Count == 0) return scan;
+        if (_dialect.Oracle)
+            foreach (var x in conditions)
+            {
+                if (x is not XCmp { Op: BinOp.Eq } eq) continue;
+                var id = eq.L is XRowId a && a.Slot == slot ? eq.R : eq.R is XRowId b && b.Slot == slot ? eq.L : null;
+                if (id == null || id.Volatile || id.Slots.Contains(slot)) continue;
+                var others = conditions.FindAll(o => o != x);
+                return others.Count == 0 ? new RowOfId(slot, t, id) : new Filter(new RowOfId(slot, t, id), others);
+            }
         var terms = new List<Term>();
         foreach (var x in conditions)
         {

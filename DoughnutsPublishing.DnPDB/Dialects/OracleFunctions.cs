@@ -44,6 +44,7 @@ internal static class OracleFunctions
             case "DBTIMEZONE": return new XConst(SqlValue.Str("+00:00"), SqlType.VarChar);
             // The database has one user, with the name of the database
             case "USER": return new XCall(f.Name, SqlType.VarChar, [], (c, _) => SqlValue.Str(c.Root.Catalog.Shown(c.Session.Dialect.DefaultSchema)));
+            case "SYS_GUID": return new XCall(f.Name, new SqlType(SqlTypeCode.VarBinary, 16), [], (_, _) => SqlValue.Bytes(Guid.CreateVersion7().ToByteArray(true)), true, true);
             case "UID": return new XConst(SqlValue.Int(100), SqlType.Number);
 
             // ---- Conversions

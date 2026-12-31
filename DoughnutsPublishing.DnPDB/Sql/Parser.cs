@@ -417,6 +417,7 @@ internal sealed partial class Parser
             if (ties && order == null) throw Err.Syntax("WITH TIES needs ORDER BY.", Previous.Start);
         }
         if (_dialect.Db2Syntax) Db2QueryEnd();
+        if (_dialect.Oracle) OracleQueryEnd();
         if (body is SelectBody { Top: { } top })
         {
             if (offset != null || fetch != null) throw Err.Syntax("TOP does not go with OFFSET.", top.Count.Pos);
@@ -520,6 +521,7 @@ internal sealed partial class Parser
         if (_dialect.Oracle) CheckOracleItems(items);
         var from = Try("FROM") && !(_dialect.MySql && Try("DUAL")) ? Separated(ParseTableRef) : [];
         var where = Try("WHERE") ? ParseExpr() : null;
+        var connect = _dialect.Oracle ? Connection() : null;
         List<List<Expr>>? group = null;
         if (Try("GROUP", "BY"))
         {
@@ -541,6 +543,7 @@ internal sealed partial class Parser
             }
         }
         var having = Try("HAVING") ? ParseExpr() : null;
+        if (connect != null) connect = connect with { Siblings = Siblings() };
         Dictionary<string, WindowSpec>? windows = null;
         if (Try("WINDOW"))
         {
@@ -552,7 +555,7 @@ internal sealed partial class Parser
                 windows[name] = ParseWindow();
             } while (TrySymbol(","));
         }
-        return new SelectBody { Distinct = distinct, DistinctOn = distinctOn, Items = items, From = from, Where = where, GroupBy = group, Having = having, Windows = windows, Top = top, Into = into };
+        return new SelectBody { Distinct = distinct, DistinctOn = distinctOn, Items = items, From = from, Where = where, GroupBy = group, Having = having, Windows = windows, Top = top, Into = into, Connect = connect };
     }
 
     private SelectItem ParseSelectItem()
@@ -638,6 +641,7 @@ internal sealed partial class Parser
         {
             var position = Current.Start;
             if (_dialect.TSql && TSqlTable(left, position) is { } more) { left = more; continue; }
+            if (_dialect.Oracle && OracleTable(left, position) is { } turned) { left = turned; continue; }
             if (_dialect.MySql && MyJoin(left, position) is { } joined) { left = joined; continue; }
             if (Try("CROSS"))
             {
@@ -753,6 +757,7 @@ internal sealed partial class Parser
         if (_dialect.Postgres && Is("ONLY") && Peek().Kind is TokenKind.Word or TokenKind.Quoted) _i++;
         var name = QualifiedName("a table name");
         if (_dialect.TSql) TSqlTableHints();
+        if (_dialect.Oracle) OracleSample();
         if (_dialect.MySql && TryWords("PARTITION")) NameList();
         if (IsSymbol("(")) throw Err.Unsupported("A table function", position);
         var (alias, columns) = Correlation();

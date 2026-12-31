@@ -42,7 +42,7 @@ internal sealed partial class Parser
                 if ((Is("ALL") || Is("ANY") || Is("SOME")) && IsSymbolAt(1, "("))
                 {
                     var all = _tokens[_i++].Text == "ALL";
-                    left = new QuantifiedExpr(left, op, all, ParenthesizedQuery()) { Pos = position };
+                    left = _dialect.Oracle && !StartsQuery(1) && !StartsNestedQuery() ? OracleAny(left, op, all, position) : new QuantifiedExpr(left, op, all, ParenthesizedQuery()) { Pos = position };
                 }
                 else left = new BinaryExpr(op, left, ParseAdditive()) { Pos = position };
                 continue;
@@ -363,7 +363,7 @@ internal sealed partial class Parser
     private Expr ParseNameOrCall()
     {
         var first = _tokens[_i++];
-        if (first.Kind == TokenKind.Word && IsSymbol("(")) return ParseCall(first);
+        if (first.Kind == TokenKind.Word && IsSymbol("(") && !(_dialect.Oracle && IsPlus)) return ParseCall(first);
         var parts = new List<string> { NameOf(first) };
         while (IsSymbol(".") && parts.Count < (_dialect.TSql ? 4 : 3))
         {
@@ -384,6 +384,7 @@ internal sealed partial class Parser
         }
         // What LENGTH, LOCATE and others count in
         if (_dialect.Db2Syntax && parts is ["CODEUNITS16" or "CODEUNITS32" or "OCTETS"] && IsSymbol(")")) return new LiteralExpr(SqlValue.Str(parts[0]), SqlType.VarChar) { Pos = first.Start };
+        if (_dialect.Oracle && IsPlus) { _i += 3; return new ColumnExpr([.. parts]) { Pos = first.Start, Outer = true }; }
         return new ColumnExpr([.. parts]) { Pos = first.Start };
     }
 
@@ -490,6 +491,7 @@ internal sealed partial class Parser
             call = call with { WithinGroup = ParseSortList() };
             ExpectSymbol(")");
         }
+        if (_dialect.Oracle && Is("KEEP") && IsSymbolAt(1, "(")) call = call with { Keep = OracleKeep() };
         if (Is("FILTER") && IsSymbolAt(1, "("))
         {
             _i += 2;

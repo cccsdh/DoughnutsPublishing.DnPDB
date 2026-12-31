@@ -14,9 +14,22 @@ internal sealed partial class Session
             var defines = s.Writes && !s.Temporary && s is not (QueryStatement or ChangeStatement or CallRoutineStatement);
             if (defines) Commit();
             var r = Execute(s, values, types, deadline, cancel);
+            if (s is ChangeStatement { ReturnsInto: { } into }) return Returned(r, into);
             return r.Cols == null ? r : new StatementResult(r.Affected, r.Cols, new NumberedRows(r), r.Extend, r.Watch) { Messages = r.Messages };
         }
         catch (DnpDbException ex) { throw OracleErrors.Translated(ex); }
+    }
+
+    // RETURNING ... INTO: the values go to parameters, and the rows are only counted
+    private static StatementResult Returned(StatementResult r, int[] into)
+    {
+        using (r)
+        {
+            SqlValue[]? first = null;
+            var count = 0;
+            for (; r.Next() is { } row; count++) first ??= row;
+            return new StatementResult(count) { Messages = r.Messages, Outputs = [.. into.Select((p, i) => (p, first?[i] ?? SqlValue.Null, r.Cols![i].Type))] };
+        }
     }
 
     /// <summary>Gives errors that come while rows are read the numbers of Oracle, too.</summary>

@@ -72,6 +72,7 @@ internal sealed partial class Binder
     private X ColumnOf(ColumnExpr e, Scope scope)
     {
         if (_dialect.MySql && AliasMy(e, scope) is { } named) return named;
+        if (_dialect.Oracle && e.Name == "ROWID" && RowIdOra(e, scope) is { } id) return id;
         for (var s = scope; s != null; s = s.Parent)
         {
             X? found = null;
@@ -116,6 +117,8 @@ internal sealed partial class Binder
     {
         var g = s.Group!;
         if (g.Below) return c;
+        // Oracle asks for every column
+        if (s.Oracle != null) g.Simple = false;
         var at = g.Keys.FindIndex(k => k is XCol x && x.Slot == c.Slot && x.Ordinal == c.Ordinal);
         if (at < 0)
         {
@@ -735,6 +738,7 @@ internal sealed partial class Binder
     private X FunctionOf(FunctionExpr f, Scope scope)
     {
         if (f.Name == "GROUPING") return GroupingOf(f, scope);
+        if (_dialect.Oracle && PseudoOra(f, scope) is { } pseudo) return pseudo;
         if (f.Over != null) return Window(f, scope);
         if (WindowNames.Contains(f.Name)) throw Err.Make("42P20", $"{f.Name} needs OVER (...).", f.Pos);
         if (_dialect.Postgres && PostgreSqlRows.Is(f.Name)) return SetOf(f, scope);
@@ -779,7 +783,7 @@ internal sealed partial class Binder
         if (_dialect.Postgres) return AggregatePg(f, scope);
         if (_dialect.MySql) return AggregateMy(f, scope);
         var args = f.Args.Select(a => Bind(a, scope)).ToArray();
-        var order = (f.WithinGroup ?? []).Select(o => Key(o, Bind(o.E, scope))).ToArray();
+        var order = (f.WithinGroup ?? f.Keep?.Order ?? []).Select(o => Key(o, Bind(o.E, scope))).ToArray();
         var type = SqlType.Null;
         switch (f.Name)
         {
@@ -835,7 +839,7 @@ internal sealed partial class Binder
         {
             // MIN and MAX of a set are those of the list
             Distinct = f.Distinct && f.Name is not ("MIN" or "MAX"), Filter = f.Filter == null ? null : Truth(f.Filter, scope), Order = order,
-            AbsentNulls = f.Options?.GetValueOrDefault("NULLS") is "ABSENT"
+            AbsentNulls = f.Options?.GetValueOrDefault("NULLS") is "ABSENT", KeepsLast = f.Keep?.Last
         };
 
         void Need(int n) { if (args.Length != n || f.Star && f.Name != "COUNT") throw Err.Make("42883", $"{f.Name} takes {n} argument(s).", f.Pos); }

@@ -12,9 +12,11 @@ internal sealed class AggCall(string name, X[] args, SqlType type)
     public X? Filter { get; init; }
     public SortKey[] Order { get; init; } = [];
     public bool AbsentNulls { get; init; }
+    /// <summary>Whether only the first rows of the order count, or the last. NULL is all of them.</summary>
+    public bool? KeepsLast { get; init; }
 
     public IEnumerable<X> All => [.. Args, .. Filter == null ? [] : new[] { Filter }, .. Order.Select(o => o.E)];
-    public override string ToString() => $"{Name}({(Distinct ? "DISTINCT " : "")}{string.Join(", ", (object[])Args)}){(Order.Length == 0 ? "" : $" ORDER BY {string.Join(", ", (object[])Order)}")}{(Filter == null ? "" : $" FILTER {Filter}")}";
+    public override string ToString() => $"{(KeepsLast == null ? "" : KeepsLast == true ? "LAST " : "FIRST ")}{Name}({(Distinct ? "DISTINCT " : "")}{string.Join(", ", (object[])Args)}){(Order.Length == 0 ? "" : $" ORDER BY {string.Join(", ", (object[])Order)}")}{(Filter == null ? "" : $" FILTER {Filter}")}";
 
     /// <summary>Makes the accumulator, for functions that only one dialect has.</summary>
     public Func<Accumulator>? Own { get; init; }
@@ -39,8 +41,9 @@ internal sealed class AggCall(string name, X[] args, SqlType type)
             "JSON_OBJECTAGG" => new JsonObjectOf(AbsentNulls),
             _ => throw Err.Internal(Name)
         };
-        if (Order.Length > 0) a = new Sorted(this, a);
-        return Distinct ? new Unique(a, Args.Length) : a;
+        if (Order.Length > 0 && KeepsLast == null) a = new Sorted(this, a);
+        if (Distinct) a = new Unique(a, Args.Length);
+        return KeepsLast == null ? a : new Kept(this, a);
     }
 
     /// <summary>Adds the current row.</summary>
@@ -66,6 +69,33 @@ internal sealed class Unique(Accumulator inner, int args) : Accumulator
     private readonly HashSet<SqlValue[]> _seen = new(new RowComparer(args));
     public override void Add(SqlValue[] v) { if (_seen.Add(v)) inner.Add(v); }
     public override SqlValue Result() => inner.Result();
+}
+
+/// <summary>KEEP (DENSE_RANK FIRST ORDER BY ...): the rows that come first, or last, with all that are equal to them.</summary>
+internal sealed class Kept(AggCall call, Accumulator inner) : Accumulator
+{
+    private readonly List<SqlValue[]> _rows = [];
+    private SqlValue[]? _best;
+
+    public override void Add(SqlValue[] v)
+    {
+        var keys = v[call.Args.Length..];
+        if (_best != null)
+        {
+            var c = SortKey.Compare(call.Order, keys, _best);
+            if (call.KeepsLast == true ? c < 0 : c > 0) return;
+            if (c != 0) _rows.Clear();
+        }
+        _best = keys;
+        _rows.Add(v[..call.Args.Length]);
+    }
+
+    public override SqlValue Result()
+    {
+        foreach (var r in _rows) inner.Add(r);
+        _rows.Clear();
+        return inner.Result();
+    }
 }
 
 internal sealed class Sorted(AggCall call, Accumulator inner) : Accumulator

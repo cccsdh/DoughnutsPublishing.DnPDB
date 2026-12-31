@@ -56,6 +56,8 @@ internal sealed class Scope(Scope? parent, Cte_? ctes)
     public bool AllowsSets;
     /// <summary>In HAVING and ORDER BY of MySQL, the selected values that have a name.</summary>
     public List<SelectItem>? Named;
+    /// <summary>In Oracle, what ROWNUM and CONNECT BY need.</summary>
+    public OracleRows? Oracle { get; init; }
     /// <summary>Why aggregates are not allowed here, such as "WHERE".</summary>
     public string? Place;
 
@@ -67,6 +69,7 @@ internal sealed class Scope(Scope? parent, Cte_? ctes)
             foreach (var source in Sources) s |= SlotSet.Of(source.Slot);
             if (Group != null) s |= SlotSet.Of(Group.KeySlot) | SlotSet.Of(Group.Slot);
             if (WindowSlot >= 0) s |= SlotSet.Of(WindowSlot);
+            if (Oracle != null) s |= Oracle.Slots;
             return s;
         }
     }
@@ -306,6 +309,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             JoinTable j => InTable(j.L) || InTable(j.R),
             PivotTable p => InTable(p.Source),
             UnpivotTable u => InTable(u.Source),
+            OraclePivot p => InTable(p.Source),
+            OracleUnpivot u => InTable(u.Source),
             _ => false
         };
         bool InExpr(Expr e) => e switch { SubqueryExpr s => InQuery(s.Query), ExistsExpr x => InQuery(x.Query), InQueryExpr i => InQuery(i.Query), _ => false } || e.Kids.Any(InExpr);
@@ -331,11 +336,12 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         if (identify) _targetRef = null;
         var scope = new Scope(outer, ctes)
         {
-            Sources = [.. from.SelectMany(f => f.Sources)], Merged = [.. from.SelectMany(f => f.Merged)], NamedWindows = s.Windows, Place = "WHERE"
+            Sources = [.. from.SelectMany(f => f.Sources)], Merged = [.. from.SelectMany(f => f.Merged)], NamedWindows = s.Windows, Place = "WHERE", Oracle = _dialect.Oracle ? new OracleRows() : null
         };
         CheckNames(scope.Sources);
+        if (s.Connect != null) Connect(scope, s.Connect, outer, ctes);
         var where = new List<X>();
-        if (s.Where != null) Split(Condition(s.Where, scope, "WHERE"), where);
+        if (s.Where != null && !_dialect.Oracle) Split(Condition(s.Where, scope, "WHERE"), where);
         if (_dialect.MySql && s is { Having: { } filter, GroupBy: null } && !Aggregates(filter, scope) && !s.Items.Exists(i => i.E != null && Aggregates(i.E, scope)))
         {
             // Without groups, HAVING is another WHERE that knows the names of the values
@@ -345,7 +351,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             s = s with { Having = null };
         }
         var outside = outer?.Slots ?? SlotSet.Empty;
-        var op = from.Count == 0 ? null : Plan(from.Select(f => f.Rel).Aggregate((a, b) => new JoinRel(JoinKind.Inner, a, b, [])), where, outside);
+        var op = _dialect.Oracle ? RowsOra(s, from, scope, outside) : from.Count == 0 ? null : Plan(from.Select(f => f.Rel).Aggregate((a, b) => new JoinRel(JoinKind.Inner, a, b, [])), where, outside);
         if (op == null) op = where.Count == 0 ? new OneRow() : new Filter(new OneRow(), where);
 
         // Grouping
@@ -406,6 +412,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         }
 
         scope.Named = null;
+        if (scope.Oracle != null) op = Numbered(op, scope.Oracle, outside);
         if (scope.Group is { } group)
         {
             // Keys that were added because they depend on the others belong to the only set
@@ -512,6 +519,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 return Leaf(new Source(null, null, slot, info.Cols), new LeafRel(slot, null, new Computed(slot, s.Kind, RowsOf(info))));
             }
             case PivotTable p: return Pivoted(p, outer, ctes, before);
+            case OraclePivot p: return PivotedOra(p, outer, ctes, before);
+            case OracleUnpivot u: return UnpivotedOra(u, outer, ctes, before);
             case UnpivotTable u: return Unpivoted(u, outer, ctes, before);
             case NamedTable n: return Named(n, outer, ctes);
             case DerivedTable d:
