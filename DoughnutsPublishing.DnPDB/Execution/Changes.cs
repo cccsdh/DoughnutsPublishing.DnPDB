@@ -16,8 +16,12 @@ internal sealed class TableRules
         var slot = b.NewSlot();
         var row = RowOf(t, slot);
         var nothing = new Scope(null, null) { Place = "DEFAULT" };
+        // In MySQL, none of them can call a function that the database defines
+        b.Refused = 3770;
         _defaults = Array.ConvertAll(t.Columns, c => c.Default == null ? null : Valued(Normal(Parser.ParseExpression(c.Default, dialect)), c, "default"));
+        b.Refused = 3763;
         _generated = [.. t.Columns.Select((c, i) => (c, i)).Where(p => p.c.Generated != null).Select(p => (p.i, Valued(b.Bind(Parser.ParseExpression(p.c.Generated!, dialect), row), p.c, "expression")))];
+        b.Refused = 3814;
         _checks = Array.ConvertAll(Array.FindAll(t.Checks, k => !k.Disabled), k =>
         {
             var x = b.Bind(Parser.ParseExpression(k.Sql, dialect), row);
@@ -258,7 +262,8 @@ internal sealed class Writer(Ctx c)
                 Refuse([.. keys.Keys]);
                 return;
         }
-        var fires = Firing.Has(c, child);
+        // In MySQL, what foreign keys do fires nothing
+        var fires = Firing.Has(c, child) && !child.Dialect.MySql;
         if (fires && gone.Count > 1)
         {
             // Each row is a statement of its own then
@@ -393,6 +398,7 @@ internal sealed record ChangeResult(int Count, List<SqlValue[]> Old, List<SqlVal
 internal abstract class ChangePlan(TableDef table)
 {
     public TableDef Table => table;
+    public virtual IEnumerable<TableDef> Changed => [table];
     public abstract ChangeResult Execute(Ctx c);
     public abstract Op? Source { get; }
     public abstract string Label { get; }
@@ -441,7 +447,7 @@ internal sealed class InsertPlan(TableDef table, Op source, int slot, int[] colu
     {
         c.Before ??= c.Root.Freeze();
         var w = new Writer(c);
-        var maker = new RowMaker(c, Table);
+        var maker = new RowMaker(c, Table) { Fires = true };
         var fire = new Firing(c, w, Table, TriggerEvent.Insert);
         var rows = new List<SqlValue[]>();
         foreach (var _ in source.Run(c))
@@ -452,6 +458,7 @@ internal sealed class InsertPlan(TableDef table, Op source, int slot, int[] colu
         }
         fire.End();
         w.Finish();
+        if (maker.First is { } first) c.Session.LastInsertId = first;
         return new ChangeResult(rows.Count, None, rows) { Shown = output?.Finish() ?? None };
     }
 
@@ -500,6 +507,25 @@ internal sealed class RowMaker
     /// <summary>The number that the last row took.</summary>
     public long? Last { get; private set; }
 
+    /// <summary>Whether triggers can give values to columns that have no default.</summary>
+    public bool Fires { get; init; }
+    private List<int>? _open;
+    /// <summary>After the triggers, the columns that still lack a value are an error.</summary>
+    public void Complete(SqlValue[] row)
+    {
+        if (_open == null) return;
+        foreach (var k in _open) if (row[k].IsNull) row[k] = TableRules.Default(_c, _data, k);
+        _open.Clear();
+    }
+
+    /// <summary>For a row whose number a trigger has set.</summary>
+    public void Renumbered(SqlValue[] row)
+    {
+        if (First == Last) First = null;
+        Last = null;
+        _data.Identity!.Pass(SequenceState.Whole(row[_table.IdentityColumn]), 1);
+    }
+
     public SqlValue[] Make(int[] columns, SqlValue[] values, bool overrideUser)
     {
         var row = Draft(columns, values, overrideUser);
@@ -531,6 +557,7 @@ internal sealed class RowMaker
             if (given[k]) continue;
             // A row that lacks a value takes no number
             if (_mysql && _table.Columns[k].Identity != null) { numbered = k; continue; }
+            if (_mysql && Fires && _table.Columns[k] is { Default: null, Nullable: false, Generated: null }) { (_open ??= []).Add(k); continue; }
             row[k] = TableRules.Default(_c, _data, k);
         }
         if (numbered >= 0)

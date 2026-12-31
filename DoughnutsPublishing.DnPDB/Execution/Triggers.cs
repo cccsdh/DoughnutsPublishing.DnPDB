@@ -97,6 +97,8 @@ internal sealed class Firing
     private readonly TriggerSet _set;
     private readonly TriggerEvent _event;
     private readonly HashSet<string>? _columns;
+    // Those of MySQL, which run for each row, as soon as it is their turn
+    private readonly TriggerDef[]? _programs;
     private readonly List<(SqlValue[]? Old, SqlValue[]? New)> _all = [];
 
     /// <summary>Whether a table has triggers that fire.</summary>
@@ -106,6 +108,7 @@ internal sealed class Firing
     public Firing(Ctx c, Writer w, TableDef t, TriggerEvent e, IEnumerable<int>? set = null)
     {
         (_c, _w, _t, _event) = (c, w, t, e);
+        if (t.Dialect.MySql) { _programs = Array.FindAll(t.Triggers, g => g.Events == e); _set = null!; return; }
         _set = t.Fires(c.Root);
         _columns = set?.Select(i => t.Columns[i].Name).ToHashSet();
         w.Waits = true;
@@ -116,8 +119,13 @@ internal sealed class Firing
         && (_event != TriggerEvent.Update || g.Columns.Length == 0 || _columns == null || Array.Exists(g.Columns, _columns.Contains)));
 
     // The row to write, or null if a trigger does not want it
-    private SqlValue[]? Before(SqlValue[]? old, SqlValue[]? made)
+    private SqlValue[]? Before(SqlValue[]? old, SqlValue[]? made, RowMaker? maker = null)
     {
+        if (_programs != null)
+        {
+            foreach (var g in _programs) if (g.Time == TriggerTime.Before && ProgramRun.Fire(g.Program!, _t, _c, old, made, maker?.Last != null)) maker!.Renumbered(made!);
+            return made ?? old;
+        }
         foreach (var g in Of(TriggerTime.Before, true))
         {
             if (!_set.Holds(g, _c, old, made)) continue;
@@ -129,6 +137,13 @@ internal sealed class Firing
 
     private void After(SqlValue[]? old, SqlValue[]? made)
     {
+        if (_programs != null)
+        {
+            // Foreign keys are looked at before
+            _w.Finish();
+            foreach (var g in _programs) if (g.Time == TriggerTime.After) ProgramRun.Fire(g.Program!, _t, _c, old, made, false);
+            return;
+        }
         _all.Add((old, made));
         foreach (var g in Of(TriggerTime.After, true))
         {
@@ -141,6 +156,7 @@ internal sealed class Firing
     /// <summary>Has the triggers AFTER ... FOR EACH STATEMENT fire once the rest is done.</summary>
     public void End()
     {
+        if (_programs != null) return;
         foreach (var g in Of(TriggerTime.After, false)) if (_set.Holds(g, _c, null, null)) _w.Queue(() => _set.Call(g, _c, _event, null, null, _all));
     }
 
@@ -163,7 +179,8 @@ internal sealed class Firing
     /// <summary>A row that can still turn out to be in conflict with another.</summary>
     public SqlValue[]? Prepared(RowMaker maker, int[] columns, SqlValue[] values, bool overrideUser)
     {
-        if (Before(null, maker.Draft(columns, values, overrideUser)) is not { } row) return null;
+        if (Before(null, maker.Draft(columns, values, overrideUser), maker) is not { } row) return null;
+        maker.Complete(row);
         maker.Finish(row);
         return row;
     }

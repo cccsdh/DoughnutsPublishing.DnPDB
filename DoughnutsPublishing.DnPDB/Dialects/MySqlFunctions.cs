@@ -397,7 +397,7 @@ internal static class MySqlFunctions
             // ---- The session
             case "DATABASE" or "SCHEMA": Need(0); return Session(SqlType.VarChar, c => SqlValue.Str(c.Root.Catalog.Shown(c.Session.Schema)));
             case "VERSION": Need(0); return new XConst(SqlValue.Str("9.7.0"), SqlType.VarChar);
-            case "USER" or "CURRENT_USER" or "SESSION_USER" or "SYSTEM_USER": return new XConst(SqlValue.Str("root@localhost"), SqlType.VarChar);
+            case "USER" or "CURRENT_USER" or "SESSION_USER" or "SYSTEM_USER": return new XConst(SqlValue.Str(f.Name == "CURRENT_USER" ? "root@%" : "root@localhost"), SqlType.VarChar);
             case "CURRENT_ROLE": return new XConst(SqlValue.Str("NONE"), SqlType.VarChar);
             case "CONNECTION_ID": Need(0); return Session(SqlType.BigInt, c => SqlValue.Int(c.Session.ConnectionId));
             case "LAST_INSERT_ID":

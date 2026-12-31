@@ -140,6 +140,38 @@ internal sealed record TriggerDef(string Name, TriggerTime Time, TriggerEvent Ev
     public bool Deferrable { get; init; }
     public bool Deferred { get; init; }
     public bool Disabled { get; init; }
+    /// <summary>In MySQL, what it runs. Such triggers fire in their order.</summary>
+    public ProgramDef? Program { get; init; }
+}
+
+/// <summary>A procedure, function or trigger of MySQL: its text from the word PROCEDURE on, and the sql_mode that it was made with.</summary>
+internal sealed record ProgramDef(string Schema, string Name, char Kind, string Sql, string Mode)
+{
+    public required string Comment { get; init; }
+    public required string Access { get; init; }
+    public required bool AsInvoker { get; init; }
+
+    private MyProgram? _parsed;
+    public MyProgram Parsed => _parsed ??= Parser.ParseProgram(Sql, Dialect.MySqlServer);
+    /// <summary>As its table has it.</summary>
+    public TriggerDef AsTrigger() => new(Name, Parsed.Time, Parsed.Event, true, Schema, "") { Program = this };
+    public static string Key(char kind, string name) => $"\0{kind}:{name}";
+
+    // Whether running it can change data, also by what it calls
+    private (Catalog Catalog, bool Writes)? _writes;
+    public bool Writes(Catalog catalog)
+    {
+        if (_writes is { } known && known.Catalog == catalog) return known.Writes;
+        var writes = Any(this, catalog, []);
+        _writes = (catalog, writes);
+        return writes;
+
+        static bool Any(ProgramDef p, Catalog catalog, HashSet<ProgramDef> seen) =>
+            seen.Add(p) && (p.Parsed.Writes || Array.Exists(p.Parsed.Called, k => catalog.Program(k.Name.Schema ?? p.Schema, k.Name.Name, k.Kind) is { } other && Any(other, catalog, seen)));
+    }
+
+    public bool Equals(ProgramDef? other) => ReferenceEquals(this, other);
+    public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);
 }
 
 /// <summary>A function or procedure of PostgreSQL is kept as the statement that made it.</summary>
@@ -287,6 +319,9 @@ internal sealed class Catalog
     private bool? _hasRoutines;
     public bool HasRoutines => _hasRoutines ??= _objects.Values.Any(o => o is RoutineSet);
     public IEnumerable<RoutineDef> AllRoutines => _objects.Values.OfType<RoutineSet>().OrderBy(r => (r.Schema, r.Name)).SelectMany(r => r.All);
+
+    public ProgramDef? Program(string schema, string name, char kind) => Find(schema, ProgramDef.Key(kind, name)) as ProgramDef;
+    public IEnumerable<ProgramDef> Programs => _objects.Values.OfType<ProgramDef>().OrderBy(p => (p.Schema, p.Kind, p.Name));
 
     public IEnumerable<ProcedureDef> Procedures => _objects.Values.OfType<ProcedureDef>().OrderBy(p => (p.Schema, p.Name));
 

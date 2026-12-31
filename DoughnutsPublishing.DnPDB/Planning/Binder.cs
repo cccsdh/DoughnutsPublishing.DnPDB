@@ -94,6 +94,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     public int Caches => _caches;
     /// <summary>The sizes that join orders were chosen for.</summary>
     public Dictionary<int, int> Sizes { get; } = [];
+    /// <summary>The tables that are used, in MySQL.</summary>
+    public HashSet<int> Tables { get; private init; } = [];
 
     public int NewSlot() => _slots++;
     public int NewCache() => _caches++;
@@ -591,6 +593,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         if (Transition(n) is { } changed) return changed;
         if (Find<TableDef>(n.Name) is { } t)
         {
+            if (_dialect.MySql) Tables.Add(t.Id);
             var source = new Source(alias, n.Alias == null ? t.Schema : null, slot, Rename(ColsOf(t), n.Columns, alias)) { Table = t };
             return new From(new LeafRel(slot, t, null), [source], []);
         }
@@ -600,7 +603,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (_views.Contains(name)) throw Err.Make("42P19", $"The view {name} refers to itself.", n.Pos);
             _views.Add(name);
             // A view does not depend on the schema of the session
-            var b = new Binder(root, v.Path ?? v.Schema, [], false) { _slots = _slots, _caches = _caches, AnyOfGroup = AnyOfGroup }.Inline(this, v.Query(_dialect));
+            var b = new Binder(root, v.Path ?? v.Schema, [], false) { _slots = _slots, _caches = _caches, AnyOfGroup = AnyOfGroup, Tables = Tables }.Of(this, v, n.Pos);
             _views.RemoveAt(_views.Count - 1);
             var cols = Rename(Rename(b.Cols, v.Columns, v.Name), n.Columns, alias);
             return new From(new LeafRel(b.Slot, null, b.Op), [new Source(alias, n.Alias == null ? v.Schema : null, b.Slot, cols)], []);
@@ -613,6 +616,15 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     }
 
     private Func<Ctx, IEnumerable<SqlValue[]>> RowsOf(Information view) => _dialect.MarksStrings ? c => view.Rows(c).Select(_dialect.Own) : view.Rows;
+
+    private Bound_ Of(Binder caller, ViewDef v, int position)
+    {
+        try { return Inline(caller, v.Query(_dialect)); }
+        catch (DnpDbException ex) when (_dialect.MySql && (ex.Number == 1305 || ex.SqlState is "42P01" or "42703"))
+        {
+            throw Err.Make("HY000", $"The view {root.Catalog.Shown(v.Schema)}.{v.Name} refers to something that is not there: {ex.Message}", position).As(1356);
+        }
+    }
 
     // Binds with this binder's settings, and hands the numbers used back to the caller
     private Bound_ Inline(Binder caller, Query q)

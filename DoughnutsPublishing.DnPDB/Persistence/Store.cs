@@ -662,7 +662,7 @@ internal sealed class Store : IDisposable
                 if (f.Missing is { } gone) { w.Write(gone.Schema); w.Write(gone.Name); Many(w, gone.Columns, w.Write); }
             });
             if (pg) { Text(w, t.Materialized); WriteTriggers(w, t.Triggers); }
-            if (my) { Text(w, t.Comment); w.Write((byte)t.Collation); }
+            if (my) { Text(w, t.Comment); w.Write((byte)t.Collation); Many(w, t.Triggers, g => WriteProgram(w, g.Program!)); }
             var data = root.Table(t.Id);
             if (data.Identity != null) WriteState(w, data.Identity);
             w.Write(data.Rows.Count);
@@ -678,6 +678,7 @@ internal sealed class Store : IDisposable
             if (pg) { Text(w, v.Path); WriteTriggers(w, v.Triggers); }
         });
         if (more) Many(w, [.. catalog.Procedures], p => { w.Write(p.Schema); w.Write(p.Name); w.Write(p.Sql); });
+        if (my) Many(w, [.. catalog.Programs], p => WriteProgram(w, p));
         if (!pg) return;
         Many(w, [.. catalog.AllRoutines], p => { w.Write(p.Schema); w.Write(p.Name); w.Write(p.Sql); w.Write(p.Path); });
         Many(w, [.. catalog.Enums], e => WriteEnum(w, e));
@@ -690,6 +691,18 @@ internal sealed class Store : IDisposable
             Text(w, d.Default);
             Many(w, d.Checks, k => { w.Write(k.Name); w.Write(k.Sql); });
         });
+    }
+
+    private static void WriteProgram(BinaryWriter w, ProgramDef p)
+    {
+        foreach (var s in new[] { p.Schema, p.Name, p.Sql, p.Mode, p.Comment, p.Access }) w.Write(s);
+        w.Write((byte)p.Kind);
+        w.Write(p.AsInvoker);
+    }
+    private static ProgramDef ReadProgram(BinaryReader r)
+    {
+        var (schema, name, sql, mode, comment, access) = (r.ReadString(), r.ReadString(), r.ReadString(), r.ReadString(), r.ReadString(), r.ReadString());
+        return new ProgramDef(schema, name, (char)r.ReadByte(), sql, mode) { Comment = comment, Access = access, AsInvoker = r.ReadBoolean() };
     }
 
     private static void WriteTriggers(BinaryWriter w, TriggerDef[] triggers) => Many(w, triggers, g =>
@@ -738,6 +751,7 @@ internal sealed class Store : IDisposable
                 Foreign = Many(r, () => new ForeignDef(r.ReadString(), Many(r, r.Read7BitEncodedInt), r.Read7BitEncodedInt(), Many(r, r.Read7BitEncodedInt), (RefAction)r.ReadByte(), (RefAction)r.ReadByte()) { Disabled = more && r.ReadBoolean(), Deferrable = pg && r.ReadBoolean(), Deferred = pg && r.ReadBoolean(), Missing = my && r.ReadBoolean() ? new MissingTable(r.ReadString(), r.ReadString(), Many(r, r.ReadString)) : null }),
                 Materialized = pg ? Text(r) : null, Triggers = pg ? ReadTriggers(r) : [], Comment = my ? Text(r) : null, Collation = my ? (Variant)r.ReadByte() : Variant.None
             };
+            if (my) t = t with { Triggers = Many(r, () => ReadProgram(r).AsTrigger()) };
             t = t with { RowIdColumn = TableDef.ChooseRowId(t.Columns, t.Indexes) };
             var identity = t.IdentityColumn >= 0 ? ReadState(r) : null;
             root = root.WithTable(root.Catalog.With(t.Schema, t.Name, t), t, token =>
@@ -750,6 +764,7 @@ internal sealed class Store : IDisposable
         catalog = root.Catalog;
         foreach (var v in Many(r, () => new ViewDef(r.ReadString(), r.ReadString(), Many(r, r.ReadString), r.ReadString()) { Path = pg ? Text(r) : null, Triggers = pg ? ReadTriggers(r) : [] })) catalog = catalog.With(v.Schema, v.Name, v);
         if (more) foreach (var p in Many(r, () => new ProcedureDef(r.ReadString(), r.ReadString(), r.ReadString()))) catalog = catalog.With(p.Schema, p.Name, p);
+        if (my) foreach (var p in Many(r, () => ReadProgram(r))) catalog = catalog.With(p.Schema, ProgramDef.Key(p.Kind, p.Name), p);
         if (pg)
         {
             foreach (var set in Many(r, () => new RoutineDef(r.ReadString(), r.ReadString(), r.ReadString()) { Path = r.ReadString() }).GroupBy(p => (p.Schema, p.Name)))

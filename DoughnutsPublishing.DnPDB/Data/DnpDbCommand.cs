@@ -21,7 +21,7 @@ public sealed class DnpDbCommand : DbCommand
         get => _timeout ?? Connection?.DefaultTimeout ?? 30;
         set => _timeout = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
     }
-    /// <summary>Only databases with the dialect of SQL Server have procedures.</summary>
+    /// <summary>Only databases with the dialect of SQL Server, PostgreSQL or MySQL have procedures.</summary>
     public override CommandType CommandType
     {
         get;
@@ -50,14 +50,14 @@ public sealed class DnpDbCommand : DbCommand
     {
         if (string.IsNullOrWhiteSpace(CommandText)) throw new InvalidOperationException("The command has no text.");
         var session = (Connection ?? throw new InvalidOperationException("The command has no connection.")).Require();
-        if (!session.Dialect.TSql && !session.Dialect.Postgres && (CommandType != CommandType.Text || Parameters.HasOutput)) throw new NotSupportedException("Only databases with the dialect of SQL Server or PostgreSQL have procedures and output parameters.");
+        if (!session.Dialect.TSql && !session.Dialect.Postgres && !session.Dialect.MySql && (CommandType != CommandType.Text || Parameters.HasOutput)) throw new NotSupportedException("Only databases with the dialect of SQL Server, PostgreSQL or MySQL have procedures and output parameters.");
         var text = CommandType == CommandType.StoredProcedure ? Call(session.Dialect) : CommandText;
         try { return Database.ScriptFor(text, session.Strict, session.Dialect); }
         catch (DnpDbException ex)
         {
             // There, any error ends the transaction
             if (session.Dialect.Postgres && session is { InTransaction: true, Broken: false }) session.Fail();
-            throw ex.Locate(text);
+            throw (session.Dialect.MySql ? MySqlErrors.Translated(ex) : ex).Locate(text);
         }
     }
 
@@ -67,6 +67,7 @@ public sealed class DnpDbCommand : DbCommand
     private string Call(Dialect dialect)
     {
         if (dialect.Postgres) return CallPg();
+        if (dialect.MySql) return CallMy();
         var name = Parser.TryName(CommandText.Trim(), dialect) ?? throw Err.Syntax($"'{CommandText}' is not the name of a procedure.", 0);
         var text = new System.Text.StringBuilder("EXEC ");
         var arguments = new List<string>();
@@ -81,6 +82,23 @@ public sealed class DnpDbCommand : DbCommand
         if (name.Schema != null) text.Append('[').Append(name.Schema.Replace("]", "]]")).Append("].");
         text.Append('[').Append(name.Name.Replace("]", "]]")).Append("] ");
         return text.AppendJoin(", ", arguments).ToString();
+    }
+
+    // CALL p(`a` => @`a`), or for a function, CALL @`r` := f(...). The program knows which of them it has.
+    private string CallMy()
+    {
+        var name = Parser.TryName(CommandText.Trim(), Dialect.MySqlServer) ?? throw Err.Syntax($"'{CommandText}' is not the name of a procedure.", 0);
+        var text = new System.Text.StringBuilder("CALL ");
+        var arguments = new List<string>();
+        foreach (DnpDbParameter p in Parameters)
+        {
+            if (p.PlainName.Any(c => !char.IsLetterOrDigit(c) && c is not ('_' or '$'))) throw new ArgumentException($"'{p.ParameterName}' cannot be the name of a parameter.");
+            if (p.Direction == ParameterDirection.ReturnValue) text.Append($"@`{(p.PlainName.Length == 0 ? Returned : p.PlainName)}` := ");
+            else if (p.PlainName.Length == 0) throw new InvalidOperationException("The parameters of a procedure need names.");
+            else arguments.Add($"`{p.PlainName}` => @`{p.PlainName}`");
+        }
+        if (name.Schema != null) text.Append(MySqlText.Quoted(name.Schema)).Append('.');
+        return text.Append(MySqlText.Quoted(name.Name)).Append('(').AppendJoin(", ", arguments).Append(')').ToString();
     }
 
     // CALL p($1, "b" => @b, "c" => NULL), as Npgsql writes it. The name stands as it is written.

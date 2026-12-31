@@ -21,6 +21,12 @@ internal sealed partial class Ddl
             case CreateSchemaStatement x when Catalog.SameSchema(x.Name, Catalog.Dialect.DefaultSchema) && !Catalog.InSchema(Catalog.Dialect.DefaultSchema).Any(): return 0;
             case CreateSchemaStatement { IfNotExists: false } x when Catalog.Schema(x.Name) != null || Catalog.IsInformation(x.Name): throw My(1007, "HY000", $"Can't create database '{x.Name}'; database exists.");
             case DropStatement { Kind: "SCHEMA" } x: DropDatabase(x); return 0;
+            case CreateProgramStatement x: if (x.Program.Kind == MyProgram.Trigger) CreateTrigger(x); else CreateProgram(x); return 0;
+            case AlterProgramStatement x: AlterProgram(x); return 0;
+            case DropStatement { Kind: "PROCEDURE" or "FUNCTION" } x:
+                if (ProgramOf(x.Name, x.Kind == "FUNCTION" ? MyProgram.Function : MyProgram.Procedure, x.IfExists) is { } gone) _root = _root.WithCatalog(Catalog.Without(gone.Schema, ProgramDef.Key(gone.Kind, gone.Name)));
+                return 0;
+            case DropStatement { Kind: "TRIGGER" } x: DropTriggerMy(x); return 0;
             default: return null;
         }
     }
@@ -354,7 +360,8 @@ internal sealed partial class Ddl
                 return;
             case RenameTable a:
             {
-                var schema = temporary != null ? t.Schema : a.To.Schema == null ? SchemaOf(a.To) : SchemaOf(a.To);
+                var schema = temporary != null ? t.Schema : SchemaOf(a.To);
+                if (schema != t.Schema && t.Triggers.Length > 0) throw My(1435, "HY000", "Trigger in wrong schema.");
                 if (Catalog.Find(schema, a.To.Name) is { } other && !(other is TableDef { } o && o.Id == t.Id)) throw My(1050, "42S01", $"Table '{a.To.Name}' already exists.");
                 // Names that MySQL gave go with the table
                 string Follow(string name, string part) => name.StartsWith(t.Name + part, StringComparison.OrdinalIgnoreCase) ? a.To.Name + name[t.Name.Length..] : name;
@@ -470,6 +477,64 @@ internal sealed partial class Ddl
         }), row => [.. order.Select(i => row[i]), row[^1]]);
         foreach (var other in Catalog.Tables.Where(o => o.Id != t.Id && o.Foreign.Any(f => f.Target == t.Id)).ToList())
             Redefine(other with { Foreign = Array.ConvertAll(other.Foreign, f => f.Target == t.Id ? f with { TargetColumns = Moved(f.TargetColumns) } : f) });
+    }
+
+    // ---- Programs
+
+    private ProgramDef Defined(CreateProgramStatement s, string schema) => new(schema, s.Program.Name.Name, s.Program.Kind, s.Sql, c.Session.SettingMy("sql_mode").AsString)
+    {
+        Comment = s.Program.Comment, Access = s.Program.Access, AsInvoker = s.Program.AsInvoker
+    };
+
+    private ProgramDef? ProgramOf(ObjectName n, char kind, bool ifExists) =>
+        Catalog.Program(n.Schema ?? c.Session.Schema, n.Name, kind) ?? (ifExists ? null : throw ProgramRun.Missing(Catalog, c.Session.Schema, n, kind));
+
+    private void CreateProgram(CreateProgramStatement s)
+    {
+        var (schema, p) = (SchemaOf(s.Program.Name), s.Program);
+        if (Catalog.Program(schema, p.Name.Name, p.Kind) != null) { if (s.IfNotExists) return; throw My(1304, "42000", $"{p.KindName} {p.Name.Name} already exists."); }
+        _root = _root.WithCatalog(Catalog.With(schema, ProgramDef.Key(p.Kind, p.Name.Name), Defined(s, schema)));
+    }
+
+    private void AlterProgram(AlterProgramStatement s)
+    {
+        var p = ProgramOf(s.Name, s.Kind, false)!;
+        p = p with { Comment = s.Comment ?? p.Comment, Access = s.Access ?? p.Access, AsInvoker = s.AsInvoker ?? p.AsInvoker };
+        _root = _root.WithCatalog(Catalog.With(p.Schema, ProgramDef.Key(p.Kind, p.Name), p));
+    }
+
+    private (TableDef Table, int At)? TriggerOf(string schema, string name)
+    {
+        foreach (var t in Catalog.Tables) if (t.Schema == schema && Array.FindIndex(t.Triggers, g => Same(g.Name, name)) is >= 0 and var at) return (t, at);
+        return null;
+    }
+
+    private void CreateTrigger(CreateProgramStatement s)
+    {
+        var p = s.Program;
+        var target = p.Table! with { Schema = p.Table!.Schema ?? p.Name.Schema };
+        if (Find<ViewDef>(target) != null) throw My(1347, "HY000", $"'{target}' is not BASE TABLE.");
+        if (Find<TableDef>(target) == null && c.Root.Temporary?.Catalog.Find(Catalog.Dialect.DefaultSchema, target.Name) != null) throw My(1361, "HY000", $"Trigger's '{target.Name}' is a view, temporary table or system table.");
+        var t = Table(target);
+        if (p.Name.Schema != null && !Catalog.SameSchema(p.Name.Schema, t.Schema)) throw My(1435, "HY000", "Trigger in wrong schema.");
+        if (TriggerOf(t.Schema, p.Name.Name) != null) { if (s.IfNotExists) return; throw My(1359, "HY000", "Trigger already exists."); }
+        foreach (var r in p.Row) if (t.Find(r.Column) is var i && (i < 0 || t.Columns[i].Hidden)) throw ProgramRun.Unknown(r);
+        var all = t.Triggers.ToList();
+        var at = all.Count;
+        if (p.Place is { } place)
+        {
+            at = all.FindIndex(g => Same(g.Name, place.Name) && g.Time == p.Time && g.Events == p.Event);
+            if (at < 0) throw My(3011, "HY000", $"Referenced trigger '{place.Name}' for the given action time and event type does not exist.");
+            if (!place.Before) at++;
+        }
+        all.Insert(at, Defined(s, t.Schema).AsTrigger());
+        Redefine(t with { Triggers = [.. all] });
+    }
+
+    private void DropTriggerMy(DropStatement s)
+    {
+        if (TriggerOf(Catalog.Schema(s.Name.Schema ?? c.Session.Schema) ?? "", s.Name.Name) is not var (t, at)) { if (s.IfExists) return; throw My(1360, "HY000", "Trigger does not exist."); }
+        Redefine(t with { Triggers = [.. t.Triggers.Where((_, i) => i != at)] });
     }
 
     // ---- DROP

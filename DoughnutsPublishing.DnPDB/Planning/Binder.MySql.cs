@@ -104,6 +104,22 @@ internal sealed partial class Binder
         return new XUnary("TRUE", SqlType.Boolean, number, v => v.IsNull ? v : SqlValue.Bool(v.Kind == Kind.Integer ? v.Bits != 0 : v.AsDouble != 0));
     }
 
+    /// <summary>The error for functions that the database defines, where they cannot be.</summary>
+    public int Refused { get; set; }
+
+    /// <summary>A call of a function that the database defines.</summary>
+    public X CallMy(FunctionExpr f, X[] args)
+    {
+        var name = f.Called ?? new ObjectName(null, f.Name);
+        if (root.Catalog.Program(name.Schema ?? schema, name.Name, MyProgram.Function) is not { } def) throw ProgramRun.Missing(root.Catalog, schema, name, MyProgram.Function);
+        if (Refused != 0) throw Err.Make("HY000", $"The definition of a column or check cannot call the function {def.Name}.", f.Pos).As(Refused);
+        if (args.Length != def.Parsed.Parameters.Length) throw ProgramRun.WrongCount(root.Catalog, def, args.Length);
+        Calls = true;
+        Writes |= def.Writes(root.Catalog);
+        var types = Array.ConvertAll(args, a => a.Type);
+        return new XCall(def.Name, def.Parsed.Returns!, args, (c, v) => ProgramRun.Function(def, c, v, types), false, true);
+    }
+
     // ---- Conversions
 
     /// <summary>In a statement that changes data, what cannot be read as a number is an error.</summary>

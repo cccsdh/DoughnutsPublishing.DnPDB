@@ -35,7 +35,7 @@ internal sealed partial class Session
         : t.IsString ? SqlType.VarChar with { Variant = t.Variant } : SqlType.VarChar;
 
     // Parameters as MySQL has them. Without a value, they are variables.
-    private void Given(Script script, bool assigns, ref SqlValue[] values, ref SqlType[] types)
+    public void Given(Script script, bool assigns, ref SqlValue[] values, ref SqlType[] types)
     {
         if (values.Length == 0) return;
         (values, types) = ((SqlValue[])values.Clone(), (SqlType[])types.Clone());
@@ -169,7 +169,7 @@ internal sealed partial class Session
     ];
 
     /// <summary>What went wrong with the last statement, for SHOW WARNINGS.</summary>
-    public DnpDbException? FailedMy { get; private set; }
+    public DnpDbException? FailedMy { get; set; }
 
     private string _mode = (string)MySettings["sql_mode"];
 
@@ -248,45 +248,50 @@ internal sealed partial class Session
 
     private StatementResult ExecuteMy(Script script, int index, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
+        try { return RunMy(script, index, values, types, deadline, cancel); }
+        catch (DnpDbException ex) { throw Noted(ex); }
+    }
+
+    private StatementResult RunMy(Script script, int index, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
+    {
         var s = script.Statements[index];
-        try
+        if (s is MyStep step) return ProgramRun.Step(this, script, step, values, types, deadline, cancel);
+        Given(script, s.Assigns, ref values, ref types);
+        return RunMy(s, values, types, deadline, cancel);
+    }
+
+    private StatementResult RunMy(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
+    {
+        switch (s)
         {
-            Given(script, s.Assigns, ref values, ref types);
-            switch (s)
-            {
-                case TransactionStatement t: TransactMy(t); RowCount = 0; return new StatementResult(-1);
-                case SetStatement set: Set(set); RowCount = 0; return new StatementResult(-1);
-                case SettingsStatement settings:
-                {
-                    // All values are found before the first is set
-                    var (given, kinds) = (values, types);
-                    var found = settings.Items.ConvertAll(i => i.Value == null ? (SqlValue.Null, SqlType.Null) : One(i.Value, given, kinds, deadline, cancel));
-                    foreach (var ((name, variable, query), (value, type)) in settings.Items.Zip(found))
-                    {
-                        if (variable) SetVariable(name, value, type);
-                        else if (name.Length == 0) { }
-                        else if (name == "names") { foreach (var n in new[] { "character_set_client", "character_set_connection", "character_set_results" }) _own[n] = value.AsString.ToLowerInvariant(); }
-                        else if (query != null) SetMy(name, value, type);
-                        else SetMy(name, Known(name) switch { long n => SqlValue.Int(n), decimal d => SqlValue.Dec(d), double d => SqlValue.Dbl(d), var text => SqlValue.Str((string)text) }, SqlType.Null);
-                    }
-                    RowCount = 0;
-                    return new StatementResult(-1);
-                }
-            }
-            if (s is SelectIntoStatement into) return IntoMy(into, values, types, deadline, cancel);
-            var defines = s.Writes && s is not (QueryStatement or ChangeStatement or CallRoutineStatement);
-            // A definition ends the transaction, before and after
-            if (defines && !s.Temporary) Commit();
-            else if (_tx == null && !AutoCommits && s is not NoStatement) Begin(null);
-            var r = Execute(s, values, types, deadline, cancel);
-            if (r.Cols == null) { FailedMy = null; RowCount = Math.Max(0, r.Affected); return r; }
-            return new StatementResult(r.Affected, r.Cols, new WatchedMy(this, r), r.Extend, r.Watch) { Messages = r.Messages };
+            case TransactionStatement t: TransactMy(t); RowCount = 0; return new StatementResult(-1);
+            case SetStatement set: Set(set); RowCount = 0; return new StatementResult(-1);
+            case SettingsStatement settings: SetAll(settings, q => One(q, values, types, deadline, cancel)); return new StatementResult(-1);
+            case SelectIntoStatement into: return IntoMy(into, values, types, deadline, cancel);
         }
-        catch (DnpDbException ex)
+        var defines = s.Writes && s is not (QueryStatement or ChangeStatement or CallRoutineStatement);
+        // A definition ends the transaction, before and after
+        if (defines && !s.Temporary) Commit();
+        else if (_tx == null && !AutoCommits && s is not NoStatement) Begin(null);
+        var r = Execute(s, values, types, deadline, cancel);
+        if (r.Cols == null) { FailedMy = null; RowCount = Math.Max(0, r.Affected); return r; }
+        return new StatementResult(r.Affected, r.Cols, new WatchedMy(this, r), r.Extend, r.Watch) { Messages = r.Messages };
+    }
+
+    /// <summary>SET of variables and settings. All values are found before the first is set.</summary>
+    public void SetAll(SettingsStatement s, Func<QueryStatement, (SqlValue, SqlType)> one)
+    {
+        var found = s.Items.ConvertAll(i => i.Value == null ? (SqlValue.Null, SqlType.Null) : one(i.Value));
+        foreach (var ((name, variable, query), (value, type)) in s.Items.Zip(found))
         {
-            RowCount = -1;
-            throw FailedMy = MySqlErrors.Translated(ex);
+            if (variable) SetVariable(name, value, type);
+            else if (name.Length == 0) { }
+            else if (name == "names") { foreach (var n in new[] { "character_set_client", "character_set_connection", "character_set_results" }) _own[n] = value.AsString.ToLowerInvariant(); }
+            else if (query != null) SetMy(name, value, type);
+            else SetMy(name, Known(name) switch { long n => SqlValue.Int(n), decimal d => SqlValue.Dec(d), double d => SqlValue.Dbl(d), var text => SqlValue.Str((string)text) }, SqlType.Null);
         }
+        RowCount = 0;
+        FailedMy = null;
     }
 
     private StatementResult IntoMy(SelectIntoStatement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)

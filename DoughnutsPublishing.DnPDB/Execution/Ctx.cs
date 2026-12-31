@@ -24,6 +24,8 @@ internal sealed class Ctx
     public List<Action>? Late;
     /// <summary>In MySQL, what becomes of values that do not fit.</summary>
     public Fit Fit;
+    /// <summary>The tables of MySQL that the statement uses.</summary>
+    public int[] Tables = [];
     private int _ticks;
 
     public TimeZoneInfo Zone => Session.Zone;

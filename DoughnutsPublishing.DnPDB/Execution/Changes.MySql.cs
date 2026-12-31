@@ -14,7 +14,7 @@ internal sealed class InsertMyPlan(TableDef table, Op source, int slot, int[] co
         if (fires) c.Before ??= c.Root.Freeze();
         var values = new List<SqlValue[]>();
         foreach (var _ in source.Run(c)) values.Add(c.Rows[slot]!);
-        var maker = new RowMaker(c, Table);
+        var maker = new RowMaker(c, Table) { Fires = fires };
         var w = new Writer(c);
         Firing? Fires(TriggerEvent e) => fires ? new Firing(c, w, Table, e, e == TriggerEvent.Update ? set!.Select(a => a.Column) : null) : null;
         var (insert, update, delete) = (Fires(TriggerEvent.Insert), set == null ? null : Fires(TriggerEvent.Update), replaces ? Fires(TriggerEvent.Delete) : null);
@@ -41,9 +41,9 @@ internal sealed class InsertMyPlan(TableDef table, Op source, int slot, int[] co
                 if (set == null) { GiveBack(); row = null; break; }
                 (c.Rows[existing], c.Rows[proposed]) = (other, row);
                 foreach (var (at, from, n) in Extra) c.Rows[at] = v[from..(from + n)];
-                var changed = maker.Change(other, set, c, existing);
+                var changed = update == null ? maker.Change(other, set, c, existing) : maker.Revised(other, set, c, existing);
                 if (ignores && c.Root.Table(Table.Id).Taken(changed, other[^1].Bits)) { row = null; break; }
-                if (update != null) update.Update(other, changed, _ => { });
+                if (update != null) update.Update(other, changed, maker.Finish);
                 else w.Update(Table, [(other, changed)]);
                 count += Array.TrueForAll(columns, _ => true) && Enumerable.Range(0, Table.Columns.Length).All(i => SqlValue.Same(other[i], changed[i])) ? 1 : 2;
                 row = null;
@@ -74,6 +74,7 @@ internal sealed record RowsOfTable(TableDef Table, int Slot, Assign[]? Set);
 internal sealed class RowsMyPlan(RowsOfTable[] tables, Op source, bool ignores) : ChangePlan(tables[0].Table)
 {
     public override Op Source => source;
+    public override IEnumerable<TableDef> Changed => tables.Select(t => t.Table);
     public override string Label => $"{(tables[0].Set == null ? "Delete from" : "Update")} {string.Join(", ", tables.Select(t => t.Table.Name))}";
 
     public override ChangeResult Execute(Ctx c)

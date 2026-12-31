@@ -162,6 +162,7 @@ internal sealed partial class Parser
     {
         var t = Current;
         if (t.Kind != TokenKind.Word) return IsSymbol("(") ? MyChange() : null;
+        if (MyStepOf() is { } step) return step;
         if (MyDefinition() is { } definition) return definition;
         if (MyChange() is { } change) return change;
         switch (t.Text)

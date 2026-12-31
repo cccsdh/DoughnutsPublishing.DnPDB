@@ -19,7 +19,9 @@ internal sealed partial class Session
         {
             case QueryStatement or ChangeStatement:
             {
-                var plan = database.PlanFor(s, root, SearchPath, types, strict, key);
+                var plan = database.PlanFor(s, root, SearchPath, types, strict, key, Dialect.MySql && !FullGroupBy);
+                if (Dialect.MySql && (plan.Writes || plan.Change != null) && !_writing) throw new NeedsWriting();
+                if (Dialect.MySql && plan.Change != null) CheckFree(plan.Change);
                 c = Within(plan);
                 // What it reads must not change under it
                 if (plan.Writes || plan.First.Length > 0) c.Before = root.Freeze();
@@ -51,6 +53,7 @@ internal sealed partial class Session
             case ExplainStatement: throw Err.Unsupported("EXPLAIN in a function");
             default:
             {
+                if (Dialect.MySql && !_writing) throw new NeedsWriting();
                 var (changed, rows) = new Ddl(Within(null)).Run(s);
                 if (s is TruncateStatement) changed.Truncated = true;
                 root.Become(changed);
@@ -60,6 +63,7 @@ internal sealed partial class Session
 
         Ctx Within(Plan? plan) => new()
         {
+            Fit = !Dialect.MySql || plan?.Change == null ? Fit.Loose : !IsStrict || s is ChangeStatement { Ignores: true } ? Fit.Nearest : Fit.Strict, Tables = plan?.Tables ?? [],
             Types = types, Root = root, Session = this, Params = values, Rows = new SqlValue[]?[plan?.Slots ?? 0], Cache = new object?[plan?.Caches ?? 0], Now = outer.Now, Cancel = outer.Cancel, Deadline = outer.Deadline
         };
     }

@@ -272,6 +272,8 @@ internal sealed class Plan
     /// <summary>Whether it calls functions that the database defines, and whether these can change data.</summary>
     public bool Calls { get; private init; }
     public bool Writes { get; private init; }
+    /// <summary>The tables of MySQL that it uses, which functions and triggers cannot change then.</summary>
+    public int[] Tables { get; private init; } = [];
     private Catalog _catalog = null!;
     // For plans with temporary tables, which are only good for one session
     private Catalog? _temporary;
@@ -285,7 +287,7 @@ internal sealed class Plan
             if (s is QueryStatement q)
             {
                 var bound = b.Query(q.Query, null, null);
-                return new Plan { Query = bound.Op, Slot = bound.Slot, Cols = bound.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
+                return new Plan { Tables = [.. b.Tables], Query = bound.Op, Slot = bound.Slot, Cols = bound.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
             }
             var (change, _) = b.Change(s);
             if (change.Output is { Cols.Length: > 0 })
@@ -293,7 +295,7 @@ internal sealed class Plan
                 var shown = b.Shown(change);
                 return new Plan { Query = shown.Op, Slot = shown.Slot, Cols = shown.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
             }
-            return new Plan { Change = change, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
+            return new Plan { Tables = [.. b.Tables, .. change.Changed.Select(t => t.Id)], Change = change, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
         }
         catch (InsufficientExecutionStackException) { throw Err.Make("54001", "The statement is nested too deeply."); }
     }
@@ -541,7 +543,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
             }
         }
         if (s.Writes || s.Temporary) return Write(s, values, types, deadline, cancel);
-        var root = _temporary == null ? Current : Current.With(_temporary);
+        var root = Seen;
         if (s is CallRoutineStatement or DoStatement) return CallsWriter(s, root, types) ? Write(s, values, types, deadline, cancel) : CallPg(s, Own(root), values, types, deadline, cancel);
         var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy);
         if (plan.Writes) return Write(s, values, types, deadline, cancel);
@@ -551,7 +553,8 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         if (plan.Calls)
         {
             var rows = new List<SqlValue[]>();
-            using (var e = Rows(plan, context)) while (e.MoveNext()) rows.Add(e.Current);
+            try { using (var e = Rows(plan, context)) while (e.MoveNext()) rows.Add(e.Current); }
+            catch (NeedsWriting) { return Write(s, values, types, deadline, cancel); }
             return new StatementResult(-1, plan.Cols, rows.GetEnumerator());
         }
         return new StatementResult(-1, plan.Cols, Rows(plan, context), d => context.Deadline = d, t => context.Cancel = t);
@@ -582,7 +585,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     private Ctx Context(Root root, Plan? plan, SqlValue[] values, long deadline, CancellationToken cancel, SqlType[]? types = null) => new()
     {
-        Types = types ?? [],
+        Types = types ?? [], Tables = plan?.Tables ?? [],
         Root = root, Session = this, Params = values, Rows = new SqlValue[]?[plan?.Slots ?? 0], Cache = new object?[plan?.Caches ?? 0], Now = _tx?.Now ?? DateTimeOffset.UtcNow, Cancel = cancel, Deadline = deadline
     };
 
@@ -602,7 +605,8 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
             _locked = true;
         }
         var log = _tx?.Log ?? (database.InFile ? [] : null);
-        var mark = log?.Count ?? 0;
+        var (mark, writing) = (log?.Count ?? 0, _writing);
+        _writing = true;
         try
         {
             if (_tx is { Snapshot: { } seen, Work: null } && !ReferenceEquals(seen, database.Committed))
@@ -643,6 +647,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         }
         finally
         {
+            _writing = writing;
             if (_tx?.Work == null) Release();
         }
     }

@@ -52,6 +52,7 @@ internal sealed partial class Parser
             return new CreateSchemaStatement(name, exists);
         }
         if (Is("USER") || Is("ROLE")) { MySkip(); return new NoStatement(); }
+        if (IsProgram) return MyCreateProgram();
         var temporary = Try("TEMPORARY");
         if (Try("TABLE")) return MyTable(temporary);
         var kind = Current.Text;
@@ -68,7 +69,7 @@ internal sealed partial class Parser
             MyLocking();
             return new AlterTableStatement(table, [new AddConstraint(key)]);
         }
-        throw kind is "EVENT" or "SERVER" or "TABLESPACE" or "RESOURCE" or "LOGFILE" ? Err.Unsupported("CREATE " + kind, position) : Unexpected("TABLE, VIEW, INDEX or DATABASE");
+        throw kind is "EVENT" or "SERVER" or "TABLESPACE" or "RESOURCE" or "LOGFILE" ? Err.Unsupported("CREATE " + kind, position) : Unexpected("TABLE, VIEW, INDEX, PROCEDURE, FUNCTION, TRIGGER or DATABASE");
     }
 
     // ALGORITHM, DEFINER and SQL SECURITY, which have no effect
@@ -348,6 +349,7 @@ internal sealed partial class Parser
         if (Try("VIEW")) return MyView(true, false, true);
         if (Try("DATABASE") || Try("SCHEMA")) { if (!Is("DEFAULT") && !Is("CHARACTER") && !Is("CHARSET") && !Is("COLLATE")) Name(); MyDatabaseOptions(); return new NoStatement(); }
         if (Is("USER")) { MySkip(); return new NoStatement(); }
+        if (Is("PROCEDURE") || Is("FUNCTION")) return MyAlterProgram();
         if (!Try("TABLE")) throw Unexpected("TABLE, VIEW or DATABASE");
         var table = QualifiedName("a table name");
         var actions = new List<AlterAction>();
@@ -469,6 +471,7 @@ internal sealed partial class Parser
             return new AlterTableStatement(table, [new DropKey("INDEX", name)]);
         }
         if (Is("USER") || Is("ROLE")) { MySkip(); return new NoStatement(); }
+        if (IsProgram) { var kind = _tokens[_i++].Text; var exists = IfExists(); return new DropStatement(kind, QualifiedName(), exists, false); }
         throw Is("EVENT") || Is("SERVER") || Is("TABLESPACE") ? Err.Unsupported("DROP " + Current.Text, Current.Start) : Unexpected("TABLE, VIEW, INDEX or DATABASE");
     }
 }

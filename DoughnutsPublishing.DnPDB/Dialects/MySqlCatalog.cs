@@ -10,7 +10,7 @@ internal static class MySqlCatalog
     // When something was made is not known
     private static readonly SqlValue Made = SqlValue.Timestamp(new DateTime(2000, 1, 1).Ticks);
     private static readonly SqlValue None = SqlValue.Null, Def = SqlValue.Str("def");
-    private const string Utf8 = "utf8mb4", General = "utf8mb4_0900_ai_ci", Privileges = "select,insert,update,references", Root = "root@localhost";
+    private const string Utf8 = "utf8mb4", General = "utf8mb4_0900_ai_ci", Privileges = "select,insert,update,references", Root = "root@%";
 
     private static SqlValue S(string? s) => Information.S(s);
     private static SqlValue N(long? n) => Information.N(n);
@@ -187,7 +187,24 @@ internal static class MySqlCatalog
         return (t.Schema, t.Name, Array.ConvertAll(f.TargetColumns, k => t.Columns[k].Name));
     }
 
-    private static string Written(ViewDef v) => $"CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW {Q(v.Name)}{(v.Columns == null ? "" : $" ({string.Join(", ", v.Columns.Select(Q))})")} AS {v.Sql}";
+    private static string Written(ViewDef v) => $"CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW {Q(v.Name)}{(v.Columns == null ? "" : $" ({string.Join(", ", v.Columns.Select(Q))})")} AS {v.Sql}";
+
+    private static string Written(ProgramDef p)
+    {
+        var made = p.Parsed;
+        var sb = new StringBuilder($"CREATE DEFINER=`root`@`%` {made.KindName} {Q(p.Name)}");
+        if (p.Kind == MyProgram.Trigger) return sb.Append($" {EventOf(p.AsTrigger(), false)} ON {Q(made.Table!.Name)} FOR EACH ROW {made.BodyText}").ToString();
+        sb.Append('(').Append(made.ParameterText).Append(')');
+        if (made.Returns is { } r) sb.Append(" RETURNS ").Append(MySqlText.NameOf(r)).Append(r.IsString || r.Code == SqlTypeCode.Enum ? " CHARSET utf8mb4" : "");
+        if (p.Access != "CONTAINS SQL") sb.Append("\n    ").Append(p.Access);
+        if (made.Deterministic) sb.Append("\n    DETERMINISTIC");
+        if (p.AsInvoker) sb.Append("\n    SQL SECURITY INVOKER");
+        if (p.Comment.Length > 0) sb.Append("\n    COMMENT ").Append(Text(p.Comment));
+        return sb.Append('\n').Append(made.BodyText).ToString();
+    }
+
+    private static string EventOf(TriggerDef g, bool only) => (only ? "" : g.Time.ToString().ToUpperInvariant() + " ") + g.Events.ToString().ToUpperInvariant();
+    private static IEnumerable<(TableDef Table, TriggerDef Trigger, int Order)> Triggers(Ctx c) => c.Root.Catalog.Tables.SelectMany(t => t.Triggers.GroupBy(g => (g.Events, g.Time)).SelectMany(s => s.Select((g, i) => (t, g, i + 1))));
 
     // ---- INFORMATION_SCHEMA
 
@@ -241,6 +258,22 @@ internal static class MySqlCatalog
                 return new[] { Def, Db(c, t.Schema), S(f.Name), Def, Db(c, schema), S(f.Missing != null ? null : Information.KeyOf(c, f)?.Name), S("NONE"), S(Rule(f.OnUpdate)), S(Rule(f.OnDelete)), S(t.Name), S(name) };
             }))),
         View("CHECK_CONSTRAINTS", "CONSTRAINT_CATALOG CONSTRAINT_SCHEMA CONSTRAINT_NAME CHECK_CLAUSE", c => c.Root.Catalog.Tables.SelectMany(t => t.Checks.Select(k => new[] { Def, Db(c, t.Schema), S(k.Name), S($"({k.Sql})") }))),
+        View("ROUTINES", "SPECIFIC_NAME ROUTINE_CATALOG ROUTINE_SCHEMA ROUTINE_NAME ROUTINE_TYPE DATA_TYPE CHARACTER_MAXIMUM_LENGTH# CHARACTER_OCTET_LENGTH# NUMERIC_PRECISION# NUMERIC_SCALE# DATETIME_PRECISION# CHARACTER_SET_NAME COLLATION_NAME DTD_IDENTIFIER " +
+            "ROUTINE_BODY ROUTINE_DEFINITION EXTERNAL_NAME EXTERNAL_LANGUAGE PARAMETER_STYLE IS_DETERMINISTIC SQL_DATA_ACCESS SQL_PATH SECURITY_TYPE CREATED@ LAST_ALTERED@ SQL_MODE ROUTINE_COMMENT DEFINER CHARACTER_SET_CLIENT COLLATION_CONNECTION DATABASE_COLLATION", c =>
+            c.Root.Catalog.Programs.Select(p => (SqlValue[])
+            [
+                S(p.Name), Def, Db(c, p.Schema), S(p.Name), S(p.Parsed.KindName), .. p.Parsed.Returns is { } r ? [S(DataType(r)), .. Described(r)] : new[] { S(""), None, None, None, None, None, None, None, None },
+                S("SQL"), S(p.Parsed.BodyText), None, S("SQL"), S("SQL"), YesNo(p.Parsed.Deterministic), S(p.Access), None, S(p.AsInvoker ? "INVOKER" : "DEFINER"), Made, Made, S(p.Mode), S(p.Comment), S(Root), S(Utf8), S(General), S(General)
+            ])),
+        View("PARAMETERS", "SPECIFIC_CATALOG SPECIFIC_SCHEMA SPECIFIC_NAME ORDINAL_POSITION# PARAMETER_MODE PARAMETER_NAME DATA_TYPE CHARACTER_MAXIMUM_LENGTH# CHARACTER_OCTET_LENGTH# NUMERIC_PRECISION# NUMERIC_SCALE# DATETIME_PRECISION# CHARACTER_SET_NAME COLLATION_NAME DTD_IDENTIFIER ROUTINE_TYPE", c =>
+            c.Root.Catalog.Programs.SelectMany(p => (p.Parsed.Returns is { } r ? new[] { (At: 0, Mode: (string?)null, Name: (string?)null, Type: r) } : []).Concat(p.Parsed.Parameters.Select((x, i) => (At: i + 1, Mode: (string?)x.Mode.ToString().ToUpperInvariant(), Name: (string?)x.Name, x.Type)))
+                .Select(x => (SqlValue[])[Def, Db(c, p.Schema), S(p.Name), N(x.At), S(x.Mode), S(x.Name), S(DataType(x.Type)), .. Described(x.Type), S(p.Parsed.KindName)]))),
+        View("TRIGGERS", "TRIGGER_CATALOG TRIGGER_SCHEMA TRIGGER_NAME EVENT_MANIPULATION EVENT_OBJECT_CATALOG EVENT_OBJECT_SCHEMA EVENT_OBJECT_TABLE ACTION_ORDER# ACTION_CONDITION ACTION_STATEMENT ACTION_ORIENTATION ACTION_TIMING ACTION_REFERENCE_OLD_TABLE ACTION_REFERENCE_NEW_TABLE " +
+            "ACTION_REFERENCE_OLD_ROW ACTION_REFERENCE_NEW_ROW CREATED@ SQL_MODE DEFINER CHARACTER_SET_CLIENT COLLATION_CONNECTION DATABASE_COLLATION", c => Triggers(c).Select(x => new[]
+            {
+                Def, Db(c, x.Table.Schema), S(x.Trigger.Name), S(EventOf(x.Trigger, true)), Def, Db(c, x.Table.Schema), S(x.Table.Name), N(x.Order), None, S(x.Trigger.Program!.Parsed.BodyText), S("ROW"), S(x.Trigger.Time.ToString().ToUpperInvariant()),
+                None, None, S("OLD"), S("NEW"), Made, S(x.Trigger.Program.Mode), S(Root), S(Utf8), S(General), S(General)
+            })),
         View("ENGINES", "ENGINE SUPPORT COMMENT TRANSACTIONS XA SAVEPOINTS", _ => Engines!),
         View("CHARACTER_SETS", "CHARACTER_SET_NAME DEFAULT_COLLATE_NAME DESCRIPTION MAXLEN#", _ => [[S(Utf8), S(General), S("UTF-8 Unicode"), N(4)]]),
         View("COLLATIONS", "COLLATION_NAME CHARACTER_SET_NAME ID# IS_DEFAULT IS_COMPILED SORTLEN# PAD_ATTRIBUTE", _ => Collations!.Select(x => new[] { S(x.Name), S(Utf8), N(x.Id), S(x.Name == General ? "Yes" : ""), S("Yes"), N(1), S(x.Name.Contains("0900") ? "NO PAD" : "PAD SPACE") })),
@@ -287,8 +320,14 @@ internal static class MySqlCatalog
             "ENGINES" => View("SHOW", "Engine Support Comment Transactions XA Savepoints", _ => Engines),
             "COLLATION" => View("SHOW", "Collation Charset Id# Default Compiled Sortlen# Pad_attribute", c => Find("COLLATIONS")!.Rows(c)),
             "CHARACTER SET" => View("SHOW", "Charset Description Default~collation Maxlen#", _ => [[S(Utf8), S("UTF-8 Unicode"), S(General), N(4)]]),
-            "GRANTS" => View("SHOW", "Grants~for~root@localhost", _ => [[S("GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` WITH GRANT OPTION")]]),
+            "GRANTS" => View("SHOW", "Grants~for~root@%", _ => [[S("GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION")]]),
             "PROCESSLIST" => View("SHOW", "Id# User Host db Command Time# State Info", c => [[N(c.Session.ConnectionId), S("root"), S("localhost"), Db(c, c.Session.Schema), S("Query"), N(0), S("init"), None]]),
+            "CREATE PROCEDURE" or "CREATE FUNCTION" => Program(s.Kind == "CREATE FUNCTION" ? MyProgram.Function : MyProgram.Procedure),
+            "CREATE TRIGGER" => TriggerOf(),
+            "PROCEDURE STATUS" or "FUNCTION STATUS" => View("SHOW", "Db Name Type Language Definer Modified@ Created@ Security_type Comment character_set_client collation_connection Database~Collation", c =>
+                c.Root.Catalog.Programs.Where(p => s.Kind.StartsWith(p.Parsed.KindName)).Select(p => new[] { Db(c, p.Schema), S(p.Name), S(p.Parsed.KindName), S("SQL"), S(Root), MySqlCatalog.Made, MySqlCatalog.Made, S(p.AsInvoker ? "INVOKER" : "DEFINER"), S(p.Comment), S(Utf8), S(General), S(General) })),
+            "TRIGGERS" => View("SHOW", "Trigger Event Table Statement Timing Created@ sql_mode Definer character_set_client collation_connection Database~Collation", c => Triggers(c).Where(x => x.Table.Schema == schema)
+                .Select(x => new[] { S(x.Trigger.Name), S(EventOf(x.Trigger, true)), S(x.Table.Name), S(x.Trigger.Program!.Parsed.BodyText), S(x.Trigger.Time.ToString().ToUpperInvariant()), MySqlCatalog.Made, S(x.Trigger.Program.Mode), S(Root), S(Utf8), S(General), S(General) })),
             "EVENTS" => View("SHOW", "Db Name Definer Time~zone Type Execute~at@ Interval~value Interval~field Starts@ Ends@ Status Originator# character_set_client collation_connection Database~Collation", Nothing),
             // Nothing is analyzed, repaired or optimized
             "ANALYZE" or "OPTIMIZE" or "CHECK" or "REPAIR" => Table() is var t ? View("SHOW", "Table Op Msg_type Msg_text", c => [[S($"{catalog.Shown(t.Schema)}.{t.Name}"), S(s.Kind.ToLowerInvariant()), S("status"), S("OK")]]) : null!,
@@ -296,7 +335,22 @@ internal static class MySqlCatalog
         };
         if (s.Like == null) return info;
         var test = MySqlText.Like(s.Like, null, SqlValue.MySql);
-        return info with { Rows = c => info.Rows(c).Where(r => test(r[0].AsString)) };
+        var tested = s.Kind == "TRIGGERS" ? 2 : s.Kind is "PROCEDURE STATUS" or "FUNCTION STATUS" ? 1 : 0;
+        return info with { Rows = c => info.Rows(c).Where(r => test(r[tested].AsString)) };
+
+        Information Program(char kind)
+        {
+            var word = kind == MyProgram.Function ? "Function" : "Procedure";
+            var p = catalog.Program(name.Schema ?? schema, name.Name, kind) ?? throw Err.Make("42000", $"{word.ToUpperInvariant()} {name.Name} does not exist.", s.Pos).As(1305);
+            return View("SHOW", $"{word} sql_mode Create~{word} character_set_client collation_connection Database~Collation", _ => [[S(p.Name), S(p.Mode), S(Written(p)), S(Utf8), S(General), S(General)]]);
+        }
+
+        Information TriggerOf()
+        {
+            var own = name.Schema == null ? schema : catalog.Schema(name.Schema);
+            var g = catalog.Tables.Where(t => t.Schema == own).SelectMany(t => t.Triggers).FirstOrDefault(g => Same(g.Name, name.Name)) ?? throw Err.Make("HY000", "Trigger does not exist.", s.Pos).As(1360);
+            return View("SHOW", "Trigger sql_mode SQL~Original~Statement character_set_client collation_connection Database~Collation Created@", _ => [[S(g.Name), S(g.Program!.Mode), S(Written(g.Program)), S(Utf8), S(General), S(General), MySqlCatalog.Made]]);
+        }
 
         DnpDbException NoTable() => Err.Make("42S02", $"Table '{catalog.Shown(name.Schema ?? schema)}.{name.Name}' doesn't exist.", s.Pos).As(1146);
         TableDef Table() => b.Find<TableDef>(name) ?? (b.Find<ViewDef>(name) is { } v ? OfView(new Binder(b.Root, v.Schema, [], false), v) : name.Schema is { } own && Same(own, "information_schema") && Find(name.Name) is { } i

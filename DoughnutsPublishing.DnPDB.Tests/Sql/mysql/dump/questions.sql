@@ -67,6 +67,40 @@ DESCRIBE log
 SELECT @@foreign_key_checks, @@unique_checks, @@sql_mode
 --> 1 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
 
+SELECT trigger_name, action_timing, event_manipulation, event_object_table FROM information_schema.triggers WHERE trigger_schema = DATABASE() ORDER BY 1
+--> orders_ai | AFTER | INSERT | orders
+--> orders_bu | BEFORE | UPDATE | orders
+
+SELECT routine_name, routine_type, dtd_identifier, is_deterministic FROM information_schema.routines WHERE routine_schema = DATABASE() ORDER BY 1
+--> add_order | PROCEDURE | NULL | NO
+--> with_tax | FUNCTION | decimal(12,2) | YES
+
+SELECT with_tax(100), with_tax(NULL)
+--> 119.00 | NULL
+
+CALL add_order(1, 9.99, @id)
+
+SELECT @id
+--> 102
+
+SELECT total, gross, note FROM orders WHERE id = @id
+--> 9.99 | 11.89 | NULL
+
+UPDATE orders SET total = 20 WHERE id = @id
+--> count 1
+
+SELECT total, gross, note FROM orders WHERE id = @id
+--> 20.00 | 23.80 | *
+
+SELECT id, what FROM log ORDER BY id
+--> 1 | order 102
+
+CALL add_order(77, 1, @id)
+--> error 45000 1644
+
+SELECT with_tax(total) FROM orders WHERE id = @id
+--> 23.80
+
 INSERT INTO orders (customer_id, total, d) VALUES (9, 1, '2024-01-01')
 --> error 23000 1452
 

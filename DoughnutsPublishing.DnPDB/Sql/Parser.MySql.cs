@@ -463,7 +463,7 @@ internal sealed partial class Parser
                 var inner = kind is "D" or "T" or "TS" && Current.Kind == TokenKind.String ? MyMoment(kind == "D" ? "DATE" : kind == "T" ? "TIME" : "TIMESTAMP", _tokens[_i++].Text, t.Start) : MyExpr();
                 ExpectSymbol("}");
                 return inner;
-            case TokenKind.Quoted: return ParseNameOrCall();
+            case TokenKind.Quoted: return MyVariableValue() ?? (Expr?)MyOwnCall() ?? ParseNameOrCall();
             case TokenKind.Word: break;
             default: throw Unexpected("an expression");
         }
@@ -520,12 +520,36 @@ internal sealed partial class Parser
                 return new FunctionExpr(t.Text, args) { Pos = t.Start };
             case "MATCH": throw Err.Unsupported("MATCH ... AGAINST", t.Start);
         }
+        if (MyVariableValue() is { } variable) return variable;
+        if (MyOwnCall() is { } own) return own;
         if (IsReserved(t.Text) && !(MyCalls.Contains(t.Text) && IsSymbolAt(1, "("))) throw Unexpected("an expression");
         return ParseNameOrCall();
     }
 
+    // shop.with_tax(price), and names of functions in quotes
+    private FunctionExpr? MyOwnCall()
+    {
+        var first = Current;
+        var n = IsSymbolAt(1, ".") && Peek(2).Kind is TokenKind.Word or TokenKind.Quoted ? 3 : 1;
+        if (!IsSymbolAt(n, "(") || n == 1 && first.Kind == TokenKind.Word) return null;
+        _i += n + 1;
+        var name = NameOf(_tokens[_i - 2]);
+        var args = new List<Expr>();
+        if (!IsSymbol(")")) args = Separated(MyExpr);
+        ExpectSymbol(")");
+        var called = new ObjectName(n == 3 ? NameOf(first) : null, name);
+        _making?.Called.Add((MyProgram.Function, called));
+        return new FunctionExpr(n == 3 ? "." + name : name.ToUpperInvariant(), args) { Pos = first.Start, Called = called };
+    }
+
     private int MyParameter(Token t)
     {
+        if (_making is { } m)
+        {
+            if (t.Text.Length == 0) throw Err.Syntax("A program has no parameters of a command.", t.Start);
+            var slot = m.Variables.FindIndex(v => string.Equals(v.Name, "@" + t.Text, StringComparison.OrdinalIgnoreCase));
+            return slot >= 0 ? slot : m.Add("@" + t.Text, SqlType.VarChar);
+        }
         var index = t.Text.Length == 0 ? -1 : _parameters.FindIndex(p => string.Equals(p, t.Text, StringComparison.OrdinalIgnoreCase));
         if (index >= 0) return index;
         _parameters.Add(t.Text.Length == 0 ? null : t.Text);
@@ -687,6 +711,8 @@ internal sealed partial class Parser
             some = Separated(MyExpr);
         }
         ExpectSymbol(")");
-        return ParseTail(new FunctionExpr(name.Text, some) { Pos = position, Star = star, Distinct = single, Called = new ObjectName(null, NameOf(name)) });
+        var own = new ObjectName(null, NameOf(name));
+        _making?.Called.Add((MyProgram.Function, own));
+        return ParseTail(new FunctionExpr(name.Text, some) { Pos = position, Star = star, Distinct = single, Called = own });
     }
 }
