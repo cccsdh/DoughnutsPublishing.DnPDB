@@ -10,7 +10,9 @@ internal enum Kind : byte
     /// <summary>A list of values of one type.</summary>
     Array,
     /// <summary>A name with a number, by which it sorts: a value of an enum, or something in the catalog.</summary>
-    Enum
+    Enum,
+    /// <summary>What a variable of PL/SQL refers to: a collection or a cursor.</summary>
+    Object
 }
 
 /// <summary>
@@ -59,6 +61,7 @@ internal readonly struct SqlValue
     public static SqlValue Interval(int months, int days, long ticks) => new(Kind.Interval, ticks, months == 0 && days == 0 ? null : new Calendar(months, days));
     public static SqlValue Array(SqlValue[] items) => new(Kind.Array, 0, items);
     public static SqlValue Enum(long order, string label) => new(Kind.Enum, order, label);
+    public static SqlValue Object(object v) => new(Kind.Object, 0, v);
     public static SqlValue Uuid(Guid v) => new(Kind.Uuid, 0, v);
     public static SqlValue Json(string v) => new(Kind.Json, 0, v);
 
@@ -88,6 +91,7 @@ internal readonly struct SqlValue
     /// <summary>The date and time shown for a value with time zone.</summary>
     public long LocalTicks => _bits + _extra * TimeSpan.TicksPerMinute;
 
+    public object AsObject => _ref!;
     public SqlValue[] AsArray => Unsafe.As<SqlValue[]>(_ref)!;
     private sealed record Calendar(int Months, int Days);
     public int IntervalMonths => _ref is Calendar c ? c.Months : 0;

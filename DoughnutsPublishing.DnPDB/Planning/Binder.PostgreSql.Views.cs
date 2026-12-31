@@ -9,11 +9,11 @@ internal sealed partial class Binder
     // The view that a change names, if it names one
     private ViewDef? ViewOf(ObjectName name) => (_dialect.Postgres ? FindPg(name) : _dialect.Oracle ? FindOra(name) : null) as ViewDef;
 
-    private static bool IsInstead(ViewDef v, TriggerEvent e) => Array.Exists(v.Triggers, g => !g.Disabled && g.Time == TriggerTime.InsteadOf && (g.Events & e) != 0);
+    private bool IsInstead(ViewDef v, TriggerEvent e) => _dialect.Oracle ? IsInsteadOra(v, e) : Array.Exists(v.Triggers, g => !g.Disabled && g.Time == TriggerTime.InsteadOf && (g.Events & e) != 0);
 
     // A view stands for a table without any rules while triggers do the work
     private TableDef Standing(ViewDef v) => new(int.MaxValue, v.Schema, v.Name, [.. RowType(v).Fields!.Select(c => new ColumnDef(c.Name, c.Type))]) { Dialect = _dialect };
-    private TriggerSet TriggersOf(ViewDef v, TableDef standing) => new(v.Schema, v.Name, v.Triggers, [.. Enumerable.Range(0, standing.Columns.Length)], [.. standing.Columns.Select(c => new Col(c.Name, c.Type))], root);
+    private TriggerSet? TriggersOf(ViewDef v, TableDef standing) => _dialect.Oracle ? null : new(v.Schema, v.Name, v.Triggers, [.. Enumerable.Range(0, standing.Columns.Length)], [.. standing.Columns.Select(c => new Col(c.Name, c.Type))], root);
 
     private WrittenView Written(ViewDef v, int position)
     {
@@ -42,7 +42,7 @@ internal sealed partial class Binder
     /// <summary>Whether rows can be put into a view.</summary>
     public static bool Takes(Root root, ViewDef v)
     {
-        if (IsInstead(v, TriggerEvent.Insert)) return true;
+        if (new Binder(root, v.Path ?? v.Schema, [], false).IsInstead(v, TriggerEvent.Insert)) return true;
         try { return Array.Exists(new Binder(root, v.Path ?? v.Schema, [], false).Written(v, -1).Origins, i => i >= 0); }
         catch (DnpDbException) { return false; }
     }

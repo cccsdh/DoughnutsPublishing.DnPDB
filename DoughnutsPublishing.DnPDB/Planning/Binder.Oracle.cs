@@ -39,6 +39,15 @@ internal sealed partial class Binder
     /// <summary>A value on its way into a column: what does not fit is an error.</summary>
     private X AssignedOra(X x, SqlType to) => to.IsNull || x.Type.IsNull ? x : ToOra(x, to, false);
 
+    // The same, where an error can name the column
+    private X IntoOra(X x, ColumnDef c, TableDef? t)
+    {
+        X made;
+        try { made = AssignedOra(x, c.Type); }
+        catch (DnpDbException ex) when (ex.Number == 12899) { throw XInto.Named(ex, c, t); }
+        return ReferenceEquals(made, x) || made is XConst || t == null || !c.Type.IsString && !c.Type.IsBinary || c.Type.Length < 0 ? made : new XInto(made, c, t);
+    }
+
     /// <summary>One of several values that have to be alike, as in CASE.</summary>
     private X CoerceOra(X x, SqlType type)
     {
@@ -226,7 +235,7 @@ internal sealed partial class Binder
             if (op is BinOp.Add or BinOp.Sub && a.IsDateTime)
             {
                 var minus = op == BinOp.Sub;
-                if (b.IsInterval) return new XCall(minus ? "-" : "+", a, [l, r], (_, v) => Moved(v[0], v[1], minus, OracleText.IsDate(a)));
+                if (b.IsInterval) return new XCall(minus ? "-" : "+", OracleText.IsDate(a) ? a : a with { Scale = 9 }, [l, r], (_, v) => Moved(v[0], v[1], minus, OracleText.IsDate(a)));
                 // A number is days, and the result a DATE
                 return new XCall(minus ? "-" : "+", SqlType.OracleDate, [ToOra(l, SqlType.OracleDate, false), NumberOra(r)], (_, v) =>
                 {
@@ -271,4 +280,24 @@ internal sealed partial class Binder
         var result = DateMath.Shift(v, by, minus);
         return isDate ? SqlValue.Timestamp(result.Bits - result.Bits % TimeSpan.TicksPerSecond) : result;
     }
+}
+
+/// <summary>A value on its way into a column, which an error names.</summary>
+internal sealed class XInto : X
+{
+    private readonly X _e;
+    private readonly ColumnDef _column;
+    private readonly TableDef _table;
+    public XInto(X e, ColumnDef column, TableDef table) => (_e, _column, _table, Type, Slots, Volatile, HasSubquery) = (e, column, table, e.Type, e.Slots, e.Volatile, e.HasSubquery);
+
+    public override SqlValue Eval(Ctx c)
+    {
+        try { return _e.Eval(c); }
+        catch (DnpDbException ex) when (ex is { Number: 12899, About: null }) { throw Named(ex, _column, _table); }
+    }
+
+    public static DnpDbException Named(DnpDbException ex, ColumnDef c, TableDef? t) => t == null ? ex
+        : Err.Make(ex.SqlState, ex.Message.Replace("value too large", $"value too large for column \"{t.Schema}\".\"{t.Name}\".\"{c.Name}\""), ex.Position).As(12899).For(t, null, c.Name);
+
+    public override string ToString() => _e.ToString()!;
 }

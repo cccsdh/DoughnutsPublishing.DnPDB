@@ -128,7 +128,7 @@ internal sealed partial class Parser
         if (_strict) throw Err.Make("0A000", $"{what} is not ISO SQL, and Strict=true allows nothing else.", position);
     }
 
-    private bool IsReserved(string word) => (_dialect.TSql ? TSqlReserved : _dialect.Postgres ? PostgresReserved : _dialect.MySql ? MySqlReserved : _dialect.Oracle ? OracleReserved : Reserved).Contains(word);
+    private bool IsReserved(string word) => (_ps is { InSql: false } ? PlSqlReserved : _dialect.TSql ? TSqlReserved : _dialect.Postgres ? PostgresReserved : _dialect.MySql ? MySqlReserved : _dialect.Oracle ? OracleReserved : Reserved).Contains(word);
     private bool IsName => Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !IsReserved(Current.Text) && !(_dialect.Db2Syntax && StartsDb2Clause) && !(_variables != null && Current.Text == "LOOP");
     /// <summary>Whether an alias without AS follows.</summary>
     private bool IsAlias => IsName && !(_dialect.TSql && StartsTSqlClause) && !(_dialect.Oracle && StartsOracleClause);
@@ -467,6 +467,8 @@ internal sealed partial class Parser
         }
         if (Try("VALUES"))
         {
+            // VALUES r, where r is a record
+            if (_ps != null && !IsSymbol("(")) return new ValuesBody([[new PsSpreadExpr(ParsePrimary()) { Pos = Previous.Start }]]);
             return new ValuesBody(Separated(() =>
             {
                 if (_dialect.MySql) Try("ROW");
@@ -517,6 +519,7 @@ internal sealed partial class Parser
             _writes = true;
         }
         else if (_dialect.MySql) MyInto();
+        else if (_dialect.Oracle) PsInto();
         if (Is("INTO")) throw Err.Syntax("ISO SQL creates a table from a query with CREATE TABLE name AS (query) WITH DATA.", Current.Start);
         if (_dialect.Oracle) CheckOracleItems(items);
         var from = Try("FROM") && !(_dialect.MySql && Try("DUAL")) ? Separated(ParseTableRef) : [];
@@ -753,6 +756,7 @@ internal sealed partial class Parser
         if (lateral && !apply) throw Unexpected("'('");
         if (_dialect.MySql && Is("JSON_TABLE") && IsSymbolAt(1, "(")) return MyJsonTable();
         if (_dialect.Oracle && Is("JSON_TABLE") && IsSymbolAt(1, "(")) return OracleJsonTable();
+        if (_dialect.Oracle && PsTableOf() is { } collection) return collection;
         if (Is("UNNEST") && IsSymbolAt(1, "(") || Is("JSON_TABLE") && IsSymbolAt(1, "(")) throw Err.Unsupported(Current.Text, position);
         if (_dialect.TSql && TSqlTableFunction() is { } function) return function;
         if (_dialect.Postgres && Is("ONLY") && Peek().Kind is TokenKind.Word or TokenKind.Quoted) _i++;

@@ -99,15 +99,23 @@ internal sealed class Firing
     private readonly HashSet<string>? _columns;
     // Those of MySQL, which run for each row, as soon as it is their turn
     private readonly TriggerDef[]? _programs;
+    private readonly PsFiring? _oracle;
     private readonly List<(SqlValue[]? Old, SqlValue[]? New)> _all = [];
 
     /// <summary>Whether a table has triggers that fire.</summary>
-    public static bool Has(Ctx c, TableDef t) => t.Triggers.Length > 0 && !c.Session.IsReplica;
+    public static bool Has(Ctx c, TableDef t) => t.Triggers.Length > 0 && !c.Session.IsReplica || t.Dialect.Oracle && PsFiring.Has(c.Root, t.Schema, t.Name);
 
     /// <summary>Begins with the triggers BEFORE ... FOR EACH STATEMENT. An UPDATE has the columns that it sets.</summary>
-    public Firing(Ctx c, Writer w, TableDef t, TriggerEvent e, IEnumerable<int>? set = null)
+    public Firing(Ctx c, Writer w, TableDef t, TriggerEvent e, IEnumerable<int>? set = null, bool single = false)
     {
         (_c, _w, _t, _event) = (c, w, t, e);
+        if (t.Dialect.Oracle)
+        {
+            _set = null!;
+            _oracle = new PsFiring(c, t, e, set?.Select(i => t.Columns[i].Name).ToHashSet(), false) { IsSingle = single };
+            _oracle.Fire(TriggerTime.Before, false);
+            return;
+        }
         if (t.Dialect.MySql) { _programs = Array.FindAll(t.Triggers, g => g.Events == e); _set = null!; return; }
         _set = t.Fires(c.Root);
         _columns = set?.Select(i => t.Columns[i].Name).ToHashSet();
@@ -121,6 +129,7 @@ internal sealed class Firing
     // The row to write, or null if a trigger does not want it
     private SqlValue[]? Before(SqlValue[]? old, SqlValue[]? made, RowMaker? maker = null)
     {
+        if (_oracle != null) { _oracle.Fire(TriggerTime.Before, true, old, made); return made ?? old; }
         if (_programs != null)
         {
             foreach (var g in _programs) if (g.Time == TriggerTime.Before && ProgramRun.Fire(g.Program!, _t, _c, old, made, maker?.Last != null)) maker!.Renumbered(made!);
@@ -137,6 +146,7 @@ internal sealed class Firing
 
     private void After(SqlValue[]? old, SqlValue[]? made)
     {
+        if (_oracle != null) { _oracle.Fire(TriggerTime.After, true, old, made); return; }
         if (_programs != null)
         {
             // Foreign keys are looked at before
@@ -157,6 +167,7 @@ internal sealed class Firing
     public void End()
     {
         if (_programs != null) return;
+        if (_oracle != null) { _w.Queue(() => _oracle.Fire(TriggerTime.After, false)); return; }
         foreach (var g in Of(TriggerTime.After, false)) if (_set.Holds(g, _c, null, null)) _w.Queue(() => _set.Call(g, _c, _event, null, null, _all));
     }
 
@@ -220,7 +231,7 @@ internal sealed class Firing
 }
 
 /// <summary>INSERT, UPDATE and DELETE on a view whose triggers INSTEAD OF do the work.</summary>
-internal sealed class InsteadPlan(TableDef view, TriggerSet triggers, TriggerEvent what, Op source, int slot, int[] columns, Assign[]? set) : ChangePlan(view)
+internal sealed class InsteadPlan(TableDef view, TriggerSet? triggers, TriggerEvent what, Op source, int slot, int[] columns, Assign[]? set) : ChangePlan(view)
 {
     public override Op Source => source;
     public override string Label => $"{what} instead of {Table.Name}";
@@ -231,6 +242,7 @@ internal sealed class InsteadPlan(TableDef view, TriggerSet triggers, TriggerEve
         var (old, made) = (new List<SqlValue[]>(), new List<SqlValue[]>());
         var output = Output?.Begin(c);
         var n = 0;
+        var oracle = triggers == null ? new PsFiring(c, Table, what, set?.Select(a => Table.Columns[a.Column].Name).ToHashSet(), true) : null;
         foreach (var _ in source.Run(c))
         {
             var width = Table.Columns.Length;
@@ -240,10 +252,11 @@ internal sealed class InsteadPlan(TableDef view, TriggerSet triggers, TriggerEve
             if (what == TriggerEvent.Insert) for (var i = 0; i < columns.Length; i++) after![columns[i]] = Stored(from[i], columns[i]);
             foreach (var (k, value) in set ?? []) after![k] = value == null ? SqlValue.Null : Stored(value.Eval(c), k);
             var goes = true;
-            foreach (var g in triggers.Items)
+            oracle?.Fire(TriggerTime.InsteadOf, true, before, after);
+            foreach (var g in triggers?.Items ?? [])
             {
                 if (g.Def.Disabled || g.Def.Time != TriggerTime.InsteadOf || (g.Def.Events & what) == 0) continue;
-                if (triggers.Call(g, c, what, before, after, null) is not { } next) { goes = false; break; }
+                if (triggers!.Call(g, c, what, before, after, null) is not { } next) { goes = false; break; }
                 if (after != null) after = triggers.Into(after, next);
             }
             if (!goes) continue;

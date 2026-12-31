@@ -162,7 +162,7 @@ internal sealed partial class Parser
             if (IsSymbol("@")) throw Err.Unsupported("A database link", Current.Start);
             return new CreateSynonymStatement(all ? new ObjectName("PUBLIC", name.Name) : name, target, replace, missing);
         }
-        if (Current.Kind == TokenKind.Word && Current.Text is "PROCEDURE" or "FUNCTION" or "TRIGGER" or "PACKAGE" or "TYPE") throw Err.Unsupported($"CREATE {Current.Text}", position);
+        if (IsUnit) return PsCreate(replace);
         if (Is("CONTEXT") || Is("ROLE") || Is("PROFILE") || Is("TABLESPACE") || Is("BIGFILE") || Is("SMALLFILE") || Is("DIRECTORY") || Is("TEMPORARY") && IsAt(1, "TABLESPACE"))
         {
             _writes = false;
@@ -354,7 +354,7 @@ internal sealed partial class Parser
             SkipStatement();
             return new TouchStatement(kind, name);
         }
-        if (Current is { Kind: TokenKind.Word, Text: "PROCEDURE" or "FUNCTION" or "TRIGGER" or "PACKAGE" or "TYPE" }) throw Err.Unsupported($"ALTER {Current.Text}", position);
+        if (IsUnit) return PsAlter();
         if (Current is { Kind: TokenKind.Word, Text: "USER" or "ROLE" or "PROFILE" or "TABLESPACE" or "SYSTEM" or "DATABASE" or "PLUGGABLE" }) { _writes = false; SkipStatement(); return new NoStatement(); }
         throw Unexpected("the kind of what to change").As(940);
     }
@@ -492,7 +492,16 @@ internal sealed partial class Parser
         var kind = Current.Kind == TokenKind.Word ? Current.Text : "";
         if (all && kind != "SYNONYM") throw Unexpected("SYNONYM");
         if (kind is "ROLE" or "PROFILE" or "TABLESPACE" or "DIRECTORY" or "CONTEXT") { _writes = false; SkipStatement(); return new NoStatement(); }
-        if (kind is "PROCEDURE" or "FUNCTION" or "TRIGGER" or "PACKAGE" or "TYPE") throw Err.Unsupported($"DROP {kind}", position);
+        if (IsUnit)
+        {
+            _i++;
+            if (kind is "PACKAGE" or "TYPE" && Try("BODY")) kind += " BODY";
+            var missing = IfExists();
+            var unit = QualifiedName("a name");
+            var force = kind == "TYPE" && Try("FORCE");
+            if (kind == "TYPE" && !force) Try("VALIDATE");
+            return new DropStatement(kind, unit, missing, force);
+        }
         if (kind is not ("TABLE" or "VIEW" or "INDEX" or "SEQUENCE" or "SYNONYM" or "MATERIALIZED" or "USER")) throw Unexpected("the kind of what to drop").As(950);
         _i++;
         if (kind == "MATERIALIZED")

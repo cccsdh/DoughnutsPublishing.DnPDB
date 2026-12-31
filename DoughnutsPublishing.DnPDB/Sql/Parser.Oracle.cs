@@ -12,8 +12,8 @@ internal sealed partial class Parser
          "SUCCESSFUL SYNONYM SYSDATE TABLE THEN TO TRIGGER UID UNION UNIQUE UPDATE USER VALIDATE VALUES VARCHAR VARCHAR2 VIEW WHENEVER WHERE WITH").Split(' '));
 
     // Names of columns otherwise, but not aliases without AS
-    private bool StartsOracleClause => Current.Kind == TokenKind.Word &&
-        Current.Text is "JOIN" or "LEFT" or "RIGHT" or "FULL" or "INNER" or "CROSS" or "NATURAL" or "USING" or "FETCH" or "OFFSET" or "EXCEPT" or "RETURNING" or "RETURN" or "WHEN" or "END" or "PIVOT" or "UNPIVOT" or "MODEL" or "LOG" or "WINDOW" or "QUALIFY";
+    private bool StartsOracleClause => Current.Kind == TokenKind.Word && (Current.Text == "BULK" && IsAt(1, "COLLECT") ||
+        Current.Text is "JOIN" or "LEFT" or "RIGHT" or "FULL" or "INNER" or "CROSS" or "NATURAL" or "USING" or "FETCH" or "OFFSET" or "EXCEPT" or "RETURNING" or "RETURN" or "WHEN" or "END" or "PIVOT" or "UNPIVOT" or "MODEL" or "LOG" or "WINDOW" or "QUALIFY");
 
     /// <summary>The name of a column without an alias: its text, without blanks and in upper case.</summary>
     private string Unnamed(int first)
@@ -114,7 +114,7 @@ internal sealed partial class Parser
             case "JSON": return SqlType.Json;
             case "XMLTYPE" or "SDO_GEOMETRY" or "VECTOR" or "BFILE": throw Err.Unsupported($"The type {word}", position);
         }
-        throw Err.Make("42704", $"Unknown type {word}.", position).As(902);
+        throw Err.Make("42704", $"Unknown type {word}. Columns cannot have types of objects or collections here.", position).As(902);
 
         int Fraction(int normal)
         {
@@ -234,6 +234,7 @@ internal sealed partial class Parser
     {
         if (!Is("FOR") || !IsAt(1, "UPDATE")) return;
         _i += 2;
+        _forUpdate = true;
         if (Try("OF")) Separated(() => { ParseNameOrCall(); return 0; });
         if (Try("NOWAIT")) return;
         if (Try("WAIT")) Size();
@@ -340,13 +341,13 @@ internal sealed partial class Parser
                 var (table, of, alias) = Target();
                 Expect("SET");
                 var set = ParseAssignments();
-                return Returning(new UpdateStatement(table, alias, set, Try("WHERE") ? ParseExpr() : null) { Pos = position, From = of });
+                return Returning(new UpdateStatement(table, alias, set, Try("WHERE") ? PsCurrent() ?? ParseExpr() : null) { Pos = position, From = of });
             }
             case "DELETE":
             {
                 Try("FROM");
                 var (table, of, alias) = Target();
-                return Returning(new DeleteStatement(table, alias, Try("WHERE") ? ParseExpr() : null) { Pos = position, From = of });
+                return Returning(new DeleteStatement(table, alias, Try("WHERE") ? PsCurrent() ?? ParseExpr() : null) { Pos = position, From = of });
             }
             default: return Merge();
         }
@@ -384,6 +385,7 @@ internal sealed partial class Parser
             if (Is("LOG") && IsAt(1, "ERRORS")) throw Err.Unsupported("LOG ERRORS", Current.Start);
             if (!Try("RETURNING") && !Try("RETURN")) return s;
             var items = Separated(ParseSelectItem);
+            if (_ps != null) { PsInto(); return s with { Output = new OutputClause(items, null, null) }; }
             if (Is("BULK")) throw Err.Unsupported("BULK COLLECT outside PL/SQL", Current.Start);
             Expect("INTO");
             var into = Separated(() => ParsePrimary() is ParamExpr p ? p.Index : throw Err.Syntax("RETURNING ... INTO takes parameters.", Previous.Start));
@@ -585,7 +587,7 @@ internal sealed partial class Parser
             if (commit && Try("WRITE")) while (Current is { Kind: TokenKind.Word, Text: "WAIT" or "NOWAIT" or "IMMEDIATE" or "BATCH" }) _i++;
             return new TransactionStatement(commit ? TxAction.Commit : TxAction.Rollback, null, null);
         }
-        if (Is("BEGIN") || Is("DECLARE") || Is("CALL")) throw Err.Unsupported("PL/SQL", Current.Start);
-        return null;
+        if (Is("WITH") && (IsAt(1, "FUNCTION") || IsAt(1, "PROCEDURE"))) return PsWith();
+        return _ps == null ? PsStatementOf() : null;
     }
 }

@@ -83,8 +83,12 @@ internal sealed record FunctionExpr(string Name, List<Expr> Args) : Expr
 {
     /// <summary>The name as it was written, with its schema, for functions of a database's own.</summary>
     public ObjectName? Called { get; init; }
+    /// <summary>In Oracle, the parts of a name such as package.function.</summary>
+    public string[]? Path { get; init; }
     /// <summary>The names of arguments that were given by name; null for those before them.</summary>
     public List<string?>? Names { get; init; }
+    /// <summary>In PL/SQL, the places in a(1 => x, 5 => y).</summary>
+    public List<Expr>? Keys { get; init; }
     public bool Variadic { get; init; }
     public bool Star { get; init; }
     public bool Distinct { get; init; }
@@ -214,6 +218,8 @@ internal abstract record Statement
     public string Text { get; init; } = "";
     /// <summary>The variables of the function it stands in.</summary>
     public NameBlock? Names { get; init; }
+    /// <summary>What names mean in PL/SQL.</summary>
+    public PsScope? Scope { get; init; }
     /// <summary>Whether it sets variables of the session while it runs.</summary>
     public bool Assigns { get; init; }
     /// <summary>Whether it changes only temporary tables, which needs no lock.</summary>
@@ -222,7 +228,13 @@ internal abstract record Statement
     public int Line { get; init; }
 }
 
-internal sealed record QueryStatement(Query Query) : Statement;
+internal sealed record QueryStatement(Query Query) : Statement
+{
+    /// <summary>WITH FUNCTION of Oracle.</summary>
+    public List<PsDeclaration>? Locals { get; init; }
+    /// <summary>Whether FOR UPDATE stands behind it, so that WHERE CURRENT OF can ask for its rows.</summary>
+    public bool Locks { get; init; }
+}
 /// <summary>Accepted, but without an effect here, such as GRANT in some dialects.</summary>
 internal sealed record NoStatement : Statement;
 /// <summary>Definitions that stand in one statement.</summary>

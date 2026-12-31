@@ -19,6 +19,13 @@ public sealed class DnpDbException : DbException
     public int Number => _number != 0 ? _number : SqlServerErrors.NumberOf(this);
     /// <summary>Whether it was made with a number, rather than getting one from its state.</summary>
     internal bool IsNumbered => _number != 0;
+    /// <summary>The exception of PL/SQL that RAISE named.</summary>
+    internal PsRaisable? Thrown { get; set; }
+    /// <summary>Whether a statement of PL/SQL ended with it, so that what is around does not take it for a mistake of its own.</summary>
+    internal bool IsSettled { get; set; }
+    /// <summary>The programs that it went through and where, and the last call among them.</summary>
+    internal List<(string Program, int Position)> Traces { get; } = [];
+    internal object? TracedTo { get; set; }
     /// <summary>The same error with the state and number of another database.</summary>
     internal DnpDbException Restated(string state, int number) => new(state, Message, Position, this) { _located = _located, _number = number, Line = Line, Procedure = Procedure, Detail = Detail, Hint = Hint, About = About };
     internal int Severity { get; private init; } = 16;

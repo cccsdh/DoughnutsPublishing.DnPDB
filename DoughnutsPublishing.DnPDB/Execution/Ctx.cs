@@ -26,6 +26,9 @@ internal sealed class Ctx
     public Fit Fit;
     /// <summary>The tables of MySQL that the statement uses.</summary>
     public int[] Tables = [];
+    /// <summary>The variables of the PL/SQL that it belongs to, and a value on its way into another type.</summary>
+    public PsFrame? Frame;
+    public SqlValue In;
     private int _ticks;
 
     public TimeZoneInfo Zone => Session.Zone;

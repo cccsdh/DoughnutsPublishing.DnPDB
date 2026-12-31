@@ -243,6 +243,7 @@ internal static partial class OracleCatalog
         foreach (var v in catalog.Views) yield return (v.Schema, v.Name, "VIEW", n++, Works(c, v), false, false);
         foreach (var s in catalog.Sequences) yield return (s.Schema, s.Name, "SEQUENCE", n++, true, false, false);
         foreach (var y in catalog.Synonyms) yield return (y.Schema, y.Name, "SYNONYM", n++, true, false, false);
+        foreach (var u in catalog.Units) yield return (u.Schema, u.Name, u.Kind, IdOf(u), catalog.Library.Errors(u, c.Root).Length == 0, false, false);
     }
 
     private static SqlValue Limit(long n) => n == MaxNumber ? Nines : n == long.MinValue ? SqlValue.Dec(-999999999999999999999999999m) : SqlValue.Dec(n);
@@ -254,7 +255,7 @@ internal static partial class OracleCatalog
 
     private static string TextOf(ViewDef v) => v.Sql + (v.Check == "READ" ? " with read only" : v.Check == "CHECK" ? " with check option" : "");
 
-    private static readonly Dictionary<string, Def> Defs = new()
+    private static readonly Dictionary<string, Def> Defs = new Dictionary<string, Def>
     {
         ["TABLES"] = new("STATUS=VALID BACKED_UP=N PARTITIONED=NO SECONDARY=N NESTED=NO DROPPED=NO SKIP_CORRUPT=DISABLED MONITORING=YES DEPENDENCIES=DISABLED COMPRESSION=DISABLED ROW_MOVEMENT=DISABLED GLOBAL_STATS=NO USER_STATS=NO " +
             "TABLE_LOCK=ENABLED BUFFER_POOL=DEFAULT FLASH_CACHE=DEFAULT CELL_FLASH_CACHE=DEFAULT SEGMENT_CREATED=YES RESULT_CACHE=DEFAULT CLUSTERING=NO CONTAINER_DATA=NO INMEMORY=DISABLED DEFAULT_COLLATION=USING|NLS|COMP DUPLICATED=N " +
@@ -336,17 +337,8 @@ internal static partial class OracleCatalog
         }))),
         ["TAB_PRIVS"] = new("", _ => []),
         ["ROLE_PRIVS"] = new("", _ => []),
-        ["SEGMENTS"] = new("TABLESPACE_NAME=USERS", c => Objects(c).Where(o => o is { Type: "TABLE" or "INDEX", Temporary: false }).Select(o => (o.Owner, new Dictionary<string, object?> { ["SEGMENT_NAME"] = o.Name, ["SEGMENT_TYPE"] = o.Type, ["BYTES"] = 65536L, ["BLOCKS"] = 8L, ["EXTENTS"] = 1L }))),
-        ["DEPENDENCIES"] = new("DEPENDENCY_TYPE=HARD", Dependencies),
-        ["TRIGGERS"] = new("", _ => []),
-        ["SOURCE"] = new("", _ => []),
-        ["ERRORS"] = new("", _ => []),
-        ["PROCEDURES"] = new("", _ => []),
-        ["ARGUMENTS"] = new("", _ => []),
-        ["TYPES"] = new("", _ => []),
-        ["COLL_TYPES"] = new("", _ => []),
-        ["TYPE_ATTRS"] = new("", _ => [])
-    };
+        ["SEGMENTS"] = new("TABLESPACE_NAME=USERS", c => Objects(c).Where(o => o is { Type: "TABLE" or "INDEX", Temporary: false }).Select(o => (o.Owner, new Dictionary<string, object?> { ["SEGMENT_NAME"] = o.Name, ["SEGMENT_TYPE"] = o.Type, ["BYTES"] = 65536L, ["BLOCKS"] = 8L, ["EXTENTS"] = 1L })))
+    }.With(AddUnits);
 
     // A column of a table that is not computed, also when views stand in between
     private static bool CanChange(Ctx c, string schema, string name, int at)
@@ -368,18 +360,5 @@ internal static partial class OracleCatalog
 
     private static Dictionary<string, object?> With20(Dictionary<string, object?> s) { s["CACHE_SIZE"] = 20L; return s; }
 
-    private static IEnumerable<(string, Dictionary<string, object?>)> Dependencies(Ctx c)
-    {
-        foreach (var v in c.Root.Catalog.Views)
-        {
-            var seen = new HashSet<string>();
-            foreach (var w in Lexer.Read(v.Sql, Dialect.OracleServer))
-                if (w.Kind is TokenKind.Word or TokenKind.Quoted && c.Root.Catalog.Find(v.Schema, w.Text) is { } o && seen.Add(w.Text))
-                    yield return (v.Schema, new()
-                    {
-                        ["NAME"] = v.Name, ["TYPE"] = "VIEW", ["REFERENCED_OWNER"] = c.Root.Catalog.Shown(v.Schema), ["REFERENCED_NAME"] = w.Text,
-                        ["REFERENCED_TYPE"] = o switch { TableDef => "TABLE", ViewDef => "VIEW", SequenceDef => "SEQUENCE", _ => "SYNONYM" }
-                    });
-        }
-    }
+    private static T With<T>(this T made, Action<T> more) { more(made); return made; }
 }

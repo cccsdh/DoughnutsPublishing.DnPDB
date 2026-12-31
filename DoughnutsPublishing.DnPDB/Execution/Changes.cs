@@ -448,7 +448,7 @@ internal sealed class InsertPlan(TableDef table, Op source, int slot, int[] colu
         c.Before ??= c.Root.Freeze();
         var w = new Writer(c);
         var maker = new RowMaker(c, Table) { Fires = true };
-        var fire = new Firing(c, w, Table, TriggerEvent.Insert);
+        var fire = new Firing(c, w, Table, TriggerEvent.Insert, null, source is ValuesOp { Count: 1 } or OneRowInto);
         var rows = new List<SqlValue[]>();
         foreach (var _ in source.Run(c))
         {

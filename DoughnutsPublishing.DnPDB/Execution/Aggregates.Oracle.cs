@@ -174,3 +174,18 @@ internal sealed class OracleList(string? filler, bool counts) : Accumulator
         string End() => filler + (counts ? $"({_items.Count - keep})" : "");
     }
 }
+
+/// <summary>COLLECT, and CAST(MULTISET(...)), which also takes no rows and NULL.</summary>
+internal sealed class OracleCollected(PsShape shape, bool all) : Accumulator
+{
+    private readonly PsTable _made = new(shape);
+
+    public override void Add(SqlValue[] v)
+    {
+        if (!all && v[0].IsNull) return;
+        if (_made.Size >= shape.Limit) throw Err.Make("22000", "output values are of a different length or too many for the VARRAY").As(22814);
+        _made.Extend(1, v[0]);
+    }
+
+    public override SqlValue Result() => SqlValue.Object(_made);
+}

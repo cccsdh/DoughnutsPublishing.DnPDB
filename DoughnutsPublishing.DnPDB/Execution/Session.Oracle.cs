@@ -9,8 +9,19 @@ internal sealed partial class Session
 
     private StatementResult ExecuteOra(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
+        // What a program inside of it says comes at the end of it all
+        if (_calls > 0) return RunStatement(s, values, types, deadline, cancel);
+        _calls++;
+        try { return Said(RunStatement(s, values, types, deadline, cancel)); }
+        catch { _lines.Clear(); throw; }
+        finally { _calls--; }
+    }
+
+    private StatementResult RunStatement(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
+    {
         try
         {
+            if (s is PsBlockStatement block) return RunOra(block, values, types, deadline, cancel);
             // Without a transaction there is no savepoint, and nothing to undo
             if (s is TransactionStatement { Action: TxAction.Commit or TxAction.Rollback } && _tx == null) return new StatementResult(-1);
             var defines = s.Writes && !s.Temporary && s is not (QueryStatement or ChangeStatement or CallRoutineStatement or NoStatement or CreateTableStatement { OwnSession: true });
@@ -18,6 +29,7 @@ internal sealed partial class Session
             if (_temporary != null || Current.Catalog.HasSessionTables) _temporary = Ddl.SessionTables(Current, _temporary);
             if (s is SetStatement { What: "CONSTRAINTS" }) { SetPg((SetStatement)s); return new StatementResult(-1); }
             var r = Execute(s, values, types, deadline, cancel);
+            if (r.Cols != null && Array.Exists(r.Cols, k => k.Type.Shape != null || k.Type.Variant == Variant.Row)) { r.Dispose(); throw Err.Unsupported("A collection, object or cursor as a column of a result"); }
             if (s is ChangeStatement { ReturnsInto: { } into }) return Returned(r, into);
             return r.Cols == null ? r : new StatementResult(r.Affected, r.Cols, new NumberedRows(r), r.Extend, r.Watch) { Messages = r.Messages };
         }

@@ -282,7 +282,7 @@ internal sealed class Plan
 
     public static Plan Make(Statement s, Root root, string schema, SqlType[] types, bool strict, bool anyOfGroup = false)
     {
-        var b = new Binder(root, schema, types, strict) { Names = s.Names, AnyOfGroup = anyOfGroup };
+        var b = new Binder(root, schema, types, strict) { Names = s.Names, AnyOfGroup = anyOfGroup, Program = s is QueryStatement { Locals: { } own } ? PsCompiler.Locals(own, root, schema) : s.Scope };
         try
         {
             if (s is QueryStatement q)
@@ -412,7 +412,11 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         if (Doomed && Dialect.Postgres) { Rollback(); return; }
         if (Dialect.Postgres) FinishPg();
         if (Dialect.Oracle) FinishOra();
-        try { if (_tx.Work != null) database.Commit(_tx.Work, _tx.Log); }
+        try
+        {
+            if (_tx.Work != null) database.Commit(_tx.Work, _tx.Log);
+            if (_tx.Work != null && _alone != null) Share(_tx.Work, _tx.Log!);
+        }
         finally { End(); }
     }
 
@@ -435,7 +439,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     private void Release()
     {
-        if (!_locked) return;
+        if (!_locked || _kept) return;
         _locked = false;
         database.Unlock();
     }
@@ -588,7 +592,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     private Ctx Context(Root root, Plan? plan, SqlValue[] values, long deadline, CancellationToken cancel, SqlType[]? types = null) => new()
     {
         Types = types ?? [], Tables = plan?.Tables ?? [],
-        Root = root, Session = this, Params = values, Rows = new SqlValue[]?[plan?.Slots ?? 0], Cache = new object?[plan?.Caches ?? 0], Now = _tx?.Now ?? DateTimeOffset.UtcNow, Cancel = cancel, Deadline = deadline
+        Root = root, Session = this, Params = values, Rows = new SqlValue[]?[plan?.Slots ?? 0], Cache = new object?[plan?.Caches ?? 0], Now = _tx?.Now ?? DateTimeOffset.UtcNow, Cancel = cancel, Deadline = deadline, Frame = _frame
     };
 
     private static IEnumerator<SqlValue[]> Rows(Plan plan, Ctx c)

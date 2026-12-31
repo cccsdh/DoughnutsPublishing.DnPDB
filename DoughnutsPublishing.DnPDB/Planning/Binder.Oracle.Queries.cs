@@ -370,7 +370,7 @@ internal sealed partial class Binder
             return (t, columns, values.Select((e, k) =>
             {
                 CheckGiven(t.Columns[columns[k]], e is DefaultExpr, null, i.Pos);
-                return e is DefaultExpr ? DefaultOf(t, columns[k]) : Assignable(Bind(e, scope), t.Columns[columns[k]], e.Pos);
+                return e is DefaultExpr ? DefaultOf(t, columns[k]) : Assignable(Bind(e, scope), t.Columns[columns[k]], e.Pos, t);
             }).ToArray(), NewSlot());
         })));
         var plan = new InsertAllPlan(source.Op, branches, s.First);

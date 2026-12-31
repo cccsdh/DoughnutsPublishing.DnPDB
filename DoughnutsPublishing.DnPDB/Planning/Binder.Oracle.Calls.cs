@@ -5,7 +5,7 @@ internal sealed partial class Binder
 {
     private static readonly HashSet<string> OraAggregates =
     [
-        .. AggregateNames.Except(["EVERY", "ANY", "SOME"]), "STDDEV", "VARIANCE", "MEDIAN", "STATS_MODE", "APPROX_COUNT_DISTINCT", "APPROX_COUNT", "BIT_AND_AGG", "BIT_OR_AGG", "BIT_XOR_AGG",
+        .. AggregateNames.Except(["EVERY", "ANY", "SOME"]), "STDDEV", "VARIANCE", "MEDIAN", "STATS_MODE", "COLLECT", "APPROX_COUNT_DISTINCT", "APPROX_COUNT", "BIT_AND_AGG", "BIT_OR_AGG", "BIT_XOR_AGG",
         "REGR_SLOPE", "REGR_INTERCEPT", "REGR_COUNT", "REGR_R2", "REGR_AVGX", "REGR_AVGY", "REGR_SXX", "REGR_SYY", "REGR_SXY",
         "PLACE RANK", "PLACE DENSE_RANK", "PLACE PERCENT_RANK", "PLACE CUME_DIST"
     ];
@@ -113,6 +113,14 @@ internal sealed partial class Binder
                 args = [.. args.Select((a, i) => ToOra(a, order[i].E.Type, false))];
                 type = SqlType.Number;
                 own = () => new OraclePlace(f.Name[6..], order);
+                break;
+            }
+            case "COLLECT":
+            {
+                Need(1, 1);
+                var shape = new PsShape("SYS.COLLECT", PsKind.Table) { Element = args[0].Type };
+                type = new SqlType(SqlTypeCode.Array) { Variant = Variant.Collection, Element = args[0].Type, Shape = shape };
+                own = () => new OracleCollected(shape, false);
                 break;
             }
             case "STATS_MODE": Need(1, 1); type = args[0].Type; own = () => new OracleMode(); break;

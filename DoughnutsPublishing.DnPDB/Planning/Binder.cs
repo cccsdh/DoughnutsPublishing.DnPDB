@@ -54,6 +54,8 @@ internal sealed class Scope(Scope? parent, Cte_? ctes)
     /// <summary>The functions in SELECT that give rows, each with a slot for the row it is at.</summary>
     public List<(int Slot, X[] Args, RowsOf Rows, string Text)> Sets { get; } = [];
     public bool AllowsSets;
+    /// <summary>Whether it belongs to an expression of PL/SQL, not to a query.</summary>
+    public bool IsProgram;
     /// <summary>In HAVING and ORDER BY of MySQL, the selected values that have a name.</summary>
     public List<SelectItem>? Named;
     /// <summary>In Oracle, what ROWNUM and CONNECT BY need.</summary>
@@ -602,7 +604,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         if (Transition(n) is { } changed) return changed;
         if (Find<TableDef>(n.Name) is { } t)
         {
-            if (_dialect.MySql) Tables.Add(t.Id);
+            if (_dialect.MySql || _dialect.Oracle) Tables.Add(t.Id);
             var source = new Source(alias, n.Alias == null ? t.Schema : null, slot, Rename(ColsOf(t), n.Columns, alias)) { Table = t };
             return new From(new LeafRel(slot, t, null), [source], []);
         }

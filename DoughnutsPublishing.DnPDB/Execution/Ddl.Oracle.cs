@@ -43,7 +43,16 @@ internal sealed partial class Ddl
                 return 0;
             }
             case RenameStatement x: RenameOra(x); return 0;
-            case DropStatement x: DropOra(x); return 0;
+            case CreateUnitStatement x: CreateUnit(x); return 0;
+            case AlterUnitStatement x: AlterUnit(x); return 0;
+            case DropStatement x when IsUnit(x.Kind): DropUnit(x); return 0;
+            case DropStatement x:
+            {
+                var gone = Any(x.Name);
+                DropOra(x);
+                if (gone is TableDef or ViewDef && Any(x.Name) == null) WithTriggers(x.Name.Schema ?? c.Session.Schema, x.Name.Name, _ => null);
+                return 0;
+            }
             case TruncateStatement x: TruncateOra(x); return 0;
             case CommentStatement x: Comment(x); return 0;
             case TouchStatement x:
@@ -265,6 +274,7 @@ internal sealed partial class Ddl
             if (Has(k.E.E, e => e is SubqueryExpr)) throw Ora("0A000", 2251, "An index cannot hold a query.");
             if (Lexer.Read(k.E.Sql, Catalog.Dialect).Exists(w => w.Kind == TokenKind.Word && w.Text is "SYSDATE" or "SYSTIMESTAMP" or "CURRENT_DATE" or "CURRENT_TIMESTAMP" or "LOCALTIMESTAMP" or "USER" or "UID" or "SYS_GUID" or "SYS_CONTEXT" or "USERENV"))
                 throw Ora("42P17", 1743, "Only functions that always give the same can be in an index.");
+            if (Has(k.E.E, e => e is FunctionExpr f && IsUncertain(f))) throw Ora("42P17", 30553, "The function is not deterministic.");
             var known = Array.FindIndex(t.Columns, x => x.Generated != null && SameSql(x.Generated, k.E.Sql));
             if (known >= 0) { columns.Add(known); continue; }
             columns.Add(t.Columns.Length);
@@ -509,7 +519,7 @@ internal sealed partial class Ddl
                 Redefine(t with { ReadOnly = a.On });
                 break;
             case ModifyColumn a: Modify(t, a); break;
-            case EnableTrigger a: Redefine(t with { Triggers = Array.ConvertAll(t.Triggers, g => a.Name == null || g.Name == a.Name ? g with { Disabled = !a.On } : g) }); break;
+            case EnableTrigger a: WithTriggers(t.Schema, t.Name, u => u with { Disabled = !a.On }); break;
             default: throw Err.Internal(action.GetType().Name);
         }
     }
@@ -696,7 +706,7 @@ internal sealed partial class Ddl
         var found = Any(s.Name);
         if (found == null || s.Kind == "TABLE" && found is not TableDef) throw s.Kind == "ANY" ? Ora("42P01", 4043, $"Object {s.Name.Name} does not exist.") : Binder.NoTable(Catalog, s.Name);
         if (Catalog.Find(s.Name.Schema ?? c.Session.Schema, s.To) != null) throw Ora("42P07", 955, $"{s.To} exists already.");
-        if (found is TableDef t) { Replace(t, t with { Name = s.To }); return; }
+        if (found is TableDef t) { Replace(t, t with { Name = s.To }); WithTriggers(t.Schema, t.Name, u => u with { On = (t.Schema, s.To) }); return; }
         var (schema, made) = found switch
         {
             ViewDef v => (v.Schema, (object)(v with { Name = s.To })), SequenceDef q => (q.Schema, q with { Name = s.To }), SynonymDef y => (y.Schema, y with { Name = s.To }), _ => throw Ora("42809", 3001, $"{s.Name.Name} cannot be renamed.")

@@ -323,6 +323,15 @@ internal sealed class Catalog
     public IEnumerable<TableDef> Tables => _objects.Values.OfType<TableDef>().OrderBy(t => t.Id);
     public IEnumerable<ViewDef> Views => _objects.Values.OfType<ViewDef>().OrderBy(v => (v.Schema, v.Name));
     public IEnumerable<SynonymDef> Synonyms => _objects.Values.OfType<SynonymDef>().OrderBy(s => (s.Schema, s.Name));
+    /// <summary>Programs of Oracle.</summary>
+    public IEnumerable<UnitDef> Units => _objects.Values.OfType<UnitDef>().OrderBy(u => (u.Schema, u.Name, u.Kind));
+    private bool? _hasUnits;
+    public bool HasUnits => _hasUnits ??= _objects.Values.Any(o => o is UnitDef);
+    private PsLibrary? _library;
+    /// <summary>The programs made ready to run.</summary>
+    public PsLibrary Library => _library ?? Interlocked.CompareExchange(ref _library, new PsLibrary(this), null) ?? _library;
+    /// <summary>A name as it stands in SQL.</summary>
+    public static string Quoted(string name) => name.All(ch => ch is >= 'A' and <= 'Z' or >= '0' and <= '9' or '_' or '$' or '#') && char.IsLetter(name[0]) ? name : $"\"{name}\"";
     private bool? _hasSessionTables;
     /// <summary>Whether there are tables whose rows each session has for itself.</summary>
     public bool HasSessionTables => _hasSessionTables ??= _objects.Values.Any(o => o is TableDef { Materialized: null, OnCommit: not null });
@@ -346,7 +355,7 @@ internal sealed class Catalog
     public IEnumerable<(string Kind, string Name)> InSchema(string schema) => _objects.Where(o => Dialect.Same(o.Key.Item1, schema)).Select(o => o.Value switch
     {
         TableDef t => (t.Materialized != null ? "MATERIALIZED VIEW" : "TABLE", o.Key.Item2), ViewDef => ("VIEW", o.Key.Item2), SequenceDef => ("SEQUENCE", o.Key.Item2), SynonymDef => ("SYNONYM", o.Key.Item2),
-        EnumDef e => ("TYPE", e.Name), DomainDef d => ("TYPE", d.Name), RoutineSet r => ("ROUTINE", r.Name), _ => ("", o.Key.Item2)
+        UnitDef u => (u.Kind, u.Name), EnumDef e => ("TYPE", e.Name), DomainDef d => ("TYPE", d.Name), RoutineSet r => ("ROUTINE", r.Name), _ => ("", o.Key.Item2)
     });
 
     /// <summary>What is in a schema, under the names it has here.</summary>

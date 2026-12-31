@@ -48,6 +48,7 @@ internal sealed partial class Parser
                 continue;
             }
             if (Current.Kind != TokenKind.Word) return left;
+            if (_dialect.Oracle && PsMembers(left) is { } member) { left = member; continue; }
             if (Try("IS"))
             {
                 var not = Try("NOT");
@@ -138,6 +139,7 @@ internal sealed partial class Parser
             if (t.Text is "&" or "^" or "|") { left = new FunctionExpr(t.Text, [left, right]) { Pos = t.Start }; continue; }
             left = new BinaryExpr(t.Text switch { "+" => BinOp.Add, "-" => BinOp.Sub, _ => BinOp.Concat }, left, right) { Pos = t.Start };
         }
+        if (_dialect.Oracle) while (PsMultiset(left) is { } both) left = both;
         return left;
     }
 
@@ -195,9 +197,10 @@ internal sealed partial class Parser
         return result;
     }
 
-    private Expr ParsePrimary()
+    private Expr ParsePrimary() => _dialect.Postgres ? PgPostfix() : _dialect.Oracle ? PsSuffix(PrimaryOf()) : PrimaryOf();
+
+    private Expr PrimaryOf()
     {
-        if (_dialect.Postgres) return PgPostfix();
         var t = Current;
         switch (t.Kind)
         {
@@ -214,6 +217,7 @@ internal sealed partial class Parser
                 _i++;
                 if (_dialect.TSql && t.Text.Length > 0 && t.Value.IsTrue) return new ParamExpr(TSqlVariable(t)) { Pos = t.Start };
                 if (t.Text.Length > 0 && t.Value.IsTrue) Extension("A parameter with @", t.Start);
+                if (_ps?.Rows != null && PsRow(t) is { } field) return field;
                 var index = t.Text.Length == 0 ? -1 : _parameters.FindIndex(p => string.Equals(p, t.Text, StringComparison.OrdinalIgnoreCase));
                 if (index < 0)
                 {
@@ -377,6 +381,7 @@ internal sealed partial class Parser
         if (parts.Count == 4) parts.RemoveAt(0);
         // SYSIBM.LENGTH(x)
         if (_dialect.Db2Syntax && parts is ["SYSIBM" or "SYSFUN", _] && IsSymbol("(")) return ParseCall(Previous);
+        if (_dialect.Oracle && PsPathCall(parts, first) is { } path) return path;
         if ((_dialect.Db2Syntax || _dialect.Oracle) && parts.Count > 1 && Previous is { Kind: TokenKind.Word, Text: "NEXTVAL" or "CURRVAL" })
         {
             var sequence = new ObjectName(parts.Count > 2 ? parts[0] : null, parts[^2]);
@@ -463,18 +468,21 @@ internal sealed partial class Parser
                 var (star, distinct) = (false, false);
                 var args = new List<Expr>();
                 List<SortItem>? order = null;
+                List<string?>? names = null;
                 if (TrySymbol("*")) star = true;
                 else if (!IsSymbol(")"))
                 {
                     distinct = Try("DISTINCT");
                     if (!distinct) Try("ALL");
-                    args = _dialect.TSql && TakesDatePart(name.Text) ? DatePartArguments() : Separated(ParseExpr);
+                    args = _dialect.TSql && TakesDatePart(name.Text) ? DatePartArguments() : _dialect.Oracle ? PsNamed(out names) : Separated(ParseExpr);
+                    if (_dialect.Oracle && name.Text == "COLLECT" && Try("ORDER")) { Expect("BY"); order = ParseSortList(); }
                     if (Is("ORDER")) throw Unexpected("')'");
                     // LISTAGG(x, ',' ON OVERFLOW ERROR)
                     if (Try("ON")) { Expect("OVERFLOW"); if (Is("TRUNCATE")) throw Err.Unsupported("ON OVERFLOW TRUNCATE", Current.Start); Expect("ERROR"); }
                 }
                 var called = _dialect.Db2Syntax ? Db2Aggregate(name.Text, args.Count, distinct) : _dialect.TSql ? TSqlAggregate(name.Text) : name.Text;
-                call = new FunctionExpr(called, args) { Pos = position, Star = star, Distinct = distinct, WithinGroup = order };
+                call = new FunctionExpr(called, args) { Pos = position, Star = star, Distinct = distinct, WithinGroup = order, Names = names, Keys = args.Count > 0 ? _keys : null };
+                _keys = null;
                 break;
             }
         }

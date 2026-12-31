@@ -106,8 +106,15 @@ internal sealed partial class Parser
 
     private Expr OracleCast(int position)
     {
-        var value = ParseExpr();
+        Expr value;
+        if (Is("MULTISET") && IsSymbolAt(1, "(")) { _i++; value = new PsRowsExpr(ParenthesizedQuery()) { Pos = position }; }
+        else value = ParseExpr();
         Expect("AS");
+        if (PsNamedType() is { } named)
+        {
+            ExpectSymbol(")");
+            return new PsCastExpr(value, named) { Pos = position };
+        }
         var type = ParseType();
         var otherwise = OnConversionError();
         var e = Converted(value, type, position);

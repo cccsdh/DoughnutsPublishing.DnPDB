@@ -231,7 +231,7 @@ internal sealed class TableData
     {
         var values = string.Join(", ", index.Columns.Select(c => row[c].ToString() is { Length: > 60 } s ? s[..60] + "..." : row[c].ToString()));
         var what = index.Primary ? "primary key" : index.Constraint ? "unique constraint" : "unique index";
-        return Err.Make("23505", $"Duplicate value ({values}) for {what} \"{index.Name}\" of table \"{Def.Name}\".").For(Def, index.Name);
+        return Err.Make("23505", $"Duplicate value ({values}) for {what} \"{index.Name}\" of table \"{Def.Name}\".").For(Def, index.Name, Def.Dialect.Oracle ? string.Join(",", index.Columns.Select(c => Def.Columns[c].Name)) : null);
     }
 }
 

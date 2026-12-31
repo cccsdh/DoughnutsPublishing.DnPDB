@@ -55,7 +55,9 @@ internal enum Variant : byte
     /// <summary>TIMESTAMP WITH LOCAL TIME ZONE, which shows the time zone of the session.</summary>
     LocalZone,
     /// <summary>A string of Oracle whose length was given in characters, rather than bytes.</summary>
-    Characters
+    Characters,
+    /// <summary>In PL/SQL, a TABLE or VARRAY, and a variable for a cursor.</summary>
+    Collection, Cursor
 }
 
 /// <summary>The values of a type made with CREATE TYPE, each with the number by which it sorts. Two are the same type if their names are.</summary>
@@ -94,7 +96,9 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
     public EnumDef? Enum { get; init; }
     /// <summary>The name of a type that the catalog must know, or that a table has: with a column, the type of that.</summary>
     public WantedType? Wanted { get; init; }
-    /// <summary>The domain it was made with.</summary>
+    /// <summary>In PL/SQL, what a record or collection is like.</summary>
+    public PsShape? Shape { get; init; }
+    /// <summary>The domain it was made with, or in PL/SQL the name of a type with a range, such as PLS_INTEGER.</summary>
     public string? Domain { get; init; }
     public static SqlType ArrayOf(SqlType element) => new(SqlTypeCode.Array) { Element = element };
 

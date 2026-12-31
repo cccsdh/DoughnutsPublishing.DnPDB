@@ -1,3 +1,4 @@
+using System.Data;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using Oracle.ManagedDataAccess.Client;
@@ -21,6 +22,7 @@ internal sealed partial class OracleDb(string connection, string schema) : IData
         _db = Open(new OracleConnectionStringBuilder(connection) { UserID = schema, Password = schema }.ConnectionString);
         // The driver takes the settings of Windows, but the scripts expect those of a new server
         Execute(_db, "ALTER SESSION SET NLS_LANGUAGE = 'AMERICAN' NLS_TERRITORY = 'AMERICA' TIME_ZONE = '+00:00'");
+        Execute(_db, "BEGIN DBMS_OUTPUT.ENABLE(NULL); END;");
     }
 
     private static OracleConnection Open(string text)
@@ -56,9 +58,31 @@ internal sealed partial class OracleDb(string connection, string schema) : IData
                 while (r.FieldCount > 0 && r.Read()) rows.Add(string.Join(" | ", Enumerable.Range(0, r.FieldCount).Select(i => Text(r, i))));
             }
             while (r.NextResult());
+            r.Close();
+            if (Program.IsMatch(sql) || sql.Contains('(')) rows.InsertRange(0, Lines());
+            any |= rows.Count > 0;
             return any ? rows.Count == 0 ? "rows" : "rows\n" + string.Join("\n", rows) : $"count {r.RecordsAffected}";
         }
-        catch (OracleException ex) { return $"error - {ex.Number} {ex.Message}"; }
+        catch (OracleException ex)
+        {
+            // What was said before the error is not compared
+            Lines();
+            return $"error - {ex.Number} {ex.Message}";
+        }
+    }
+
+    // What DBMS_OUTPUT.PUT_LINE said
+    private List<string> Lines()
+    {
+        using var c = new OracleCommand("BEGIN DBMS_OUTPUT.GET_LINES(:lines, :n); END;", _db) { BindByName = true };
+        var lines = c.Parameters.Add("lines", OracleDbType.Varchar2, ParameterDirection.Output);
+        lines.CollectionType = OracleCollectionType.PLSQLAssociativeArray;
+        lines.Size = 1000;
+        lines.ArrayBindSize = [.. Enumerable.Repeat(4000, 1000)];
+        var n = c.Parameters.Add("n", OracleDbType.Int32, 1000, ParameterDirection.InputOutput);
+        c.ExecuteNonQuery();
+        var count = ((OracleDecimal)n.Value).ToInt32();
+        return count == 0 ? [] : [.. ((OracleString[])lines.Value).Take(count).Select(l => "! " + (l.IsNull ? "" : l.Value.Replace(schema.ToUpperInvariant(), "MAIN")))];
     }
 
     private static string Text(OracleDataReader r, int i)

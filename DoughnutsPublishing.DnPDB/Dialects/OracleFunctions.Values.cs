@@ -481,7 +481,8 @@ internal static partial class OracleFunctions
             "ISDBA" => SqlValue.Str("FALSE"), "SID" or "SESSIONID" => SqlValue.Str("1"), "INSTANCE" or "CON_ID" or "ENTRYID" => SqlValue.Str("1"),
             "SESSION_USERID" or "CURRENT_USERID" or "CURRENT_SCHEMAID" => SqlValue.Str("100"),
             "HOST" or "SERVER_HOST" or "TERMINAL" => SqlValue.Str("localhost"), "IP_ADDRESS" => SqlValue.Str("127.0.0.1"), "OS_USER" => SqlValue.Str("dnpdb"), "NETWORK_PROTOCOL" => SqlValue.Str("tcp"),
-            "MODULE" or "ACTION" or "CLIENT_IDENTIFIER" or "CLIENT_INFO" or "PROXY_USER" or "CURRENT_SQL" or "CURRENT_EDITION_NAME" or "SESSION_EDITION_NAME" or "BG_JOB_ID" or "FG_JOB_ID" or "ACTION_NAME" => SqlValue.Null,
+            "MODULE" or "ACTION" or "CLIENT_IDENTIFIER" or "CLIENT_INFO" => c.Session.Notes.GetValueOrDefault(name),
+            "PROXY_USER" or "CURRENT_SQL" or "CURRENT_EDITION_NAME" or "SESSION_EDITION_NAME" or "BG_JOB_ID" or "FG_JOB_ID" or "ACTION_NAME" => SqlValue.Null,
             _ => throw Err.Make("22023", "invalid USERENV attribute").As(2003)
         };
     }

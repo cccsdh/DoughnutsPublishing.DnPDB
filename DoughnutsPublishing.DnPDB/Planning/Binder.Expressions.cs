@@ -72,7 +72,7 @@ internal sealed partial class Binder
     private X ColumnOf(ColumnExpr e, Scope scope)
     {
         if (_dialect.MySql && AliasMy(e, scope) is { } named) return named;
-        if (e.Json != null && DottedOra(e, scope) is { } inside) return inside;
+        if (e.Json != null && !(e.Parts.Length == 3 && IsVariable(e.Parts[0])) && DottedOra(e, scope) is { } inside) return inside;
         if (_dialect.Oracle && e.Name == "ROWID" && RowIdOra(e, scope) is { } id) return id;
         for (var s = scope; s != null; s = s.Parent)
         {
@@ -102,6 +102,8 @@ internal sealed partial class Binder
         // i.f is also f(i)
         if (_dialect.Postgres && e.Parts.Length == 2 && root.Catalog.HasRoutines && WholeRow(e.Parts[0], scope) is { } whole && User(new FunctionExpr(e.Name.ToUpperInvariant(), []) { Called = new ObjectName(null, e.Name), Pos = e.Pos }, [whole]) is { Routine.Head.IsSet: false } call) return Value(call);
         if (_dialect.Postgres && e.Parts.Length > 1 && !InView(e.Parts[^2])) throw Err.Make("42P01", $"There is no {e.Parts[^2]} in FROM.", e.Pos);
+        if (_dialect.Oracle && NameOra(e, scope) is { } own) return own;
+        if (_dialect.Oracle && scope.IsProgram) throw Pls(201, $"identifier '{string.Join('.', e.Parts)}' must be declared", e.Pos);
         var known = new List<string>();
         for (var s = scope; s != null; s = s.Parent) known.AddRange(s.Sources.SelectMany(f => f.Cols.Select(c => c.Name)));
         var name = string.Join('.', e.Parts);
@@ -247,7 +249,7 @@ internal sealed partial class Binder
                 var q = Single(s.Query, scope, s.Pos);
                 return new XSubquery(SubqueryUse.Scalar, q.Op, q.Slot, NewCache(), [], default, q.Cols[0].Type);
             }
-            case FieldExpr f: return Field(Bind(f.E, scope), f.Name, "in parentheses", f.Pos);
+            case FieldExpr f when !_dialect.Oracle: return Field(Bind(f.E, scope), f.Name, "in parentheses", f.Pos);
             case RowExpr r when _dialect.Postgres: return RowOf(r, scope);
             case RowExpr r: throw Err.Make("42601", "A row can only be compared with another row.", r.Pos);
             case CaseExpr c: return Perhaps(() => Case(c, scope));
@@ -328,7 +330,7 @@ internal sealed partial class Binder
                 });
             }
             case FunctionExpr f: return Function(f, scope);
-            default: throw Err.Internal(e.GetType().Name);
+            default: return _dialect.Oracle && OtherOra(e, scope) is { } other ? other : throw Err.Internal(e.GetType().Name);
         }
     }
 
@@ -536,6 +538,7 @@ internal sealed partial class Binder
 
     public X Compare(BinOp op, X l, X r, int position)
     {
+        if (_dialect.Oracle && SameSets(op, l, r) is { } sets) return sets;
         (l, r) = Match(l, r, position);
         return new XCmp(op, l, r);
     }
@@ -745,6 +748,7 @@ internal sealed partial class Binder
     private X FunctionOf(FunctionExpr f, Scope scope)
     {
         if (f.Name == "GROUPING") return GroupingOf(f, scope);
+        if (_dialect.Oracle && CallOra(f, scope) is { } routine) return routine;
         if (_dialect.Oracle && (PseudoOra(f, scope) ?? SpecialOra(f, scope)) is { } pseudo) return pseudo;
         if (f.Over != null) return Window(f, scope);
         if (WindowNames.Contains(f.Name)) throw Err.Make("42P20", $"{f.Name} needs OVER (...).", f.Pos);

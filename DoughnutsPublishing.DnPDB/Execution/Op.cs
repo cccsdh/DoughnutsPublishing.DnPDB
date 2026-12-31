@@ -308,6 +308,7 @@ internal sealed class Computed : Op
 
 internal sealed class ValuesOp : Op
 {
+    public int Count => _rows.Length;
     private readonly int _slot;
     private readonly X[][] _rows;
 

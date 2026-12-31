@@ -27,12 +27,13 @@ internal sealed partial class Binder
         return columns;
     }
 
-    private X Assignable(X x, ColumnDef c, int position)
+    private X Assignable(X x, ColumnDef c, int position, TableDef? t = null)
     {
+        if (_dialect.Oracle) return IntoOra(x, c, t);
         if (c.Type.Variant == Variant.RowVersion && x.Type.Code != SqlTypeCode.Null) throw Err.Make("428C9", $"Column {c.Name} is a ROWVERSION, which fills itself.", position);
         if (_dialect.Postgres) return AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"Column {c.Name} is {PostgreSqlText.NameOf(c.Type)}, but the value is {PostgreSqlText.NameOf(x.Type)}. Add a cast.", position);
         x = Assigned(x, c.Type);
-        if (_dialect.MySql || _dialect.Oracle) return x;
+        if (_dialect.MySql) return x;
         if (!Convert.CanAssign(x.Type, c.Type))
         {
             // For its advice on how to write the value
@@ -85,7 +86,7 @@ internal sealed partial class Binder
                 return r.Select((e, i) =>
                 {
                     CheckGiven(t.Columns[columns[i]], e is DefaultExpr, s.OverridingSystem, e.Pos >= 0 ? e.Pos : s.Pos);
-                    return e is DefaultExpr ? instead ? new XConst(SqlValue.Null, t.Columns[columns[i]].Type) : DefaultOf(t, columns[i]) : Assignable(Bind(e, scope), t.Columns[columns[i]], e.Pos);
+                    return e is DefaultExpr ? instead ? new XConst(SqlValue.Null, t.Columns[columns[i]].Type) : DefaultOf(t, columns[i]) : Assignable(Bind(e, scope), t.Columns[columns[i]], e.Pos, t);
                 }).ToArray();
             });
             var slot = NewSlot();
@@ -100,7 +101,7 @@ internal sealed partial class Binder
             for (var i = 0; i < columns.Length; i++)
             {
                 CheckGiven(t.Columns[columns[i]], false, s.OverridingSystem, s.Pos);
-                values[i] = Assignable(new XCol(source.Slot, i, source.Cols[i].Type, source.Cols[i].Name), t.Columns[columns[i]], s.Pos);
+                values[i] = Assignable(new XCol(source.Slot, i, source.Cols[i].Type, source.Cols[i].Name), t.Columns[columns[i]], s.Pos, t);
             }
             if (!Array.TrueForAll(values, x => x is XCol))
             {
@@ -172,7 +173,7 @@ internal sealed partial class Binder
             if (result.Exists(r => r.Column == column)) throw Err.Make("42701", $"Column {t.Columns[column].Name} is set twice.", a.Pos);
             CheckGiven(t.Columns[column], x == null, null, a.Pos);
             if (_dialect.TSql && t.Columns[column].Identity is { Always: true }) throw Err.Make("428C9", $"Column {t.Columns[column].Name} is an identity column, and cannot be changed.", a.Pos);
-            if (x != null) x = Assignable(x, t.Columns[column], a.Pos);
+            if (x != null) x = Assignable(x, t.Columns[column], a.Pos, t);
             result.Add(new Assign(column, x));
         }
     }
@@ -232,7 +233,7 @@ internal sealed partial class Binder
             var values = c.Values.Select((e, i) =>
             {
                 CheckGiven(t.Columns[columns[i]], e is DefaultExpr, null, s.Pos);
-                return e is DefaultExpr ? DefaultOf(t, columns[i]) : Assignable(Bind(e, scope), t.Columns[columns[i]], e.Pos);
+                return e is DefaultExpr ? DefaultOf(t, columns[i]) : Assignable(Bind(e, scope), t.Columns[columns[i]], e.Pos, t);
             }).ToArray();
             return new MergeAction(false, condition, null, columns, values);
         }).ToArray();

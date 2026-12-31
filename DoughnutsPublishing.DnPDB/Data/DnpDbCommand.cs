@@ -21,7 +21,7 @@ public sealed class DnpDbCommand : DbCommand
         get => _timeout ?? Connection?.DefaultTimeout ?? 30;
         set => _timeout = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
     }
-    /// <summary>Only databases with the dialect of SQL Server, PostgreSQL or MySQL have procedures.</summary>
+    /// <summary>Only databases with the dialect of SQL Server, PostgreSQL, MySQL or Oracle have procedures.</summary>
     public override CommandType CommandType
     {
         get;
@@ -50,7 +50,7 @@ public sealed class DnpDbCommand : DbCommand
     {
         if (string.IsNullOrWhiteSpace(CommandText)) throw new InvalidOperationException("The command has no text.");
         var session = (Connection ?? throw new InvalidOperationException("The command has no connection.")).Require();
-        if (!session.Dialect.TSql && !session.Dialect.Postgres && !session.Dialect.MySql && (CommandType != CommandType.Text || Parameters.HasOutput && !session.Dialect.Oracle)) throw new NotSupportedException("Only databases with the dialect of SQL Server, PostgreSQL or MySQL have procedures and output parameters.");
+        if (!session.Dialect.TSql && !session.Dialect.Postgres && !session.Dialect.MySql && !session.Dialect.Oracle && (CommandType != CommandType.Text || Parameters.HasOutput)) throw new NotSupportedException("Only databases with the dialect of SQL Server, PostgreSQL, MySQL or Oracle have procedures and output parameters.");
         var text = CommandType == CommandType.StoredProcedure ? Call(session.Dialect) : CommandText;
         try { return Database.ScriptFor(text, session.Strict, session.Dialect); }
         catch (DnpDbException ex)
@@ -68,6 +68,7 @@ public sealed class DnpDbCommand : DbCommand
     {
         if (dialect.Postgres) return CallPg();
         if (dialect.MySql) return CallMy();
+        if (dialect.Oracle) return CallOra(dialect);
         var name = Parser.TryName(CommandText.Trim(), dialect) ?? throw Err.Syntax($"'{CommandText}' is not the name of a procedure.", 0);
         var text = new System.Text.StringBuilder("EXEC ");
         var arguments = new List<string>();
@@ -100,6 +101,30 @@ public sealed class DnpDbCommand : DbCommand
         if (name.Schema != null) text.Append(MySqlText.Quoted(name.Schema)).Append('.');
         return text.Append(MySqlText.Quoted(name.Name)).Append('(').AppendJoin(", ", arguments).Append(')').ToString();
     }
+
+    // BEGIN :r := pack.f(a => :a); END; and those without a name go by their order
+    private string CallOra(Dialect dialect)
+    {
+        var name = CommandText.Trim();
+        List<Token> parts;
+        try { parts = Lexer.Read(name, dialect); }
+        catch (DnpDbException) { parts = []; }
+        parts.RemoveAll(t => t.Kind == TokenKind.End);
+        if (parts.Count % 2 == 0 || parts.Where((t, i) => i % 2 == 0 ? t.Kind is not (TokenKind.Word or TokenKind.Quoted) : t.Text != ".").Any()) throw Err.Syntax($"'{CommandText}' is not the name of a procedure.", 0);
+        var result = "";
+        var arguments = new List<string>();
+        for (var i = 0; i < Parameters.Count; i++)
+        {
+            var p = (DnpDbParameter)Parameters[i];
+            if (p.PlainName.Any(c => !char.IsLetterOrDigit(c) && c is not ('_' or '$' or '#'))) throw new ArgumentException($"'{p.ParameterName}' cannot be the name of a parameter.");
+            if (p.Direction == ParameterDirection.ReturnValue) result = $":{(p.PlainName.Length == 0 ? Returned : p.PlainName)} := ";
+            else if (p.PlainName.Length == 0) arguments.Add($":{Unnamed}{i}");
+            else arguments.Add($"{p.PlainName} => :{p.PlainName}");
+        }
+        return $"BEGIN {result}{name}{(arguments.Count == 0 ? "" : $"({string.Join(", ", arguments)})")}; END;";
+    }
+
+    private const string Unnamed = "PARAMETER_NO_";
 
     // CALL p($1, "b" => @b, "c" => NULL), as Npgsql writes it. The name stands as it is written.
     private string CallPg()
@@ -134,7 +159,8 @@ public sealed class DnpDbCommand : DbCommand
         foreach (var (p, i) in open.Zip(left)) p.Value = Clr.ToObject(row[i], cols[i].Type);
     }
 
-    private int Find(string name) => Parameters.IndexOf(name) is >= 0 and var i ? i : name == Returned ? Parameters.IndexOfReturnValue() : -1;
+    private int Find(string name) => Parameters.IndexOf(name) is >= 0 and var i ? i : name == Returned ? Parameters.IndexOfReturnValue()
+        : name.StartsWith(Unnamed, StringComparison.Ordinal) && int.TryParse(name.AsSpan(Unnamed.Length), out var at) && at < Parameters.Count ? at : -1;
 
     /// <summary>Gives a parameter the value that a batch or procedure left in it.</summary>
     internal void Take(Script script, int slot, in SqlValue value, SqlType type)

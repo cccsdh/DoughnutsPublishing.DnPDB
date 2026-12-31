@@ -126,6 +126,7 @@ internal sealed partial class Parser
             ExpectSymbol("=");
             return new Assignment(columns, ParseExpr(), position);
         }
+        if (_ps != null && Is("ROW") && IsSymbolAt(1, "=")) { _i += 2; return new Assignment(["\0ROW"], new PsSpreadExpr(ParsePrimary()) { Pos = position }, position); }
         var name = Name("a column name");
         // Some write the table's name in front
         string? table = null;
