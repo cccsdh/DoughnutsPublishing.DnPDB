@@ -490,7 +490,7 @@ internal sealed partial class Parser
         if (Is("DEFAULT") && IsAt(1, "ON") && IsAt(2, "NULL"))
         {
             _i += 3;
-            if (Try("FOR", "INSERT")) { if (Try("AND")) throw Err.Unsupported("DEFAULT ON NULL FOR INSERT AND UPDATE", Previous.Start); Expect("ONLY"); }
+            if (Try("FOR", "INSERT") && !Try("ONLY")) throw Err.Unsupported("DEFAULT ON NULL FOR INSERT AND UPDATE", Previous.Start);
             return column with { Default = Source(ParseAdditive), Stored = true, NotNull = true };
         }
         if (Is("GENERATED") || Is("AS") && IsSymbolAt(1, "("))
@@ -500,6 +500,7 @@ internal sealed partial class Parser
             if (Try("GENERATED"))
             {
                 always = Try("ALWAYS");
+                if (!always && Is("AS")) always = true;
                 if (!always)
                 {
                     Expect("BY");
@@ -513,9 +514,20 @@ internal sealed partial class Parser
             Try("VIRTUAL");
             return column;
         }
-        if (Try("NOT", "NULL")) { OracleConstraintState(); return column with { NotNull = true }; }
-        if (Try("VISIBLE")) return column;
-        if (Is("INVISIBLE")) throw Err.Unsupported("INVISIBLE", Current.Start);
+        if (Is("CONSTRAINT") && IsAt(2, "NOT") && IsAt(3, "NULL"))
+        {
+            _i++;
+            var name = Name("a constraint name");
+            _i += 2;
+            OracleTiming(null);
+            return column with { NotNull = true, NotNullName = name };
+        }
+        if (Try("NOT", "NULL")) { OracleTiming(null); return column with { NotNull = true }; }
+        if (Try("NULL")) return column with { SaysNull = true };
+        if (Try("VISIBLE")) return column with { Invisible = false };
+        if (Try("INVISIBLE")) return column with { Invisible = true };
+        if (Try("SORT") || Try("USAGE")) return column;
+        if (Is("ENCRYPT")) throw Err.Unsupported("ENCRYPT", Current.Start);
         return null;
     }
 
@@ -527,18 +539,11 @@ internal sealed partial class Parser
         return o;
     }
 
-    // What says that a constraint holds, as exported scripts do
-    private bool OracleConstraintState()
-    {
-        var any = false;
-        while (Try("ENABLE") || Try("VALIDATE") || Try("NORELY")) any = true;
-        return any;
-    }
-
     // ---- Statements
 
     private Statement? OracleStatement()
     {
+        if (OracleDefinition() is { } definition) return definition;
         if (Current.Kind == TokenKind.Word && Current.Text is "INSERT" or "UPDATE" or "DELETE" or "MERGE") return OracleChange();
         if (Try("LOCK", "TABLE"))
         {

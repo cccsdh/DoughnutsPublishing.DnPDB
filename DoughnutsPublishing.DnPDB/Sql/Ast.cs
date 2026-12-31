@@ -163,7 +163,11 @@ internal sealed record ConnectClause(Expr? Start, Expr By, bool NoCycle, List<So
 internal sealed record TopClause(Expr Count, bool Percent, bool Ties);
 
 /// <summary>An expression, or with <c>Star</c> all columns, of one table if <c>Qualifier</c> is given.</summary>
-internal sealed record SelectItem(Expr? E, string? Alias, bool Star, string[]? Qualifier, int Pos);
+internal sealed record SelectItem(Expr? E, string? Alias, bool Star, string[]? Qualifier, int Pos)
+{
+    /// <summary>In Oracle, whether the alias is only the text of the expression. Tables and views need a real one.</summary>
+    public bool Unnamed { get; init; }
+}
 
 internal abstract record TableRef { public int Pos { get; init; } = -1; }
 internal sealed record NamedTable(ObjectName Name, string? Alias, List<string>? Columns) : TableRef;
@@ -331,6 +335,9 @@ internal sealed record ColumnSpec(string Name, SqlType Type)
     /// <summary>Whether rows that exist get the default even if the column can be NULL.</summary>
     public bool WithValues { get; init; }
     public SourceExpr? Generated { get; init; }
+    /// <summary>INVISIBLE or VISIBLE, and the name that NOT NULL has as a constraint.</summary>
+    public bool? Invisible { get; init; }
+    public string? NotNullName { get; init; }
     public SequenceOptions? Identity { get; init; }
     public bool IdentityAlways { get; init; }
     /// <summary>Whether it takes its numbers from a sequence of its own: SERIAL.</summary>
@@ -347,6 +354,9 @@ internal abstract record ConstraintSpec
     public string? Name { get; set; }
     public bool Deferrable { get; set; }
     public bool Deferred { get; set; }
+    /// <summary>Whether it is defined, but does not hold, as with DISABLE; and whether rows that exist need not fit.</summary>
+    public bool Off { get; set; }
+    public bool Trusts { get; set; }
     /// <summary>Whether it was written behind a column.</summary>
     public string? Column { get; set; }
 }
@@ -374,6 +384,8 @@ internal sealed record CreateTableStatement(ObjectName Name, List<ColumnSpec> Co
     public bool OwnSession { get; init; }
     /// <summary>What COMMIT does to a temporary table: PRESERVE, DELETE or DROP.</summary>
     public string OnCommit { get; init; } = "PRESERVE";
+    /// <summary>Whether the definition is for everybody, but the rows for one session.</summary>
+    public bool Global { get; init; }
     public TableOptions? Options { get; init; }
     /// <summary>The table whose columns and indexes it gets.</summary>
     public ObjectName? Like { get; init; }
@@ -382,6 +394,10 @@ internal sealed record CreateViewStatement(ObjectName Name, List<string>? Column
 {
     public bool MustExist { get; init; }
     public bool IfNotExists { get; init; }
+    /// <summary>Whether it may refer to what is not there, and what it says about changes: CHECK or READ, and a name for that.</summary>
+    public bool Force { get; init; }
+    public string? Check { get; init; }
+    public string? CheckName { get; init; }
 }
 internal sealed record CreateIndexStatement(string Name, ObjectName Table, List<string> Columns, bool Unique, bool IfNotExists) : Statement
 {
@@ -434,7 +450,20 @@ internal sealed record MoveStatement(string Kind, ObjectName Name, string? Schem
     public List<SqlType>? Types { get; init; }
 }
 
+/// <summary>Column is null for a comment on the table or view itself.</summary>
+internal sealed record CommentStatement(ObjectName Name, string? Column, string Comment) : Statement;
+internal sealed record CreateSynonymStatement(ObjectName Name, ObjectName Target, bool Replace, bool IfNotExists) : Statement;
+/// <summary>Only makes sure that something is there, as for ALTER INDEX ... REBUILD.</summary>
+internal sealed record TouchStatement(string Kind, ObjectName Name) : Statement;
+
 internal abstract record AlterAction;
+/// <summary>MODIFY of Oracle: what the column says, all else stays.</summary>
+internal sealed record ModifyColumn(ColumnSpec Column, bool HasType, bool DropsIdentity) : AlterAction;
+/// <summary>ENABLE and DISABLE of a constraint: by name, by columns, or without both the primary key.</summary>
+internal sealed record SwitchConstraint(string? Name, List<string>? Columns, bool On, bool Checks, bool Cascade) : AlterAction;
+internal sealed record DropUnique(List<string> Columns, bool Cascade) : AlterAction;
+internal sealed record DropColumns(List<string> Names, bool Cascade) : AlterAction;
+internal sealed record SetReadOnly(bool On) : AlterAction;
 internal sealed record AddColumn(ColumnSpec Column, bool IfNotExists) : AlterAction
 {
     /// <summary>In MySQL, the column behind which it goes; empty for the first place.</summary>

@@ -4,6 +4,8 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 internal sealed partial class Session
 {
     public OracleNls Nls { get; private set; } = OracleNls.Usual;
+    // What ALTER SESSION SET CONSTRAINTS says for every transaction
+    private bool? _allDeferred;
 
     private StatementResult ExecuteOra(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
@@ -11,13 +13,32 @@ internal sealed partial class Session
         {
             // Without a transaction there is no savepoint, and nothing to undo
             if (s is TransactionStatement { Action: TxAction.Commit or TxAction.Rollback } && _tx == null) return new StatementResult(-1);
-            var defines = s.Writes && !s.Temporary && s is not (QueryStatement or ChangeStatement or CallRoutineStatement);
+            var defines = s.Writes && !s.Temporary && s is not (QueryStatement or ChangeStatement or CallRoutineStatement or NoStatement or CreateTableStatement { OwnSession: true });
             if (defines) Commit();
+            if (_temporary != null || Current.Catalog.HasSessionTables) _temporary = Ddl.SessionTables(Current, _temporary);
+            if (s is SetStatement { What: "CONSTRAINTS" }) { SetPg((SetStatement)s); return new StatementResult(-1); }
             var r = Execute(s, values, types, deadline, cancel);
             if (s is ChangeStatement { ReturnsInto: { } into }) return Returned(r, into);
             return r.Cols == null ? r : new StatementResult(r.Affected, r.Cols, new NumberedRows(r), r.Extend, r.Watch) { Messages = r.Messages };
         }
         catch (DnpDbException ex) { throw OracleErrors.Translated(ex); }
+    }
+
+    // Whether a constraint is checked at the end, which is when a statement commits by itself
+    private bool WaitsForCommit(string name) => Current.Catalog.Tables.Any(t => Array.Exists(t.Foreign, f => f.Name == name && f.Deferrable && (_allDeferred ?? f.Deferred)) || Array.Exists(t.Indexes, i => i.Name == name && i.Deferrable && (_allDeferred ?? i.Deferred)));
+
+    // What COMMIT still has to do: checks that waited, rows of temporary tables, and materialized views
+    private void FinishOra()
+    {
+        try { while (_tx!.Checks.Count > 0) CheckDeferred(_ => true); }
+        catch (DnpDbException ex) { Rollback(); throw Err.Make("40002", $"The transaction is rolled back: {ex.Message}").As(2091); }
+        if (_temporary != null)
+        {
+            var root = Current.With(_temporary.Fork(null));
+            EndTemporary(root);
+            _temporary = root.Temporary;
+        }
+        if (_tx!.Work is { } work && work.Catalog.Refreshes) _tx.Work = new Ddl(Context(work, null, [], 0, default)).RefreshAll();
     }
 
     // RETURNING ... INTO: the values go to parameters, and the rows are only counted
@@ -71,6 +92,9 @@ internal sealed partial class Session
         {
             switch (name)
             {
+                case "CONSTRAINTS" or "CONSTRAINT":
+                    _allDeferred = value.ToUpperInvariant() switch { "DEFERRED" => true, "IMMEDIATE" => false, "DEFAULT" => null, _ => throw Err.Make("42601", "CONSTRAINTS can be IMMEDIATE, DEFERRED or DEFAULT.").As(2248) };
+                    break;
                 case "NLS_DATE_FORMAT": Nls = Nls with { Date = Tried(value, SqlType.OracleDate) }; break;
                 case "NLS_TIMESTAMP_FORMAT": Nls = Nls with { Timestamp = Tried(value, SqlType.Timestamp) }; break;
                 case "NLS_TIMESTAMP_TZ_FORMAT": Nls = Nls with { TimestampTz = Tried(value, SqlType.Timestamp) }; break;

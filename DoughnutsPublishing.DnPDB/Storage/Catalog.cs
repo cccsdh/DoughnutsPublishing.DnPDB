@@ -17,6 +17,8 @@ internal sealed record ColumnDef(string Name, SqlType Type)
     /// <summary>Whether SHOW says that a generated value is stored. In Oracle, whether NULL gives the default, too.</summary>
     public bool Stored { get; init; }
     public string? Comment { get; init; }
+    /// <summary>In Oracle, whether only statements that name it see it.</summary>
+    public bool Invisible { get; init; }
 }
 
 internal sealed record IdentityDef(long Start, long Increment, long Min, long Max, bool Cycle, bool Always)
@@ -74,6 +76,8 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
 
     /// <summary>What COMMIT does to a temporary table: DELETE its rows, DROP it, or nothing.</summary>
     public string? OnCommit { get; init; }
+    /// <summary>Whether its rows cannot change.</summary>
+    public bool ReadOnly { get; init; }
 
     public IndexDef? PrimaryKey => Array.Find(Indexes, i => i.Primary);
     public int IdentityColumn => Array.FindIndex(Columns, c => c.Identity != null);
@@ -113,7 +117,7 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
     {
         (Id, Schema, Name, Columns) = (other.Id, other.Schema, other.Name, other.Columns);
         (Indexes, Checks, Foreign, RowIdColumn, Dialect) = (other.Indexes, other.Checks, other.Foreign, other.RowIdColumn, other.Dialect);
-        (Materialized, Triggers, OnCommit, Comment, Collation) = (other.Materialized, other.Triggers, other.OnCommit, other.Comment, other.Collation);
+        (Materialized, Triggers, OnCommit, Comment, Collation, ReadOnly) = (other.Materialized, other.Triggers, other.OnCommit, other.Comment, other.Collation, other.ReadOnly);
     }
 }
 
@@ -121,6 +125,10 @@ internal sealed record ViewDef(string Schema, string Name, string[]? Columns, st
 {
     /// <summary>Where names without a schema are looked for, if not in the schema of the view.</summary>
     public string? Path { get; init; }
+    /// <summary>In Oracle, CHECK if changes must stay visible, or READ if there can be none, and the name of that constraint.</summary>
+    public string? Check { get; init; }
+    public string? CheckName { get; init; }
+    public string? Comment { get; init; }
     public TriggerDef[] Triggers { get; init; } = [];
     // With its text, since a changed copy gets this too
     private (string Sql, Query Query)? _query;
@@ -193,6 +201,9 @@ internal sealed record RoutineDef(string Schema, string Name, string Sql)
 
 /// <summary>All functions and procedures with one name.</summary>
 internal sealed record RoutineSet(string Schema, string Name, RoutineDef[] All);
+
+/// <summary>Another name for something. Those for everybody are in the schema PUBLIC.</summary>
+internal sealed record SynonymDef(string Schema, string Name, string Target, string TargetName);
 
 /// <summary>A type with fewer values than the one it is made of. In its checks, VALUE is the value.</summary>
 internal sealed record DomainDef(string Schema, string Name, SqlType Type, bool NotNull, string? Default, CheckDef[] Checks);
@@ -311,6 +322,12 @@ internal sealed class Catalog
     public IEnumerable<DomainDef> Domains => _objects.Values.OfType<DomainDef>().OrderBy(d => (d.Schema, d.Name));
     public IEnumerable<TableDef> Tables => _objects.Values.OfType<TableDef>().OrderBy(t => t.Id);
     public IEnumerable<ViewDef> Views => _objects.Values.OfType<ViewDef>().OrderBy(v => (v.Schema, v.Name));
+    public IEnumerable<SynonymDef> Synonyms => _objects.Values.OfType<SynonymDef>().OrderBy(s => (s.Schema, s.Name));
+    private bool? _hasSessionTables;
+    /// <summary>Whether there are tables whose rows each session has for itself.</summary>
+    public bool HasSessionTables => _hasSessionTables ??= _objects.Values.Any(o => o is TableDef { Materialized: null, OnCommit: not null });
+    private bool? _refreshes;
+    public bool Refreshes => _refreshes ??= _objects.Values.Any(o => o is TableDef { Materialized: not null, OnCommit: "REFRESH" });
     public IEnumerable<SequenceDef> Sequences => _objects.Values.OfType<SequenceDef>().OrderBy(s => (s.Schema, s.Name));
 
     /// <summary>Functions have names of their own as well.</summary>
@@ -328,7 +345,7 @@ internal sealed class Catalog
     /// <summary>Everything in a schema, with the kind that DROP knows it by.</summary>
     public IEnumerable<(string Kind, string Name)> InSchema(string schema) => _objects.Where(o => Dialect.Same(o.Key.Item1, schema)).Select(o => o.Value switch
     {
-        TableDef t => (t.Materialized != null ? "MATERIALIZED VIEW" : "TABLE", o.Key.Item2), ViewDef => ("VIEW", o.Key.Item2), SequenceDef => ("SEQUENCE", o.Key.Item2),
+        TableDef t => (t.Materialized != null ? "MATERIALIZED VIEW" : "TABLE", o.Key.Item2), ViewDef => ("VIEW", o.Key.Item2), SequenceDef => ("SEQUENCE", o.Key.Item2), SynonymDef => ("SYNONYM", o.Key.Item2),
         EnumDef e => ("TYPE", e.Name), DomainDef d => ("TYPE", d.Name), RoutineSet r => ("ROUTINE", r.Name), _ => ("", o.Key.Item2)
     });
 

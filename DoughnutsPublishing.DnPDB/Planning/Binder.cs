@@ -115,12 +115,12 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     public bool UsesTemporary { get; private set; }
 
     public T? Find<T>(ObjectName name) where T : class =>
-        _dialect.Postgres ? FindPg(name) as T : _dialect.MySql && root.Temporary != null && (name.Schema == null || root.Catalog.SameSchema(name.Schema, _dialect.DefaultSchema)) && Temporary(name.Name) is T own ? own : _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
+        _dialect.Oracle ? FindOra(name) as T : _dialect.Postgres ? FindPg(name) as T : _dialect.MySql && root.Temporary != null && (name.Schema == null || root.Catalog.SameSchema(name.Schema, _dialect.DefaultSchema)) && Temporary(name.Name) is T own ? own : _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
         (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? (_dialect.MySql || _dialect.Oracle ? null : root.Catalog.Find(_dialect.DefaultSchema, name.Name))) as T;
 
     public TableDef Table(ObjectName name, int position = -1)
     {
-        if (Find<TableDef>(name) is { } t) return t.Materialized == null ? t : throw Err.Make("42809", $"The materialized view {name} only changes with REFRESH.", position);
+        if (Find<TableDef>(name) is { } t) return _dialect.Oracle ? ChangeableOra(t, position) : t.Materialized == null ? t : throw Err.Make("42809", $"The materialized view {name} only changes with REFRESH.", position);
         if (Find<ViewDef>(name) != null) throw Err.Make("42809", $"{name} is a view, and cannot be changed.", position);
         throw NoTable(root.Catalog, name, position);
     }
@@ -583,7 +583,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         static From Leaf(Source s, LeafRel rel) => new(rel, [s], []);
     }
 
-    private static Col[] ColsOf(TableDef t) => Array.ConvertAll(t.Columns, c => new Col(c.Name, c.Type, c.Nullable) { Origin = (t.Schema, t.Name, c.Name), Hidden = c.Hidden });
+    private static Col[] ColsOf(TableDef t) => Array.ConvertAll(t.Columns, c => new Col(c.Name, c.Type, c.Nullable) { Origin = (t.Schema, t.Name, c.Name), Hidden = c.Hidden || c.Invisible });
 
     private From Named(NamedTable n, Scope? outer, Cte_? ctes)
     {
@@ -619,7 +619,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         }
         if (root.Catalog.IsInformation(n.Name.Schema ?? schema) && Information.Find(n.Name.Name, _dialect) is { } view)
             return new From(new LeafRel(slot, null, new Computed(slot, view.Name, RowsOf(view))), [new Source(alias, n.Alias == null ? Catalog.Information : null, slot, Rename(view.Cols, n.Columns, alias))], []);
-        if (_dialect.Views?.Invoke(n.Name.Schema ?? (_dialect.Postgres ? "pg_catalog" : schema), n.Name.Name) is { } own)
+        var system = _dialect.Oracle ? Meant(n.Name) : n.Name;
+        if (_dialect.Views?.Invoke(system.Schema ?? (_dialect.Postgres ? "pg_catalog" : schema), system.Name) is { } own)
             return new From(new LeafRel(slot, null, new Computed(slot, own.Name, RowsOf(own))), [new Source(alias, n.Alias == null ? n.Name.Schema : null, slot, Rename(own.Cols, n.Columns, alias))], []);
         throw NoTable(root.Catalog, n.Name, n.Pos);
     }
@@ -629,6 +630,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     private Bound_ Of(Binder caller, ViewDef v, int position)
     {
         try { return Inline(caller, v.Query(_dialect)); }
+        catch (DnpDbException ex) when (_dialect.Oracle && ex.SqlState is "42P01" or "42703" or "42601" or "42883" or "HY000") { throw Err.Make("HY000", $"The view {v.Schema}.{v.Name} has errors: {ex.Message}", position).As(4063); }
         catch (DnpDbException ex) when (_dialect.MySql && (ex.Number == 1305 || ex.SqlState is "42P01" or "42703"))
         {
             throw Err.Make("HY000", $"The view {root.Catalog.Shown(v.Schema)}.{v.Name} refers to something that is not there: {ex.Message}", position).As(1356);

@@ -176,7 +176,7 @@ internal sealed partial class Session
 
     // ---- Constraints that wait for the end of the transaction
 
-    public bool IsDeferred(string name, bool normally) => _tx != null && (_tx.Deferred.TryGetValue(name, out var said) ? said : _tx.AllDeferred ?? normally);
+    public bool IsDeferred(string name, bool normally) => _tx != null && (_tx.Deferred.TryGetValue(name, out var said) ? said : _tx.AllDeferred ?? _allDeferred ?? normally);
     public void Defer(string name, Action<Writer> check) => _tx!.Checks.Add((name, check));
 
     private void CheckDeferred(Func<string, bool> which)

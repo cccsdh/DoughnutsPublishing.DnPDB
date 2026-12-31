@@ -48,7 +48,7 @@ internal sealed partial class OracleDb(string connection, string schema) : IData
         var (rows, any) = (new List<string>(), false);
         try
         {
-            using var c = new OracleCommand(sql, _db) { BindByName = true };
+            using var c = new OracleCommand(sql, _db) { BindByName = true, InitialLONGFetchSize = -1 };
             using var r = c.ExecuteReader();
             do
             {

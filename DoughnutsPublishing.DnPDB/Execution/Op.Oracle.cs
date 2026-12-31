@@ -265,3 +265,24 @@ internal sealed class TreeOp : Op
 
     protected override string Label => $"Connect by {List(_tree.Conditions)}";
 }
+
+/// <summary>A change through a view WITH CHECK OPTION: each row that it leaves has to be one that the view shows.</summary>
+internal sealed class GuardedPlan(ChangePlan change, (Op Op, int Slot)[] views) : ChangePlan(change.Table)
+{
+    public override IEnumerable<TableDef> Changed => change.Changed;
+    public override Op? Source => change.Source;
+    public override string Label => change.Label;
+
+    public override ChangeResult Execute(Ctx c)
+    {
+        var result = change.Execute(c);
+        if (result.New.Count == 0) return result;
+        foreach (var (op, slot) in views)
+        {
+            var shown = new HashSet<long>();
+            foreach (var _ in op.Run(c)) if (c.Rows[slot]![^1] is { IsNull: false } id) shown.Add(id.Bits);
+            if (result.New.Exists(r => !shown.Contains(r[^1].Bits))) throw Err.Make("44000", "The change gives rows that the view WITH CHECK OPTION does not show.").As(1402);
+        }
+        return result;
+    }
+}

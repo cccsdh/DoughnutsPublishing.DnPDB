@@ -251,7 +251,7 @@ internal sealed partial class Binder
             items.Add(view.Column(view.Cols.Length - 1));
             return [.. cols, id];
         }
-        if (grouped || s.Distinct || (_dialect.Oracle ? Preserved(scope, items, cols) : scope.Sources.FindAll(x => x.Table != null) is [var only] ? only : null) is not { } source) throw Err.Make("42809", "Only a query that reads one table, without DISTINCT or GROUP BY, can be changed.");
+        if (grouped || s.Distinct || (_dialect.Oracle ? Preserved(scope, items, cols) : scope.Sources.FindAll(x => x.Table != null) is [var only] ? only : null) is not { } source) throw Err.Make("42809", "Only a query that reads one table, without DISTINCT or GROUP BY, can be changed.") is var no && _dialect.Oracle ? no.As(1732) : no;
         items.Add(new XCol(source.Slot, source.Table!.Columns.Length, SqlType.BigInt, RowId));
         return [.. cols, new Col(RowId, SqlType.BigInt) { Hidden = _dialect.Postgres, Origin = (source.Table.Schema, source.Table.Name, RowId) }];
     }
@@ -262,7 +262,7 @@ internal sealed partial class Binder
         var b = bind();
         if (!_identify) return b;
         _identify = false;
-        throw Err.Make("42809", "Only a query that reads one table can be changed.");
+        throw Err.Make("42809", "Only a query that reads one table can be changed.") is var no && _dialect.Oracle ? no.As(1732) : no;
     }
 
     /// <summary>The table that a change names: by its alias or name in FROM, or else on its own. It can also be a view or a query of WITH.</summary>

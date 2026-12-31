@@ -21,7 +21,7 @@ internal sealed partial class Binder
 
     private static int[] Targets(TableDef t, List<string>? names, int position)
     {
-        if (names == null) return [.. Enumerable.Range(0, t.Columns.Length).Where(i => !t.Columns[i].Hidden)];
+        if (names == null) return [.. Enumerable.Range(0, t.Columns.Length).Where(i => !t.Columns[i].Hidden && !t.Columns[i].Invisible)];
         var columns = names.Select(n => ColumnOf(t, n, position)).ToArray();
         if (columns.Distinct().Count() != columns.Length) throw t.Dialect.MySql ? Err.Make("42000", "A column is named twice.", position).As(1110) : Err.Make("42701", "A column is named twice.", position);
         return columns;
@@ -49,7 +49,7 @@ internal sealed partial class Binder
     private void CheckGiven(ColumnDef c, bool isDefault, bool? overridingSystem, int position)
     {
         if (isDefault) return;
-        if (c.Generated != null) throw Err.Make("428C9", $"Column {c.Name} is generated, and only takes DEFAULT.", position);
+        if (c.Generated != null) throw Err.Make("428C9", $"Column {c.Name} is generated, and only takes DEFAULT.", position) is var no && _dialect.Oracle ? no.As(54013) : no;
         // SET IDENTITY_INSERT is looked at when the statement runs
         if (c.Identity is { Always: true } && overridingSystem == null && !_dialect.TSql) throw Err.Make("428C9", $"Column {c.Name} is GENERATED ALWAYS. Use OVERRIDING SYSTEM VALUE to give a value.", position);
     }

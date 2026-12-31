@@ -7,7 +7,7 @@ internal sealed partial class Binder
     private sealed record WrittenView(ViewDef Def, TableDef Table, Col[] Cols, int[] Origins, List<(int Slot, X[] Items)> Steps);
 
     // The view that a change names, if it names one
-    private ViewDef? ViewOf(ObjectName name) => _dialect.Postgres && FindPg(name) is ViewDef v ? v : null;
+    private ViewDef? ViewOf(ObjectName name) => (_dialect.Postgres ? FindPg(name) : _dialect.Oracle ? FindOra(name) : null) as ViewDef;
 
     private static bool IsInstead(ViewDef v, TriggerEvent e) => Array.Exists(v.Triggers, g => !g.Disabled && g.Time == TriggerTime.InsteadOf && (g.Events & e) != 0);
 
@@ -22,8 +22,8 @@ internal sealed partial class Binder
         var b = new Binder(root, v.Path ?? v.Schema, [], false) { _slots = _slots, _caches = _caches };
         WrittenView? inner = null;
         TableDef table;
-        if (b.FindPg(from.Name) is ViewDef below) table = (inner = b.Written(below, position)).Table;
-        else table = b.FindPg(from.Name) is TableDef { Materialized: null } t ? t : throw No();
+        if (b.ViewOf(from.Name) is { } below) table = (inner = b.Written(below, position)).Table;
+        else table = b.Find<TableDef>(from.Name) is { Materialized: null } t ? t : throw No();
         var slot = b.NewSlot();
         var source = new Source(from.Alias ?? from.Name.Name, null, slot, Rename(inner?.Cols ?? ColsOf(table), from.Columns, from.Name.Name));
         List<X> items;
@@ -36,7 +36,7 @@ internal sealed partial class Binder
         var origins = items.Select(x => x is XCol c && c.Slot == slot ? inner?.Origins[c.Ordinal] ?? c.Ordinal : -1).ToArray();
         return new WrittenView(v, table, cols, origins, [.. inner?.Steps ?? [], (slot, [.. items])]);
 
-        DnpDbException No() => Err.Make("55000", $"The view {v.Name} cannot be written through. It would have to show the rows of one table, without DISTINCT, GROUP BY, LIMIT and the like, or have a trigger INSTEAD OF.", position);
+        DnpDbException No() => Err.Make("55000", $"The view {v.Name} cannot be written through. It would have to show the rows of one table, without DISTINCT, GROUP BY, LIMIT and the like, or have a trigger INSTEAD OF.", position) is var no && _dialect.Oracle ? no.As(1732) : no;
     }
 
     /// <summary>Whether rows can be put into a view.</summary>

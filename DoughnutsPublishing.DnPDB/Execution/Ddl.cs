@@ -14,6 +14,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
         var rows = 0;
         if (IsPg && RunPg(s) is { } done) return (_root, done);
         if (Catalog.Dialect.MySql && RunMy(s) is { } own) return (_root, own);
+        if (Catalog.Dialect.Oracle && RunOra(s) is { } theirs) return (_root, theirs);
         switch (s)
         {
             case CreateSchemaStatement x:
@@ -47,7 +48,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
 
     private string SchemaOf(ObjectName n)
     {
-        if (temporary != null) return Catalog.Dialect.DefaultSchema;
+        if (temporary != null && !Catalog.Dialect.Oracle) return Catalog.Dialect.DefaultSchema;
         var schema = n.Schema ?? c.Session.Schema;
         if (schema.Length == 0) throw Err.Make("3F000", "No schema of the search_path exists, so there is none to create in.");
         if (IsPg && schema == "pg_catalog") throw Err.Make("42501", "pg_catalog cannot be changed.");
@@ -57,7 +58,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
     }
 
     private T? Find<T>(ObjectName n) where T : class =>
-        temporary != null ? Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name) as T :
+        temporary != null && !Catalog.Dialect.Oracle ? Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name) as T :
         IsPg && n.Schema == null ? c.Session.Path.Select(s => Catalog.Find(s, n.Name)).FirstOrDefault(o => o != null) as T :
         (n.Schema != null ? Catalog.Find(n.Schema, n.Name) : Catalog.Find(c.Session.Schema, n.Name) ?? (Catalog.Dialect.MySql || Catalog.Dialect.Oracle ? null : Catalog.Find(Catalog.Dialect.DefaultSchema, n.Name))) as T;
 
@@ -124,7 +125,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
     private void CheckViews(bool cascade)
     {
         // Here a view may refer to what is not there, and a temporary table is in no view
-        if (Catalog.Dialect.TSql || Catalog.Dialect.MySql || IsPg && temporary != null) return;
+        if (Catalog.Dialect.TSql || Catalog.Dialect.MySql || Catalog.Dialect.Oracle || IsPg && temporary != null) return;
         var broken = true;
         while (broken)
         {
@@ -172,6 +173,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
         if (IsPg && s.AsColumns != null && s.AsColumns.Count < q.Cols.Length) s = s with { AsColumns = [.. s.AsColumns, .. q.Cols.Skip(s.AsColumns.Count).Select(x => x.Name)] };
         if (s.AsColumns != null && s.AsColumns.Count != q.Cols.Length) throw Err.Make(IsPg ? "42601" : "42811", $"The query has {q.Cols.Length} column(s), but {s.AsColumns.Count} name(s) are given.");
         var columns = q.Cols.Select((x, i) => new ColumnDef(s.AsColumns?[i] ?? x.Name, IsPg ? x.Type.IsNull || PostgreSqlText.IsUnknown(x.Type) ? SqlType.Clob : x.Type : Storable(x))).ToArray();
+        if (Catalog.Dialect.Oracle) columns = AsOra(q, columns);
         if (Catalog.Dialect.TSql && Array.Exists(columns, x => x.Name.Length == 0)) throw Err.Make("42601", "Every column of SELECT INTO needs a name.");
         if (columns.Select(x => x.Name).Distinct(Names).Count() != columns.Length) throw Err.Make("42701", "Two columns have the same name.");
         var t = new TableDef(NewId, schema, s.Name.Name, columns) { Dialect = Catalog.Dialect };
@@ -179,8 +181,10 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
         Fill(t, rows);
         return rows.Count;
 
-        static SqlType Storable(Col x) => x.Type.Code switch
+        SqlType Storable(Col x) => x.Type.Code switch
         {
+            SqlTypeCode.Null when Catalog.Dialect.Oracle => throw Ora("42P16", 1723, $"Column {x.Name} is only NULL. Give it a type with CAST."),
+            SqlTypeCode.Numeric when Catalog.Dialect.Oracle => x.Type,
             SqlTypeCode.Null => throw Err.Make("42P16", $"Column {x.Name} is only NULL. Give it a type with CAST."),
             SqlTypeCode.Numeric when x.Type.Length < 0 => SqlType.DecFloat,
             SqlTypeCode.VarChar when x.Type.Length == 0 => new SqlType(SqlTypeCode.VarChar, 1),
@@ -229,7 +233,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
         return new ColumnDef(s.Name, s.Type)
         {
             Nullable = !s.NotNull && s.Identity == null && !s.Constraints.Exists(k => k is KeySpec { Primary: true }),
-            Default = s.Default?.Sql, DefaultName = s.DefaultName, Generated = s.Generated?.Sql, Identity = s.Identity == null ? null : Identity(s.Type, s.Identity, s.IdentityAlways), Stored = s.Stored
+            Default = s.Default?.Sql, DefaultName = s.DefaultName, Generated = s.Generated?.Sql, Identity = s.Identity == null ? null : Identity(s.Type, s.Identity, s.IdentityAlways), Stored = s.Stored, Invisible = s.Invisible == true
         };
     }
 
@@ -284,6 +288,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
     private TableDef With(TableDef t, ConstraintSpec s)
     {
         if (IsPg && s is KeySpec or CheckSpec && IsPg) return WithPg(t, s);
+        if (Catalog.Dialect.Oracle) return WithOra(t, s);
         if (s.Name != null && HasName(t, s.Name)) throw Err.Make("42710", $"Table {t.Name} has a constraint or index {s.Name} already.");
         switch (s)
         {
@@ -314,7 +319,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
                     if (t.Columns[columns[i]].Type.Kind != target.Columns[targets[i]].Type.Kind)
                         throw Err.Make("42804", $"Column {t.Columns[columns[i]].Name} is {t.Columns[columns[i]].Type}, but {target.Name}.{target.Columns[targets[i]].Name} is {target.Columns[targets[i]].Type}.");
                 var name = f.Name ?? (IsPg ? FreeName(t, $"{t.Name}_{Joined(f.Columns)}_fkey") : NewName(t, $"FK_{t.Name}_{string.Join('_', f.Columns)}"));
-                return t with { Foreign = [.. t.Foreign, new ForeignDef(name, columns, target.Id, targets, f.OnDelete, f.OnUpdate) { Deferrable = f.Deferrable, Deferred = f.Deferred }] };
+                return t with { Foreign = [.. t.Foreign, new ForeignDef(name, columns, target.Id, targets, f.OnDelete, f.OnUpdate) { Deferrable = f.Deferrable, Deferred = f.Deferred, Disabled = f.Off }] };
             }
             default: throw Err.Internal(s.GetType().Name);
         }
@@ -766,6 +771,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
 
     private void CheckDefaults()
     {
+        if (Catalog.Dialect.Oracle) return;
         foreach (var t in Catalog.Tables.Where(t => t.Columns.Any(x => x.Default != null)))
         {
             try { _ = new TableRules(t, _root); }

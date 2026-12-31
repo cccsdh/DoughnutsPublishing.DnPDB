@@ -591,7 +591,7 @@ internal sealed partial class Parser
         if (_dialect.TSql && (Current.Kind == TokenKind.String || Is("AS") && Peek().Kind == TokenKind.String)) { Try("AS"); alias = _tokens[_i++].Text; }
         else if (Try("AS")) alias = Current.Kind == TokenKind.Word ? NameOf(_tokens[_i++]) : Name("a column name");
         else if (IsAlias) alias = Name();
-        else if (_dialect.Oracle && e is not ColumnExpr) alias = Unnamed(first);
+        else if (_dialect.Oracle && e is not ColumnExpr) return new SelectItem(e, Unnamed(first), false, null, position) { Unnamed = true };
         return new SelectItem(e, alias, false, null, position);
     }
 

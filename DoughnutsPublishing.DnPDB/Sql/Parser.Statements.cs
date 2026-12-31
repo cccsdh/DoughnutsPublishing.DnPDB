@@ -351,7 +351,14 @@ internal sealed partial class Parser
     private ColumnSpec ParseColumn()
     {
         var name = Name("a column name");
-        var column = _dialect.TSql && Try("AS") ? TSqlComputed(name) : new ColumnSpec(name, ParseType());
+        if (_dialect.Oracle && Current is { Kind: TokenKind.Word, Text: "VARCHAR2" or "VARCHAR" or "NVARCHAR2" or "RAW" } && !IsSymbolAt(1, "(")) throw Err.Make("42611", "missing left parenthesis", Current.Start).As(906);
+        var column = _dialect.TSql && Try("AS") ? TSqlComputed(name) : new ColumnSpec(name, _dialect.Oracle && (IsSymbol(",") || IsSymbol(")") || Current is { Kind: TokenKind.Word, Text: "GENERATED" or "AS" or "PRIMARY" or "UNIQUE" or "DEFAULT" or "NOT" or "NULL" or "CONSTRAINT" or "CHECK" or "REFERENCES" }) ? SqlType.Null : ParseType());
+        return ColumnOptions(column);
+    }
+
+    private ColumnSpec ColumnOptions(ColumnSpec column)
+    {
+        var name = column.Name;
         while (true)
         {
             if (_dialect.Db2Syntax && Db2ColumnOption(column) is { } changed) { column = changed; continue; }
@@ -384,7 +391,8 @@ internal sealed partial class Parser
                 else if (Try("CHECK")) c = new CheckSpec(InParentheses());
                 else c = ParseReferences([name]);
                 c.Name = constraintName;
-                ConstraintTiming();
+                if (_dialect.Oracle) OracleTiming(c);
+                else ConstraintTiming();
                 column.Constraints.Add(c);
                 continue;
             }
@@ -432,6 +440,7 @@ internal sealed partial class Parser
         }
         c.Name = name;
         if (_dialect.Postgres) { if (Try("NO")) Expect("INHERIT"); PgTiming(c); }
+        else if (_dialect.Oracle) OracleTiming(c);
         else ConstraintTiming();
         return c;
     }
@@ -476,7 +485,7 @@ internal sealed partial class Parser
             {
                 Expect("BY");
                 o = o with { Increment = Whole() };
-                if (o.Increment == 0) throw Err.Make("2200H", "The increment cannot be 0.", position);
+                if (o.Increment == 0) throw Err.Make("2200H", "The increment cannot be 0.", position) is var no && _dialect.Oracle ? no.As(4002) : no;
                 given.Add("INCREMENT");
             }
             else if (Try("MINVALUE")) { o = o with { Min = Whole() }; given.Add("MIN"); }

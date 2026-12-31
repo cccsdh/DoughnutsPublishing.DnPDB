@@ -16,6 +16,7 @@ internal static partial class Lexer
         {
             i = SkipOracle(sql, i);
             if (i >= sql.Length) break;
+            if ((tokens.Count == 0 || tokens[^1] is { Kind: TokenKind.Symbol, Text: ";" }) && IsPlus(sql, i, tokens) is >= 0 and var past) { i = past; continue; }
             var (start, c) = (i, sql[i]);
             var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
             var national = c is 'n' or 'N';
@@ -57,7 +58,7 @@ internal static partial class Lexer
                 tokens.Add(new(TokenKind.Parameter, sql[(start + 1)..i], start, i, SqlValue.False));
             }
             // A slash on a line of its own ends a statement for SQL*Plus
-            else if (c == '/' && IsAlone(sql, i)) tokens.Add(new(TokenKind.Symbol, ";", start, ++i));
+            else if (c == '/' && IsAlone(sql, i)) tokens.Add(new(TokenKind.Symbol, ";", start, ++i, SqlValue.True));
             else
             {
                 var two = i + 1 < sql.Length ? sql.AsSpan(i, 2) : default;
@@ -71,6 +72,54 @@ internal static partial class Lexer
         }
         tokens.Add(new(TokenKind.End, "end of statement", sql.Length, sql.Length));
         return tokens;
+    }
+
+    /// <summary>Where a line for SQL*Plus ends, such as PROMPT or SET DEFINE OFF, or -1 if it is none. Scripts have them between statements.</summary>
+    private static int IsPlus(string sql, int i, List<Token> before)
+    {
+        if (!char.IsLetter(sql[i])) return -1;
+        for (var k = i - 1; k >= 0 && sql[k] != '\n'; k--) if (!char.IsWhiteSpace(sql[k])) return -1;
+        var word = Word(i, out var end);
+        var next = end;
+        while (next < sql.Length && sql[next] is ' ' or '\t') next++;
+        var known = word switch
+        {
+            "PROMPT" or "PRO" or "WHENEVER" or "SPOOL" or "SPO" or "DEFINE" or "DEF" or "UNDEFINE" or "UNDEF" or "SHOW" or "SHO" or "REM" or "REMARK" or "COLUMN" or "COL" or "TTITLE" or "BTITLE" or "CLEAR" or "BREAK" or "PAUSE"
+                or "VARIABLE" or "VAR" or "PRINT" or "TIMING" or "EXIT" or "QUIT" => true,
+            "SET" => Word(next, out _) is not ("ROLE" or "TRANSACTION" or "CONSTRAINT" or "CONSTRAINTS"),
+            _ => false
+        };
+        // Text after PROMPT and REM can be anything. Elsewhere, names of PL/SQL can look like a command.
+        if (!known || InProgram(before)) return -1;
+        while (true)
+        {
+            var line = sql.IndexOf('\n', end);
+            if (line < 0 || word is "EXIT" or "QUIT") return sql.Length;
+            // A hyphen at the end goes on in the next line
+            if (!sql.AsSpan(end, line - end).TrimEnd().EndsWith("-") || word is "PROMPT" or "PRO" or "REM" or "REMARK") return line + 1;
+            end = line + 1;
+        }
+
+        string Word(int from, out int to)
+        {
+            to = from;
+            while (to < sql.Length && InOracleName(sql[to])) to++;
+            return sql[from..to].ToUpperInvariant();
+        }
+    }
+
+    // Whether the last statement is PL/SQL that a slash has not ended yet
+    private static bool InProgram(List<Token> tokens)
+    {
+        var from = tokens.FindLastIndex(t => t.Text == ";" && t.Kind == TokenKind.Symbol && t.Value.Kind == Kind.Boolean) + 1;
+        for (var i = from; i < tokens.Count; i++)
+        {
+            if (i > from && tokens[i - 1] is not { Kind: TokenKind.Symbol, Text: ";" } || tokens[i].Kind != TokenKind.Word) continue;
+            if (tokens[i].Text is "BEGIN" or "DECLARE") return true;
+            if (tokens[i].Text != "CREATE") continue;
+            for (var k = i + 1; k < tokens.Count && k < i + 5; k++) if (tokens[k] is { Kind: TokenKind.Word, Text: "FUNCTION" or "PROCEDURE" or "PACKAGE" or "TRIGGER" or "TYPE" }) return true;
+        }
+        return false;
     }
 
     private static bool IsAlone(string sql, int i)

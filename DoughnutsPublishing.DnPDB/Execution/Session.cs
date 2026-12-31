@@ -411,6 +411,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         if (_tx == null) return;
         if (Doomed && Dialect.Postgres) { Rollback(); return; }
         if (Dialect.Postgres) FinishPg();
+        if (Dialect.Oracle) FinishOra();
         try { if (_tx.Work != null) database.Commit(_tx.Work, _tx.Log); }
         finally { End(); }
     }
@@ -630,20 +631,22 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 if (s is TruncateStatement) root.Truncated = true;
                 result = new StatementResult(s is CreateTableStatement { As: not null } && !Dialect.Oracle ? count : -1);
             }
-            if (_tx == null && root.Temporary != null && Dialect.Postgres) EndTemporary(root);
+            if (_tx == null && root.Temporary != null && (Dialect.Postgres || Dialect.Oracle)) EndTemporary(root);
+            if (_tx == null && Dialect.Oracle && root.Catalog.Refreshes) root = new Ddl(Context(root, null, [], deadline, cancel)).RefreshAll();
             if (_tx == null) database.Commit(root, log);
             else
             {
                 _tx.Work = root.Temporary == null ? root : root.With(null);
                 _tx.Log = log;
             }
-            if (_temporary != null || Dialect.Postgres || Dialect.MySql) _temporary = root.Temporary;
+            if (_temporary != null || Dialect.Postgres || Dialect.MySql || Dialect.Oracle) _temporary = root.Temporary;
             return result;
         }
         catch (Exception ex)
         {
             log?.RemoveRange(mark, log.Count - mark);
             if (ex is InsufficientExecutionStackException) throw Err.Make("54001", "The statement is nested too deeply.");
+            if (Dialect.Oracle && _tx == null && ex is DnpDbException { ConstraintName: { } name } && WaitsForCommit(name)) throw Err.Make("40002", $"The transaction is rolled back: {ex.Message}").As(2091);
             throw;
         }
         finally

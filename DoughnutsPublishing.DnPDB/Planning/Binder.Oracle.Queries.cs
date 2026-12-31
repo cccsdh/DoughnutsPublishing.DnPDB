@@ -313,7 +313,19 @@ internal sealed partial class Binder
         return tables[0];
     }
 
-    private (ChangePlan, TableDef) ChangeOra(ChangeStatement s, Cte_? ctes)
+    private (ChangePlan, TableDef) ChangeOra(ChangeStatement s, Cte_? ctes) => s switch
+    {
+        InsertStatement i => GuardedOra(i.Table, false, i.Pos, () => ChangedOra(s, ctes)),
+        UpdateStatement { From: null } u => GuardedOra(u.Table, false, u.Pos, () =>
+        {
+            try { return ChangedOra(s, ctes); }
+            catch (DnpDbException ex) when (ex.Number == 54013) { throw ex.As(54017); }
+        }),
+        DeleteStatement { From: null } d => GuardedOra(d.Table, true, d.Pos, () => ChangedOra(s, ctes)),
+        _ => ChangedOra(s, ctes)
+    };
+
+    private (ChangePlan, TableDef) ChangedOra(ChangeStatement s, Cte_? ctes)
     {
         switch (s)
         {

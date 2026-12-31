@@ -8,6 +8,8 @@ internal static class OracleErrors
         if (ex.IsNumbered) return ex;
         var number = ex.SqlState switch
         {
+            _ when ex.Message.Contains("is computed, and cannot be set") => 1733,
+            "2200H" => 8004,
             "42601" when ex.Message.Contains("a table name") => 903,
             "42601" when ex.Message.Contains("expected a column name") => 3050,
             "42601" => ex.Message.Contains("expected a statement") ? 900 : ex.Message.Contains("the end") ? 936 : 933,
