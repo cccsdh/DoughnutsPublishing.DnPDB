@@ -1,0 +1,308 @@
+## Making and calling
+CREATE TABLE T(Id INT IDENTITY PRIMARY KEY, S VARCHAR(20), N INT)
+
+CREATE PROCEDURE dbo.Add_T @s VARCHAR(20), @n INT = 5 AS
+BEGIN
+  SET NOCOUNT ON;
+  INSERT INTO T(S, N) VALUES (@s, @n);
+  SELECT Id, S, N FROM T WHERE Id = SCOPE_IDENTITY();
+END
+
+EXEC dbo.Add_T 'a'
+--> 1 | a | 5
+
+EXEC Add_T @n = 7, @s = 'b'
+--> 2 | b | 7
+
+EXECUTE [dbo].[Add_T] N'c', 8
+--> 3 | c | 8
+
+dbo.Add_T 'd', DEFAULT
+--> 4 | d | 5
+
+add_t e
+--> 5 | e | 5
+
+EXEC Add_T
+--> error 07001
+
+EXEC Add_T 'x', 1, 2
+--> error 07001
+
+EXEC Add_T @s = 'x', @z = 1
+--> error 07001
+
+EXEC Add_T @n = 1, 'x'
+--> error 42601
+
+EXEC NoSuch
+--> error 42P01
+
+SELECT COUNT(*) FROM T
+--> 5
+
+CREATE PROCEDURE Add_T AS SELECT 1
+--> error 42P07
+
+CREATE OR ALTER PROC Add_T AS SELECT 'new'
+
+EXEC Add_T
+--> new
+
+ALTER PROCEDURE Add_T(@a INT = NULL) AS IF @a IS NULL SELECT 'null' ELSE SELECT @a
+
+EXEC Add_T; EXEC Add_T 3
+--> null
+--> 3
+
+CREATE OR ALTER PROC Add_U AS SELECT 1
+
+SELECT definition FROM sys.sql_modules WHERE object_id = OBJECT_ID('Add_U')
+--> CREATE   PROC Add_U AS SELECT 1
+
+SELECT type, name FROM sys.procedures
+--> P  | Add_T
+--> P  | Add_U
+
+SELECT name, parameter_id, is_output FROM sys.parameters WHERE object_id = OBJECT_ID('Add_T')
+--> @a | 1 | FALSE
+
+SELECT CASE WHEN OBJECT_ID('dbo.Add_T', 'P') IS NULL THEN 'no' ELSE 'yes' END
+--> yes
+
+SELECT definition FROM sys.sql_modules WHERE object_id = OBJECT_ID('Add_T')
+--> CREATE PROCEDURE Add_T(@a INT = NULL) AS IF @a IS NULL SELECT 'null' ELSE SELECT @a
+
+ALTER PROCEDURE NoSuch AS SELECT 1
+--> error 42P01
+
+SELECT 1; CREATE PROCEDURE P2 AS SELECT 1
+--> error 42601
+
+CREATE PROCEDURE P2 AS SELECT @undeclared
+--> error 42P02
+
+CREATE PROCEDURE P2 AS SELECT * FROM Later
+
+EXEC P2
+--> error 42P01
+
+CREATE TABLE Later(A INT)
+
+EXEC P2
+--> none
+
+DROP PROCEDURE Add_T, P2
+
+DROP PROCEDURE Add_T
+--> error 42704
+
+DROP PROC IF EXISTS Add_T
+
+## Results
+CREATE PROCEDURE Twice @a INT, @b INT OUTPUT, @c VARCHAR(10) = 'c' OUT AS SET @b = @a * 2; SET @c = @c + 'x'; RETURN 42
+
+DECLARE @r INT, @b INT, @c VARCHAR(10) = 'q'; EXEC @r = Twice 4, @b OUTPUT, @c OUTPUT; SELECT @r, @b, @c
+--> 42 | 8 | qx
+
+DECLARE @r INT = 9, @b INT = 1; EXEC @r = Twice @a = 4, @b = @b; SELECT @r, @b
+--> 42 | 1
+
+DECLARE @b INT; EXEC Twice 5, @b = @b OUT; SELECT @b
+--> 10
+
+CREATE PROCEDURE Three AS SELECT 1 AS a; SELECT 'x', 'y'; UPDATE Nothing SET A = 1; SELECT 3
+
+CREATE TABLE Nothing(A INT)
+
+EXEC Three
+--> 1
+--> x | y
+--> 3
+
+CREATE TABLE Into1(A INT, B VARCHAR(5))
+
+CREATE PROCEDURE Rows2 @n INT AS SELECT @n, 'x'; SELECT @n + 1, 'y'
+
+INSERT INTO Into1 EXEC Rows2 3
+
+INSERT INTO Into1(A, B) EXEC Rows2 @n = 5; SELECT @@ROWCOUNT; SELECT * FROM Into1 ORDER BY A
+--> 2
+--> 3 | x
+--> 4 | y
+--> 5 | x
+--> 6 | y
+
+INSERT INTO Into1 EXEC('SELECT 9, ''z''')
+
+SELECT COUNT(*) FROM Into1
+--> 5
+
+INSERT INTO Into1 EXEC('SELECT 9')
+--> error 42601
+
+CREATE TABLE #x(A INT, B VARCHAR(5)); INSERT INTO #x EXEC Rows2 1; SELECT * FROM #x ORDER BY A
+--> 1 | x
+--> 2 | y
+
+DECLARE @x TABLE(A INT, B VARCHAR(5)); INSERT INTO @x EXEC Rows2 1; SELECT * FROM @x ORDER BY A
+--> 1 | x
+--> 2 | y
+
+CREATE PROCEDURE NoReturn AS SELECT 1 WHERE 1 = 0
+
+DECLARE @r INT; EXEC @r = NoReturn; SELECT @r
+--> 0
+
+## Nesting and scope
+CREATE PROCEDURE Fact @n INT, @r BIGINT OUTPUT AS IF @n <= 1 SET @r = 1 ELSE BEGIN DECLARE @m INT = @n - 1; EXEC Fact @m, @r OUTPUT; SET @r = @r * @n END
+
+DECLARE @r BIGINT; EXEC Fact 10, @r OUTPUT; SELECT @r
+--> 3628800
+
+DECLARE @r BIGINT; EXEC Fact 40, @r OUTPUT
+--> error 54001
+
+CREATE PROCEDURE Lvl AS SELECT @@NESTLEVEL, OBJECT_NAME(@@PROCID)
+
+EXEC Lvl; SELECT @@NESTLEVEL
+--> 1 | Lvl
+--> 0
+
+CREATE TABLE #o(A INT); INSERT INTO #o VALUES (1)
+
+CREATE PROCEDURE SeesTemp AS SELECT A FROM #o; CREATE TABLE #mine(B INT); INSERT INTO #o VALUES (2)
+
+EXEC SeesTemp; SELECT COUNT(*) FROM #o; SELECT * FROM #mine
+--> error 42P01
+
+CREATE PROCEDURE OwnVar AS DECLARE @t TABLE(B INT); INSERT INTO @t VALUES (7), (8); SELECT B FROM @t ORDER BY B
+
+DECLARE @t TABLE(A INT); INSERT INTO @t VALUES (1); EXEC OwnVar; SELECT A FROM @t
+--> 7
+--> 8
+--> 1
+
+CREATE TABLE T(Id INT IDENTITY(100, 1), A INT)
+
+CREATE PROCEDURE Ins AS INSERT INTO T VALUES (1)
+
+CREATE TABLE U(Id INT IDENTITY, A INT)
+
+INSERT INTO U VALUES (1); EXEC Ins; SELECT SCOPE_IDENTITY(), @@IDENTITY
+--> 1 | 100
+
+CREATE PROCEDURE Quiet AS SET NOCOUNT ON; SET XACT_ABORT ON; INSERT INTO T VALUES (2); SELECT @@ROWCOUNT
+
+EXEC Quiet; UPDATE T SET A = 3
+--> 1
+
+## Errors in procedures
+CREATE TABLE T(Id INT PRIMARY KEY)
+
+CREATE PROCEDURE Fails AS
+INSERT INTO T VALUES (1)
+INSERT INTO T VALUES (1)
+SELECT 'went on'
+
+EXEC Fails
+--> error 23505
+
+TRUNCATE TABLE T
+
+BEGIN TRY EXEC Fails; SELECT 'no' END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_LINE(), ERROR_PROCEDURE() END CATCH; SELECT @@NESTLEVEL
+--> 2627 | 3 | Fails
+--> 0
+
+CREATE PROCEDURE Catches AS BEGIN TRY SELECT 1 / 0 END TRY BEGIN CATCH SELECT 'caught', ERROR_NUMBER(); RETURN 5 END CATCH; SELECT 'not here'
+
+DECLARE @r INT; EXEC @r = Catches; SELECT @r, ERROR_NUMBER()
+--> caught | 8134
+--> 5 | NULL
+
+CREATE PROCEDURE Missing AS BEGIN TRY SELECT * FROM NoSuch END TRY BEGIN CATCH SELECT 'inside' END CATCH
+
+BEGIN TRY EXEC Missing END TRY BEGIN CATCH SELECT 'outside', ERROR_NUMBER() END CATCH
+--> outside | 208
+
+CREATE PROCEDURE Handler AS SELECT ERROR_NUMBER(), ERROR_MESSAGE()
+
+BEGIN TRY THROW 55555, 'five', 1 END TRY BEGIN CATCH EXEC Handler END CATCH
+--> 55555 | five
+
+CREATE PROCEDURE Opens AS BEGIN TRAN; INSERT INTO T VALUES (50)
+
+BEGIN TRY EXEC Opens; SELECT 'no error' END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; SELECT @@TRANCOUNT; IF @@TRANCOUNT > 0 ROLLBACK
+--> 266
+--> 1
+
+CREATE PROCEDURE Work AS SET XACT_ABORT ON; BEGIN TRY BEGIN TRAN; INSERT INTO T VALUES (60); INSERT INTO T VALUES (60); COMMIT END TRY BEGIN CATCH IF @@TRANCOUNT > 0 ROLLBACK; THROW END CATCH
+
+EXEC Work
+--> error 23505
+
+SELECT COUNT(*), @@TRANCOUNT FROM T WHERE Id = 60
+--> 0 | 0
+
+BEGIN TRY EXEC Work END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_PROCEDURE() END CATCH
+--> 2627 | Work
+
+## Dynamic SQL
+CREATE TABLE T(Id INT, S VARCHAR(10)); INSERT INTO T VALUES (1, 'a'), (2, 'b')
+
+EXEC ('SELECT S FROM T WHERE Id = 1')
+--> a
+
+DECLARE @sql NVARCHAR(MAX) = N'SELECT S FROM T WHERE Id = ' + CAST(2 AS NVARCHAR(5)); EXEC (@sql); EXEC sp_executesql @sql
+--> b
+--> b
+
+EXEC sp_executesql N'SELECT S FROM T WHERE Id = @id', N'@id INT', @id = 2
+--> b
+
+DECLARE @n INT; EXEC sp_executesql N'SELECT @c = COUNT(*) FROM T WHERE Id > @min', N'@min INT, @c INT OUTPUT', 0, @n OUTPUT; SELECT @n
+--> 2
+
+DECLARE @n INT; EXEC sys.sp_executesql @stmt = N'SELECT @c = 5', @params = N'@c INT OUTPUT', @c = @n OUTPUT; SELECT @n
+--> 5
+
+DECLARE @n INT = 5; EXEC ('SELECT @n')
+--> error 42P02
+
+EXEC ('SELEC 1')
+--> error 42P01
+
+DECLARE @p VARCHAR(50) = 'sp_executesql'; EXEC @p N'SELECT 1'
+--> 1
+
+DECLARE @p VARCHAR(50) = 'SELECT 1'; EXEC @p
+--> error 42P01
+
+EXEC ('CREATE TABLE #in(A INT); INSERT INTO #in VALUES (1); SELECT * FROM #in'); SELECT * FROM #in
+--> error 42P01
+
+EXEC ('INSERT INTO T VALUES (3, ''c''); SELECT @@ROWCOUNT'); SELECT COUNT(*) FROM T
+--> 1
+--> 3
+
+## Renaming and properties
+CREATE TABLE Old(Id INT CONSTRAINT PK_Old PRIMARY KEY, A INT); CREATE INDEX IX_A ON Old(A)
+
+EXEC sp_rename 'Old', 'New'
+
+EXEC sp_rename 'dbo.New.A', 'B', 'COLUMN'
+
+EXEC sp_rename N'New.IX_A', N'IX_B', N'INDEX'
+
+SELECT c.name FROM sys.columns c WHERE c.object_id = OBJECT_ID('New') ORDER BY c.column_id
+--> Id
+--> B
+
+SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID('New') ORDER BY name
+--> IX_B
+--> PK_Old
+
+SELECT * FROM Old
+--> error 42P01
+
+EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Text', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'New'

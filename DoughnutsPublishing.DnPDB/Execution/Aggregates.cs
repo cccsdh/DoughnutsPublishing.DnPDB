@@ -12,15 +12,20 @@ internal sealed class AggCall(string name, X[] args, SqlType type)
     public X? Filter { get; init; }
     public SortKey[] Order { get; init; } = [];
     public bool AbsentNulls { get; init; }
+    /// <summary>Whether only the first rows of the order count, or the last. NULL is all of them.</summary>
+    public bool? KeepsLast { get; init; }
 
     public IEnumerable<X> All => [.. Args, .. Filter == null ? [] : new[] { Filter }, .. Order.Select(o => o.E)];
-    public override string ToString() => $"{Name}({(Distinct ? "DISTINCT " : "")}{string.Join(", ", (object[])Args)}){(Order.Length == 0 ? "" : $" ORDER BY {string.Join(", ", (object[])Order)}")}{(Filter == null ? "" : $" FILTER {Filter}")}";
+    public override string ToString() => $"{(KeepsLast == null ? "" : KeepsLast == true ? "LAST " : "FIRST ")}{Name}({(Distinct ? "DISTINCT " : "")}{string.Join(", ", (object[])Args)}){(Order.Length == 0 ? "" : $" ORDER BY {string.Join(", ", (object[])Order)}")}{(Filter == null ? "" : $" FILTER {Filter}")}";
+
+    /// <summary>Makes the accumulator, for functions that only one dialect has.</summary>
+    public Func<Accumulator>? Own { get; init; }
 
     public Accumulator Start()
     {
-        Accumulator a = Name switch
+        var a = Own?.Invoke() ?? Name switch
         {
-            "COUNT" => new Count(),
+            "COUNT" => (Accumulator)new Count(),
             "SUM" => new Sum(Type),
             "AVG" => new Average(Type),
             "MIN" => new Extreme(-1),
@@ -32,12 +37,13 @@ internal sealed class AggCall(string name, X[] args, SqlType type)
             "COVAR_POP" or "COVAR_SAMP" or "CORR" => new Covariance(Name),
             "LISTAGG" => new Joined(),
             "PERCENTILE_CONT" or "PERCENTILE_DISC" => new Percentile(Name == "PERCENTILE_CONT", Type),
-            "JSON_ARRAYAGG" => new JsonArray(AbsentNulls),
-            "JSON_OBJECTAGG" => new JsonObject(AbsentNulls),
+            "JSON_ARRAYAGG" => new JsonArrayOf(AbsentNulls),
+            "JSON_OBJECTAGG" => new JsonObjectOf(AbsentNulls),
             _ => throw Err.Internal(Name)
         };
-        if (Order.Length > 0) a = new Sorted(this, a);
-        return Distinct ? new Unique(a, Args.Length) : a;
+        if (Order.Length > 0 && KeepsLast == null) a = new Sorted(this, a);
+        if (Distinct) a = new Unique(a, Args.Length);
+        return KeepsLast == null ? a : new Kept(this, a);
     }
 
     /// <summary>Adds the current row.</summary>
@@ -63,6 +69,33 @@ internal sealed class Unique(Accumulator inner, int args) : Accumulator
     private readonly HashSet<SqlValue[]> _seen = new(new RowComparer(args));
     public override void Add(SqlValue[] v) { if (_seen.Add(v)) inner.Add(v); }
     public override SqlValue Result() => inner.Result();
+}
+
+/// <summary>KEEP (DENSE_RANK FIRST ORDER BY ...): the rows that come first, or last, with all that are equal to them.</summary>
+internal sealed class Kept(AggCall call, Accumulator inner) : Accumulator
+{
+    private readonly List<SqlValue[]> _rows = [];
+    private SqlValue[]? _best;
+
+    public override void Add(SqlValue[] v)
+    {
+        var keys = v[call.Args.Length..];
+        if (_best != null)
+        {
+            var c = SortKey.Compare(call.Order, keys, _best);
+            if (call.KeepsLast == true ? c < 0 : c > 0) return;
+            if (c != 0) _rows.Clear();
+        }
+        _best = keys;
+        _rows.Add(v[..call.Args.Length]);
+    }
+
+    public override SqlValue Result()
+    {
+        foreach (var r in _rows) inner.Add(r);
+        _rows.Clear();
+        return inner.Result();
+    }
 }
 
 internal sealed class Sorted(AggCall call, Accumulator inner) : Accumulator
@@ -107,7 +140,7 @@ internal sealed class Sum(SqlType type) : Accumulator
 
     public override SqlValue Result() => !_any ? SqlValue.Null
         : type.Code == SqlTypeCode.IntervalYM ? SqlValue.Months(_n) : type.Code == SqlTypeCode.IntervalDT ? SqlValue.Span(_n)
-        : type.IsInteger ? SqlValue.Int(_n) : type.IsDecimal ? SqlValue.Dec(_d) : SqlValue.Dbl(_f);
+        : type.IsInteger ? type.Code != SqlTypeCode.Integer || _n == (int)_n ? SqlValue.Int(_n) : throw Err.Make("22003", $"The sum {_n} is out of range for {type}.") : type.IsDecimal ? SqlValue.Dec(_d) : SqlValue.Dbl(_f);
 }
 
 internal sealed class Average(SqlType type) : Accumulator
@@ -130,7 +163,7 @@ internal sealed class Average(SqlType type) : Accumulator
 
     public override SqlValue Result() => _n == 0 ? SqlValue.Null
         : type.Code == SqlTypeCode.IntervalYM ? SqlValue.Months((long)(_d / _n)) : type.Code == SqlTypeCode.IntervalDT ? SqlValue.Span((long)(_d / _n))
-        : type.IsFloat ? SqlValue.Dbl(_f / _n) : SqlValue.Dec(_d / _n);
+        : type.IsFloat ? SqlValue.Dbl(_f / _n) : type.IsInteger ? SqlValue.Int((long)(_d / _n)) : SqlValue.Dec(_d / _n);
 }
 
 internal sealed class Extreme(int sign) : Accumulator
@@ -242,7 +275,7 @@ internal sealed class Percentile(bool interpolate, SqlType type) : Accumulator
     }
 }
 
-internal sealed class JsonArray(bool absent) : Accumulator
+internal sealed class JsonArrayOf(bool absent) : Accumulator
 {
     private StringBuilder? _sb;
     public override void Add(SqlValue[] v)
@@ -254,7 +287,7 @@ internal sealed class JsonArray(bool absent) : Accumulator
     public override SqlValue Result() => _sb == null ? SqlValue.Null : SqlValue.Json(_sb + "]");
 }
 
-internal sealed class JsonObject(bool absent) : Accumulator
+internal sealed class JsonObjectOf(bool absent) : Accumulator
 {
     private StringBuilder? _sb;
     public override void Add(SqlValue[] v)
@@ -323,6 +356,8 @@ internal sealed class Aggregate : Op
         {
             long missing = 0;
             for (var i = 0; i < _keys.Length; i++) if (!_sets[s][i]) missing |= 1L << i;
+            // How many sets before are the same, for GROUP_ID
+            if (_sets.Length > 1 && _keys.Length <= 56) missing |= (long)_sets.Take(s).Count(x => x.AsSpan().SequenceEqual(_sets[s])) << 56;
             if (single != null) { groups[s].Map[[]] = single; groups[s].Order.Add([]); }
             else if (groups[s].Order.Count == 0 && Array.IndexOf(_sets[s], true) < 0)
             {

@@ -113,6 +113,7 @@ internal sealed class WindowOp : Op
         {
             var n = _order.Count;
             void Set(int i, SqlValue v) => results[_order[i]][column] = v;
+            SqlValue Part(int a, int b) => call.Type.IsDecimal ? SqlValue.Dec(OracleText.Strip((decimal)a / b)) : SqlValue.Dbl((double)a / b);
             switch (call.Name)
             {
                 case "ROW_NUMBER":
@@ -125,10 +126,10 @@ internal sealed class WindowOp : Op
                     for (int i = 0, rank = 0; i < n; i++) Set(i, SqlValue.Int(_from[i] == i ? ++rank : rank));
                     return;
                 case "PERCENT_RANK":
-                    for (var i = 0; i < n; i++) Set(i, SqlValue.Dbl(n == 1 ? 0 : (double)_from[i] / (n - 1)));
+                    for (var i = 0; i < n; i++) Set(i, n > 1 ? Part(_from[i], n - 1) : Part(0, 1));
                     return;
                 case "CUME_DIST":
-                    for (var i = 0; i < n; i++) Set(i, SqlValue.Dbl((double)_to[i] / n));
+                    for (var i = 0; i < n; i++) Set(i, Part(_to[i], n));
                     return;
                 case "NTILE":
                 {

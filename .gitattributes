@@ -1,2 +1,5 @@
 # Shell scripts must keep LF on Windows
 *.sh text eol=lf
+
+# A line break within a string is data, and the tests compare it
+*.sql text eol=lf

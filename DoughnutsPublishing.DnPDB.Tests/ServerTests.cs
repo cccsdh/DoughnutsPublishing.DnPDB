@@ -9,7 +9,7 @@ namespace DoughnutsPublishing.DnPDB.Tests;
 /// <summary>One server for the test classes that repeat others through it. It has the databases in memory of this process.</summary>
 internal static class SharedServer
 {
-    private static readonly Lazy<DnpServer> Server = new(() => DnpServer.Start(new DnpServerOptions { Port = 0, Password = "secret" }));
+    private static readonly Lazy<DnpServer> Server = new(() => DnpServer.Start(new DnpServerOptions { Port = 0, Password = "secret", AllowFiles = true }));
     public static string Through(string text) => text.Contains("File=") ? text : $"{text};Server=localhost;Port={Server.Value.Port};Password=secret";
 }
 
@@ -29,7 +29,8 @@ public class EntityFrameworkThroughServerTests : EntityFrameworkTests { protecte
 [TestClass]
 public class ServerTests
 {
-    [TestMethod]
+    // Alone, because all tests share the thread pool that it blocks
+    [TestMethod, DoNotParallelize]
     public void BlockedThreadPool_DoesNotStopTheServer()
     {
         using var server = DnpServer.Start(new() { Port = 0, Password = "x" });

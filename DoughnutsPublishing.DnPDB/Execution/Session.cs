@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using System.Data;
 
 namespace DoughnutsPublishing.DnPDB.Engine;
@@ -6,12 +7,20 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 /// <summary>One database, shared by its connections.</summary>
 internal sealed class Database(string name, Store? store, Root root)
 {
-    private volatile Root _committed = root;
+    private volatile Root _committed = Called(root, store == null && root.Catalog.Dialect.Duck ? "memory" : name);
+
+    // A MySQL database has its name as a schema, and one of Oracle its name as a user
+    private static Root Called(Root root, string name) => root.Catalog.Dialect.Oracle ? root.Named(NameOf(root, name).ToUpperInvariant()) : !(root.Catalog.Dialect.MySql || root.Catalog.Dialect.Duck) ? root : root.Named(NameOf(root, name));
+    private static string NameOf(Root root, string name) => name.StartsWith(':') || name.Length == 0 || name == "MEMORY" ? root.Catalog.Dialect.DefaultSchema : System.IO.Path.GetFileNameWithoutExtension(name);
     private readonly SemaphoreSlim _writer = new(1, 1);
     private readonly ConcurrentDictionary<PlanKey, Plan> _plans = new();
 
     public string Name => name;
+    /// <summary>What GET_LOCK of MySQL holds: the session, and how often.</summary>
+    public Dictionary<string, (Session Holder, int Count)> Names { get; } = new(StringComparer.OrdinalIgnoreCase);
     public bool InFile => store != null;
+    /// <summary>Stays the same as long as the database exists.</summary>
+    public Dialect Dialect { get; } = root.Catalog.Dialect;
 
     // Held while the files and the version in use may not agree
     private readonly Lock _following = new();
@@ -25,7 +34,7 @@ internal sealed class Database(string name, Store? store, Root root)
             lock (_following)
             {
                 if (store.IsCurrent) return _committed;
-                _committed = store.CatchUp(_committed);
+                _committed = Called(store.CatchUp(_committed), name);
                 store.Settle();
                 return _committed;
             }
@@ -70,7 +79,7 @@ internal sealed class Database(string name, Store? store, Root root)
             if (!(entered = enter())) throw TimedOut(milliseconds);
             lock (_following)
             {
-                _committed = store!.Begin(_committed);
+                _committed = Called(store!.Begin(_committed), name);
                 store.Settle();
             }
             _open = true;
@@ -158,7 +167,7 @@ internal sealed class Database(string name, Store? store, Root root)
     public void Reset()
     {
         Lock(15_000, default);
-        try { Commit(Root.Empty, []); }
+        try { Commit(Root.Empty(Dialect), []); }
         finally { Unlock(); }
     }
 
@@ -174,26 +183,80 @@ internal sealed class Database(string name, Store? store, Root root)
         public override int GetHashCode() => HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(Statement), Types);
     }
 
-    public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict)
+    /// <summary>What a plan has to know of the types of parameters and variables.</summary>
+    public static string KeyOf(SqlType[] types)
     {
-        var key = new PlanKey(s, schema + "\0" + string.Create(types.Length, types, (span, t) => { for (var i = 0; i < span.Length; i++) span[i] = (char)('A' + (int)t[i].Code); }));
+        if (types.Length == 0) return "";
+        if (Array.TrueForAll(types, t => t is { Fields: null, Enum: null, Domain: null, Element: null or { Fields: null, Enum: null } }))
+            return string.Create(types.Length, types, (span, t) => { for (var i = 0; i < span.Length; i++) span[i] = (char)('A' + (int)(t[i].Element ?? t[i]).Code + (t[i].Element == null ? 0 : 64) + ((int)t[i].Variant << 8)); });
+        var key = new System.Text.StringBuilder();
+        foreach (var t in types) Add(t);
+        return key.ToString();
+
+        void Add(SqlType t)
+        {
+            key.Append((char)('A' + (int)t.Code + ((int)t.Variant << 8)));
+            if (t.Domain != null) key.Append('=').Append(t.Domain);
+            if (t.Enum is { } e) key.Append('=').Append(e.Schema).Append('.').Append(e.Name);
+            if (t.Element != null) { key.Append('['); Add(t.Element); }
+            if (t.Fields == null) return;
+            key.Append('(');
+            foreach (var f in t.Fields) { key.Append(f.Name).Append(':').Append(f.Type.Length).Append('.').Append(f.Type.Scale); Add(f.Type); }
+            key.Append(')');
+        }
+    }
+
+    public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict, string? typeKey = null, bool anyOfGroup = false, string order = "", Asker? ask = null)
+    {
+        var key = new PlanKey(s, schema + (root.Temporary == null ? "\0" : "\u0001") + (typeKey ?? KeyOf(types)) + (anyOfGroup ? "\u0002" : "") + order);
         if (_plans.TryGetValue(key, out var known) && known.Fits(root)) return known;
-        var plan = Plan.Make(s, root, schema, types, strict);
+        var plan = Plan.Make(s, root, schema, types, strict, anyOfGroup, order, ask);
+        if (plan.Asked) return plan;
         if (_plans.Count > 2000) _plans.Clear();
         _plans[key] = plan;
         return plan;
     }
 
-    private static readonly ConcurrentDictionary<(string, bool), Script> Scripts = new();
+    private static readonly ConcurrentDictionary<(string, string?), Procedure> Dynamic = new();
 
-    public static Script ScriptFor(string sql, bool strict)
+    /// <summary>What EXEC (...) and sp_executesql run.</summary>
+    public static Procedure DynamicFor(string sql, string? parameters)
     {
-        if (Scripts.TryGetValue((sql, strict), out var script)) return script;
-        script = Parser.Parse(sql, strict);
+        if (Dynamic.TryGetValue((sql, parameters), out var known)) return known;
+        Procedure p;
+        try { p = Parser.ParseDynamic(sql, parameters, Dialect.SqlServer); }
+        catch (DnpDbException ex) { throw ex.Locate(sql); }
+        if (sql.Length > 100_000) return p;
+        if (Dynamic.Count > 2000) Dynamic.Clear();
+        return Dynamic[(sql, parameters)] = p;
+    }
+
+    private static readonly ConcurrentDictionary<string, Script> Executed = new();
+
+    /// <summary>What EXECUTE of PL/pgSQL runs. It sees no variables.</summary>
+    public static Script ExecutedFor(string sql)
+    {
+        if (Executed.TryGetValue(sql, out var known)) return known;
+        Script script;
+        try { script = Parser.Parse(sql, Dialect.PostgreSql, false); }
+        catch (DnpDbException ex) { throw Err.Make(ex.SqlState, ex.Locate(sql).Message); }
+        var names = new NameBlock(null, null);
+        script = script with { Statements = script.Statements.ConvertAll(s => s with { Names = names }) };
+        if (sql.Length > 100_000) return script;
+        if (Executed.Count > 2000) Executed.Clear();
+        return Executed[sql] = script;
+    }
+
+    private static readonly ConcurrentDictionary<(string, bool, Dialect), Script> Scripts = new();
+
+    public static Script ScriptFor(string sql, bool strict, Dialect dialect)
+    {
+        if (Scripts.TryGetValue((sql, strict, dialect), out var script)) return script;
+        script = Parser.Parse(sql, dialect, strict);
         // Scripts with data in them are used once
         if (sql.Length > 100_000) return script;
         if (Scripts.Count > 2000) Scripts.Clear();
-        return Scripts[(sql, strict)] = script;
+        return Scripts[(sql, strict, dialect)] = script;
     }
 }
 
@@ -204,23 +267,40 @@ internal sealed class Plan
     public int Slot { get; private init; }
     public Col[] Cols { get; private init; } = [];
     public ChangePlan? Change { get; private init; }
+    /// <summary>Changes in WITH, to be made first.</summary>
+    public Op[] First { get; private init; } = [];
     public int Slots { get; private init; }
     public int Caches { get; private init; }
+    /// <summary>Whether it calls functions that the database defines, and whether these can change data.</summary>
+    public bool Calls { get; private init; }
+    public bool Writes { get; private init; }
+    /// <summary>The tables of MySQL that it uses, which functions and triggers cannot change then.</summary>
+    public int[] Tables { get; private init; } = [];
     private Catalog _catalog = null!;
+    // For plans with temporary tables, which are only good for one session
+    private Catalog? _temporary;
     private KeyValuePair<int, int>[] _sizes = [];
 
-    public static Plan Make(Statement s, Root root, string schema, SqlType[] types, bool strict)
+    /// <summary>Whether it depends on what the tables held when it was made, as PIVOT without values does.</summary>
+    public bool Asked { get; private init; }
+
+    public static Plan Make(Statement s, Root root, string schema, SqlType[] types, bool strict, bool anyOfGroup = false, string order = "", Asker? ask = null)
     {
-        var b = new Binder(root, schema, types, strict);
+        var b = new Binder(root, schema, types, strict) { Ask = ask, Names = s.Names, AnyOfGroup = anyOfGroup, Sorting = order, Program = s is QueryStatement { Locals: { } own } ? PsCompiler.Locals(own, root, schema) : s.Scope };
         try
         {
             if (s is QueryStatement q)
             {
                 var bound = b.Query(q.Query, null, null);
-                return new Plan { Query = bound.Op, Slot = bound.Slot, Cols = bound.Cols, Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _sizes = [.. b.Sizes] };
+                return new Plan { Asked = b.Asked, Tables = [.. b.Tables], Query = bound.Op, Slot = bound.Slot, Cols = bound.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
             }
             var (change, _) = b.Change(s);
-            return new Plan { Change = change, Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _sizes = [.. b.Sizes] };
+            if (change.Output is { Cols.Length: > 0 })
+            {
+                var shown = b.Shown(change);
+                return new Plan { Asked = b.Asked, Query = shown.Op, Slot = shown.Slot, Cols = shown.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
+            }
+            return new Plan { Asked = b.Asked, Tables = [.. b.Tables, .. change.Changed.Select(t => t.Id)], Change = change, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
         }
         catch (InsufficientExecutionStackException) { throw Err.Make("54001", "The statement is nested too deeply."); }
     }
@@ -228,7 +308,7 @@ internal sealed class Plan
     /// <summary>Whether the definitions are the same, and no table has grown so much that another join order may be better.</summary>
     public bool Fits(Root root)
     {
-        if (!ReferenceEquals(_catalog, root.Catalog)) return false;
+        if (!ReferenceEquals(_catalog, root.Catalog) || _temporary != null && !ReferenceEquals(_temporary, root.Temporary?.Catalog)) return false;
         foreach (var (table, size) in _sizes)
             if (root.Table(table).Rows.Count > Math.Max(size, 50) * 10L) return false;
         return true;
@@ -254,14 +334,22 @@ internal sealed class StatementResult(int affected, Col[]? cols = null, IEnumera
     public void Extend(long deadline) => extend?.Invoke(deadline);
     /// <summary>Lets another token cancel reading the next rows.</summary>
     public void Watch(CancellationToken cancel) => watch?.Invoke(cancel);
-    public int Affected => affected;
+    public int Affected { get; set; } = affected;
+    /// <summary>What comes after this result, for a batch that gives several.</summary>
+    public Func<StatementResult?>? More { get; set; }
+    /// <summary>What PRINT said before this result.</summary>
+    public string[] Messages { get; set; } = [];
+    /// <summary>The error with which a batch ended.</summary>
+    public DnpDbException? Failure { get; set; }
+    /// <summary>The values that a batch gave to parameters, by their position.</summary>
+    public (int Slot, SqlValue Value, SqlType Type)[] Outputs { get; set; } = [];
     public Col[]? Cols => cols;
     public SqlValue[]? Next() => rows!.MoveNext() ? rows.Current : null;
     public void Dispose() => rows?.Dispose();
 }
 
 /// <summary>The settings and transaction of one connection.</summary>
-internal sealed class Session(Database database, int lockTimeout, bool strict) : ISession
+internal sealed partial class Session(Database database, int lockTimeout, bool strict) : ISession
 {
     private sealed class Tx
     {
@@ -271,19 +359,41 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
         /// <summary>The changes so far.</summary>
         public Root? Work;
         public List<(int, SqlValue[], bool)>? Log;
-        public readonly List<(string Name, Root? Work, int Log)> Savepoints = [];
+        public Root? Temporary;
+        public readonly List<(string Name, Root? Work, int Log, Root? Temporary)> Savepoints = [];
+        public bool ReadOnly;
+        /// <summary>The settings to go back to with ROLLBACK, and with COMMIT.</summary>
+        public ImmutableDictionary<string, string> Before = Defaults, After = Defaults;
+        public DateTimeOffset? Now;
+        /// <summary>Checks that wait for COMMIT, and what SET CONSTRAINTS said about them.</summary>
+        public readonly List<(string Name, Action<Writer> Check)> Checks = [];
+        public readonly Dictionary<string, bool> Deferred = [];
+        public bool? AllDeferred;
     }
 
     private Tx? _tx;
+    /// <summary>The numbers that this session took last, from an identity column and from sequences, for dialects that ask for them.</summary>
+    public long? LastIdentity;
+    /// <summary>The same, but only of the procedure that runs.</summary>
+    public long? ScopeIdentity;
+    /// <summary>The table that takes values for its identity column, for SET IDENTITY_INSERT.</summary>
+    public int? IdentityInsert;
+    public readonly Dictionary<(string Schema, string Name), long> LastNumbers = [];
+    /// <summary>The sequence that gave the last number.</summary>
+    public (string Schema, string Name)? LastSequence;
     private bool _locked;
     private IsolationLevel _level = IsolationLevel.ReadCommitted;
     private IsolationLevel? _nextLevel;
 
     public Database Database => database;
     public bool Strict => strict;
-    public string Schema { get; private set; } = Catalog.DefaultSchema;
-    public TimeZoneInfo Zone { get; private set; } = TimeZoneInfo.Local;
-    public bool InTransaction => _tx != null;
+    public Dialect Dialect => _reading ?? database.Dialect;
+    private string _schema = database.Dialect.DefaultSchema;
+    public string Schema { get => Dialect.Postgres ? CurrentSchema : _schema; private set => _schema = value; }
+    /// <summary>Where names without a schema are looked for: one schema, or several with a \0 behind each.</summary>
+    public string SearchPath => Dialect.Postgres ? _searchPath : _schema;
+    public TimeZoneInfo Zone { get; private set; } = database.Dialect.Postgres || database.Dialect.MySql || database.Dialect.Oracle || database.Dialect.Firebird ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
+    public bool InTransaction => _tx != null && !_implicit;
     public bool Broken => false;
 
     // ---- Transactions
@@ -292,46 +402,75 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
 
     public void Begin(IsolationLevel? level)
     {
+        if (_implicit || Dialect.MySql || Dialect.Oracle) Commit();
         if (_tx != null) throw Err.Make("25001", "A transaction is active already.");
-        _tx = new Tx { Level = level ?? _nextLevel ?? _level };
+        _tx = new Tx { Level = level ?? _nextLevel ?? _level, Temporary = _temporary };
+        if (Dialect.Postgres) (_tx.Now, _tx.Before, _tx.After) = (DateTimeOffset.UtcNow, _settings, _settings);
+        if (Dialect.Duck) _tx.Now = DateTimeOffset.UtcNow;
+        TransactionCount = 1;
         _nextLevel = null;
+        if (!Dialect.Firebird) return;
+        try { FireOn("TRANSACTION START"); }
+        catch { Rollback(); throw; }
     }
 
     public void Commit()
     {
         if (_tx == null) return;
-        try { if (_tx.Work != null) database.Commit(_tx.Work, _tx.Log); }
+        if (Dialect.Firebird) FireOn("TRANSACTION COMMIT");
+        if (Doomed && (Dialect.Postgres || Dialect.Duck)) { Rollback(); return; }
+        if (Dialect.Postgres) FinishPg();
+        if (Dialect.Oracle || Dialect.Firebird) FinishOra();
+        try
+        {
+            if (_tx.Work != null) database.Commit(_tx.Work, _tx.Log);
+            if (_tx.Work != null && _alone != null) Share(_tx.Work, _tx.Log!);
+        }
         finally { End(); }
     }
 
-    public void Rollback() => End();
+    public void Rollback()
+    {
+        if (_tx != null && HasOn("TRANSACTION ROLLBACK")) try { FireOn("TRANSACTION ROLLBACK"); } catch (DnpDbException) { }
+        if (_tx != null) _temporary = Restored(_tx.Temporary);
+        var before = _tx?.Before;
+        End();
+        if (before != null && !ReferenceEquals(before, _settings) && Dialect.Postgres) { _settings = before; Apply(); }
+    }
 
     private void End()
     {
+        TransactionCount = 0;
+        Doomed = _implicit = false;
+        _cursors.Clear();
         _tx = null;
         Release();
     }
 
     private void Release()
     {
-        if (!_locked) return;
+        if (!_locked || _kept) return;
         _locked = false;
         database.Unlock();
     }
 
     public void Save(string name)
     {
+        if (_tx == null && (Dialect.MySql || Dialect.Oracle || Dialect.Firebird)) return;
         if (_tx == null) throw Err.Make("25P01", "A savepoint needs a transaction.");
-        _tx.Savepoints.RemoveAll(s => s.Name == name);
-        _tx.Savepoints.Add((name, _tx.Work, _tx.Log?.Count ?? 0));
+        // In PostgreSQL, the one before is only hidden
+        if (!Dialect.Postgres) _tx.Savepoints.RemoveAll(s => s.Name == name);
+        _tx.Savepoints.Add((name, _tx.Work, _tx.Log?.Count ?? 0, _temporary));
     }
 
     public void RollbackTo(string name)
     {
         var i = Savepoint(name);
         var s = _tx!.Savepoints[i];
+        if (Dialect.Postgres || Dialect.Duck) Doomed = false;
         _tx.Savepoints.RemoveRange(i + 1, _tx.Savepoints.Count - i - 1);
         _tx.Work = s.Work;
+        _temporary = Restored(s.Temporary);
         _tx.Log?.RemoveRange(s.Log, _tx.Log.Count - s.Log);
     }
 
@@ -343,13 +482,13 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
 
     private int Savepoint(string name)
     {
-        var i = _tx?.Savepoints.FindIndex(s => s.Name == name) ?? -1;
+        var i = _tx?.Savepoints.FindLastIndex(s => s.Name == name) ?? -1;
         return i >= 0 ? i : throw Err.Make("3B001", $"There is no savepoint {name}.");
     }
 
     /// <summary>Waits for the write lock without blocking the thread. Execute then finds that it has it.</summary>
     public Task PrepareAsync(Script script, int index, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel) =>
-        script.Statements[index].Writes && !_locked ? WaitAsync(cancel) : Task.CompletedTask;
+        script.Statements[index] is { Writes: true } and not BatchStatement && !_locked ? WaitAsync(cancel) : Task.CompletedTask;
 
     private async Task WaitAsync(CancellationToken cancel)
     {
@@ -390,12 +529,14 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
     }
 
     public StatementResult Execute(Script script, int index, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel) =>
-        Execute(script.Statements[index], values, types, deadline, cancel);
+        Dialect.Postgres ? ExecutePg(script, index, values, types, deadline, cancel) : Dialect.MySql ? ExecuteMy(script, index, values, types, deadline, cancel) : Dialect.Oracle ? ExecuteOra(script.Statements[index], values, types, deadline, cancel) : Dialect.Firebird ? ExecuteFb(script.Statements[index], values, types, deadline, cancel) : Dialect.Duck ? ExecuteDuck(script, index, values, types, deadline, cancel) : Dialect.TSql ? ExecuteTSql(script.Statements[index], values, types, deadline, cancel) : Execute(script.Statements[index], values, types, deadline, cancel);
 
-    private StatementResult Execute(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
+    public StatementResult Execute(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
+        if (values.Length > 0 && !Dialect.MySql) values = Dialect.Own(values);
         switch (s)
         {
+            case TransactionStatement t when Dialect.TSql: Transact(t); return new StatementResult(-1);
             case TransactionStatement t:
                 switch (t.Action)
                 {
@@ -407,25 +548,73 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
                     case TxAction.Release: ReleaseSavepoint(t.Savepoint!); break;
                 }
                 return new StatementResult(-1);
+            case NoStatement: return new StatementResult(-1);
             case SetStatement set: Set(set); return new StatementResult(-1);
             case ExplainStatement e:
             {
                 if (e.Inner is not (QueryStatement or InsertStatement or UpdateStatement or DeleteStatement or MergeStatement)) throw Err.Unsupported("EXPLAIN of this statement");
-                var text = Plan.Make(e.Inner, Current, Schema, types, strict).Explain();
+                var text = Plan.Make(e.Inner, Current, SearchPath, types, strict).Explain();
                 var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => new[] { SqlValue.Str(l) });
                 return new StatementResult(-1, [new Col("PLAN", SqlType.VarChar, false)], lines.GetEnumerator());
             }
         }
-        if (s.Writes) return Write(s, values, types, deadline, cancel);
-        var root = Current;
-        var plan = database.PlanFor(s, root, Schema, types, strict);
+        if (s is FbFireStatement or FbRunStatement && _tx is { ReadOnly: true })
+        {
+            var c = Context(Own(Seen), null, values, deadline, cancel, types);
+            try { return s is FbFireStatement fire ? FireAll(fire, c) : RunPsql((FbRunStatement)s, c, values, types); }
+            catch (NeedsWriting) { throw Err.Make("25006", "The transaction is read only."); }
+        }
+        if (s.Writes || s.Temporary || s is FbRunStatement or FbFireStatement) return Write(s, values, types, deadline, cancel);
+        var root = Seen;
+        var ask = Dialect.Duck ? Asking(root, values, deadline, cancel) : null;
+        if (s is CallRoutineStatement or DoStatement) return CallsWriter(s, root, types) ? Write(s, values, types, deadline, cancel) : CallPg(s, Own(root), values, types, deadline, cancel);
+        var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy, _order, ask);
+        if (plan.Writes) return Write(s, values, types, deadline, cancel);
+        if (plan.Calls) root = Own(root);
         var context = Context(root, plan, values, deadline, cancel);
+        // What functions say has to come before the rows, and none may run once the statement is over
+        if (plan.Calls)
+        {
+            var rows = new List<SqlValue[]>();
+            try { using (var e = Rows(plan, context)) while (e.MoveNext()) rows.Add(e.Current); }
+            catch (NeedsWriting) { return Write(s, values, types, deadline, cancel); }
+            return new StatementResult(-1, plan.Cols, rows.GetEnumerator());
+        }
         return new StatementResult(-1, plan.Cols, Rows(plan, context), d => context.Deadline = d, t => context.Cancel = t);
+
+        // Functions go back and forth between versions, which others must not see
+        static Root Own(Root root) => root.Fork(null).With(root.Temporary?.Fork(null));
     }
 
-    private Ctx Context(Root root, Plan? plan, SqlValue[] values, long deadline, CancellationToken cancel) => new()
+    private StatementResult Changed(Statement s, Root root, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel, Root? before = null)
     {
-        Root = root, Session = this, Params = values, Rows = new SqlValue[]?[plan?.Slots ?? 0], Cache = new object?[plan?.Caches ?? 0], Now = DateTimeOffset.UtcNow, Cancel = cancel, Deadline = deadline
+        var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy, _order, Dialect.Duck ? Asking(root, values, deadline, cancel) : null);
+        var c = Context(root, plan, values, deadline, cancel);
+        if (Dialect.MySql) c.Fit = !IsStrict || s is ChangeStatement { Ignores: true } ? Fit.Nearest : Fit.Strict;
+        if (_attached.Count > 0 && plan.Change != null) foreach (var t in plan.Change.Changed) NeedsWritable(t.Schema);
+        // Functions change data while the statement reads it
+        if (plan.Writes || Dialect.Postgres && plan.First.Length > 0 || Dialect.Firebird && plan.Calls) before = c.Before = root.Freeze();
+        if (plan.First.Length > 0)
+        {
+            // In DuckDB, each change sees those before it
+            if (!Dialect.Duck) (c.Before, c.Late) = (before, []);
+            foreach (var op in plan.First) foreach (var _ in op.Run(c)) { }
+        }
+        if (plan.Change?.Execute(c).Count is { } n)
+        {
+            if (c.Late != null) foreach (var check in c.Late) check();
+            return new StatementResult(n);
+        }
+        var rows = new List<SqlValue[]>();
+        using (var e = Rows(plan, c)) while (e.MoveNext()) rows.Add(e.Current);
+        if (c.Late != null) foreach (var check in c.Late) check();
+        return new StatementResult(s is ChangeStatement ? rows.Count : -1, plan.Cols, rows.GetEnumerator());
+    }
+
+    private Ctx Context(Root root, Plan? plan, SqlValue[] values, long deadline, CancellationToken cancel, SqlType[]? types = null) => new()
+    {
+        Types = types ?? [], Tables = plan?.Tables ?? [],
+        Root = root, Session = this, Params = values, Rows = new SqlValue[]?[plan?.Slots ?? 0], Cache = new object?[plan?.Caches ?? 0], Now = _tx?.Now ?? DateTimeOffset.UtcNow, Cancel = cancel, Deadline = deadline, Frame = _frame
     };
 
     private static IEnumerator<SqlValue[]> Rows(Plan plan, Ctx c)
@@ -435,54 +624,66 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
 
     private StatementResult Write(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
+        if (_tx is { ReadOnly: true }) throw Err.Make("25006", "The transaction is read only.");
+        if (Doomed) throw Err.Make("25P02", "The transaction cannot be committed any more, and allows no changes. Roll it back.");
+        if (s.Temporary) return WriteTemporary(s, values, types, deadline, cancel);
         if (!_locked)
         {
             database.Lock(lockTimeout, cancel);
             _locked = true;
         }
         var log = _tx?.Log ?? (database.InFile ? [] : null);
-        var mark = log?.Count ?? 0;
+        var (mark, writing) = (log?.Count ?? 0, _writing);
+        _writing = true;
         try
         {
             if (_tx is { Snapshot: { } seen, Work: null } && !ReferenceEquals(seen, database.Committed))
                 throw Err.Make("40001", "Another transaction has changed data since this one began to read. Run the transaction again.");
             var root = (_tx?.Work ?? database.Committed).Fork(log);
+            // The statement can fill a table variable too
+            if (_temporary != null) root = root.With(_temporary.Fork(null));
             StatementResult result;
-            if (s is QueryStatement or InsertStatement or UpdateStatement or DeleteStatement or MergeStatement)
+            if (s is QueryStatement or ChangeStatement) result = Changed(s, root, values, types, deadline, cancel, _tx?.Work ?? database.Committed);
+            else if (s is FbRunStatement block)
             {
-                var plan = database.PlanFor(s, root, Schema, types, strict);
-                var c = Context(root, plan, values, deadline, cancel);
-                if (plan.Change != null) result = new StatementResult(plan.Change.Execute(c).Count);
-                else
-                {
-                    var rows = new List<SqlValue[]>();
-                    using (var e = Rows(plan, c)) while (e.MoveNext()) rows.Add(e.Current);
-                    result = new StatementResult(-1, plan.Cols, rows.GetEnumerator());
-                }
+                _shared.Clear();
+                result = RunPsql(block, Context(root, null, values, deadline, cancel, types), values, types);
+            }
+            else if (s is FbFireStatement fire) result = FireAll(fire, Context(root, null, [], deadline, cancel));
+            else if (s is CallRoutineStatement or DoStatement)
+            {
+                if (_tx == null) _committing = root;
+                try { result = CallPg(s, root, values, types, deadline, cancel); }
+                finally { _committing = null; }
             }
             else
             {
-                var (changed, count) = new Ddl(Context(root, null, values, deadline, cancel)).Run(s);
+                var (changed, count) = new Ddl(Context(root, null, values, deadline, cancel, types)).Run(s);
                 root = changed;
                 if (s is TruncateStatement) root.Truncated = true;
-                result = new StatementResult(s is CreateTableStatement { As: not null } ? count : -1);
+                result = new StatementResult(s is CreateTableStatement { As: not null } && !Dialect.Oracle && !Dialect.Duck ? count : -1);
             }
+            if (_tx == null && root.Temporary != null && (Dialect.Postgres || Dialect.Oracle || Dialect.Firebird)) EndTemporary(root);
+            if (_tx == null && Dialect.Oracle && root.Catalog.Refreshes) root = new Ddl(Context(root, null, [], deadline, cancel)).RefreshAll();
             if (_tx == null) database.Commit(root, log);
             else
             {
-                _tx.Work = root;
+                _tx.Work = root.Temporary == null ? root : root.With(null);
                 _tx.Log = log;
             }
+            if (_temporary != null || Dialect.Postgres || Dialect.MySql || Dialect.Oracle || Dialect.Duck || Dialect.Firebird) _temporary = root.Temporary;
             return result;
         }
         catch (Exception ex)
         {
             log?.RemoveRange(mark, log.Count - mark);
             if (ex is InsufficientExecutionStackException) throw Err.Make("54001", "The statement is nested too deeply.");
+            if (Dialect.Oracle && _tx == null && ex is DnpDbException { ConstraintName: { } name } && WaitsForCommit(name)) throw Err.Make("40002", $"The transaction is rolled back: {ex.Message}").As(2091);
             throw;
         }
         finally
         {
+            _writing = writing;
             if (_tx?.Work == null) Release();
         }
     }
@@ -493,13 +694,24 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
         {
             case "SCHEMA":
                 var name = (string)s.Value!;
-                if (!Current.Catalog.Schemas.Contains(name) && name != Catalog.Information) throw Err.Make("3F000", $"There is no schema {name}.");
+                if (Current.Catalog.Schema(name) is { } known) name = known;
+                else if (!Current.Catalog.IsInformation(name) && !Dialect.ImplicitSchemas) throw Err.Make("3F000", $"There is no schema {name}.");
                 Schema = name;
                 break;
             case "TIME ZONE":
-                Zone = s.Value is SqlValue v ? v.Kind == Kind.IntervalDT ? Fixed((int)(v.Bits / TimeSpan.TicksPerMinute)) : Binder.Zone(v.AsString) : TimeZoneInfo.Local;
+                Zone = s.Value is SqlValue v ? v.Kind == Kind.IntervalDT ? Fixed((int)(v.Bits / TimeSpan.TicksPerMinute)) : Dialect.Firebird ? FirebirdText.Zone(v.AsString) : Binder.Zone(v.AsString) : Dialect.Firebird ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
                 break;
-            case "ISOLATION": _level = s.Value as IsolationLevel? ?? _level; break;
+            case "IDENTITY_INSERT":
+                var (table, on) = ((ObjectName, bool))s.Value!;
+                if (FindTable(table) is not { } def) throw Binder.NoTable(Current.Catalog, table);
+                if (def.IdentityColumn < 0) throw Err.Make("42809", $"Table {def.Name} has no identity column.");
+                if (on && IdentityInsert != null && IdentityInsert != def.Id && Current.Catalog.Tables.FirstOrDefault(t => t.Id == IdentityInsert) is { } busy) throw Err.Make("55000", $"IDENTITY_INSERT is ON for table {busy.Name} already.");
+                IdentityInsert = on ? def.Id : IdentityInsert == def.Id ? null : IdentityInsert;
+                break;
+            case "ORACLE": SetOra(((string, string)[])s.Value!); break;
+            case "NOCOUNT": NoCount = (bool)s.Value!; break;
+            case "XACT_ABORT": AbortsAll = (bool)s.Value!; break;
+            case "ISOLATION": _levelGiven = true; _level = s.Value as IsolationLevel? ?? _level; break;
             case "TRANSACTION":
                 if (_tx is { Work: null, Snapshot: null } && s.Value is IsolationLevel level) _tx.Level = level;
                 else if (_tx == null) _nextLevel = s.Value as IsolationLevel?;
@@ -512,7 +724,9 @@ internal sealed class Session(Database database, int lockTimeout, bool strict) :
 
     public void Dispose()
     {
+        if (Dialect.MySql) LeaveNames();
         Rollback();
+        Disconnected();
         foreach (var name in _names) database.UnlockName(name);
         _names.Clear();
     }

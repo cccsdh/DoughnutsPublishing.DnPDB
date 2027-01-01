@@ -22,6 +22,8 @@ internal static class Convert
             case SqlTypeCode.Integer when v.Kind == Kind.Integer && v.Bits == (int)v.Bits:
             case SqlTypeCode.VarChar or SqlTypeCode.Clob when v.Kind == Kind.String && (to.Length < 0 || v.AsString.Length <= to.Length):
             case SqlTypeCode.Boolean when v.Kind == Kind.Boolean:
+            // The binder made them what they have to be
+            case SqlTypeCode.Interval or SqlTypeCode.Array or SqlTypeCode.Enum when v.Kind is Kind.Interval or Kind.Array or Kind.Enum:
                 return v;
         }
         return To(v, to, null, zone, true, column);
@@ -46,7 +48,7 @@ internal static class Convert
                 // Not in ISO, but the only way to read a boolean out of BITAND and the like
                 if (v.Kind == Kind.Integer) return SqlValue.Bool(v.Bits != 0);
                 break;
-            case SqlTypeCode.TinyInt: return Whole(v, sbyte.MinValue, sbyte.MaxValue, to, column);
+            case SqlTypeCode.TinyInt: return to.Variant == Variant.Byte ? Whole(v, 0, 255, to, column) : Whole(v, sbyte.MinValue, sbyte.MaxValue, to, column);
             case SqlTypeCode.SmallInt: return Whole(v, short.MinValue, short.MaxValue, to, column);
             case SqlTypeCode.Integer: return Whole(v, int.MinValue, int.MaxValue, to, column);
             case SqlTypeCode.BigInt: return Whole(v, long.MinValue, long.MaxValue, to, column);
@@ -197,8 +199,9 @@ internal static class Convert
         else throw Err.Make("42846", $"Cannot convert {v.Kind} to {to}.");
         if (to.Code == SqlTypeCode.Numeric && to.Length >= 0)
         {
-            d = Rescale(d, to.Scale);
-            if (Math.Abs(d) >= Power10(to.Length - to.Scale)) throw Range(d.ToString(Inv), to, column);
+            d = Rescale(d, Math.Min(to.Scale, SqlType.MaxPrecision));
+            if (to.Variant == Variant.SmallMoney && Math.Abs(d) > 214748.3647m) throw Range(d.ToString(Inv), to, column);
+            if (to.Length - to.Scale <= SqlType.MaxPrecision && Math.Abs(d) >= Power10(to.Length - to.Scale)) throw Range(d.ToString(Inv), to, column);
         }
         return SqlValue.Dec(d);
     }

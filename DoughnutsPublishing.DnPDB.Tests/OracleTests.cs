@@ -1,0 +1,289 @@
+namespace DoughnutsPublishing.DnPDB.Tests;
+
+/// <summary>What Oracle's dialect does with ADO.NET, transactions and files. Its SQL is in Sql/oracle.</summary>
+[TestClass]
+public class OracleTests
+{
+    protected virtual string Memory => "Database=:memory:;Dialect=ORACLE";
+
+    private static DnpDbConnection Open(string text)
+    {
+        var c = new DnpDbConnection(text);
+        c.Open();
+        return c;
+    }
+
+    private static object? One(DnpDbConnection db, string sql, params (string Name, object? Value)[] parameters)
+    {
+        using var c = db.CreateCommand();
+        c.CommandText = sql;
+        foreach (var (name, value) in parameters) c.Parameters.AddWithValue(name, value);
+        return c.ExecuteScalar();
+    }
+
+    [TestMethod]
+    public void Parameters_HaveAColon_AndAnEmptyStringIsNull()
+    {
+        using var db = Open(Memory);
+        db.Execute("CREATE TABLE T(ID NUMBER(9) PRIMARY KEY, S VARCHAR2(10), D DATE, N NUMBER)");
+        One(db, "INSERT INTO T VALUES (:id, :s, :d, :n)", ("id", 1), ("s", ""), ("d", new DateTime(2024, 1, 31, 10, 11, 12, 500)), ("n", 1.50m));
+        One(db, "INSERT INTO T VALUES (:id, :s, :d, :n)", (":id", 2L), (":s", "a"), (":d", null), (":n", "2.5"));
+        Assert.AreEqual(1m, One(db, "SELECT COUNT(*) FROM T WHERE S IS NULL"));
+        Assert.AreEqual(new DateTime(2024, 1, 31, 10, 11, 12), One(db, "SELECT D FROM T WHERE ID = :1", ("1", 1)));
+        Assert.AreEqual(4m, One(db, "SELECT SUM(N) FROM T"));
+        Assert.AreEqual("a", One(db, "SELECT S FROM T WHERE ID = :id AND S = :s", ("id", "2"), ("s", "a")));
+        Assert.AreEqual(DBNull.Value, One(db, "SELECT :p || '' FROM DUAL", ("p", "")));
+        Assert.AreEqual(2, One(db, "SELECT ID FROM T WHERE S = @s", ("s", "a")) is decimal d ? (int)d : 0);
+    }
+
+    [TestMethod]
+    public void Parameters_OfTypesThatOracleHasNot_BecomeOthers()
+    {
+        using var db = Open(Memory);
+        db.Execute("CREATE TABLE T(ID NUMBER(9), D DATE, TS TIMESTAMP, I INTERVAL DAY TO SECOND, R RAW(16))");
+        var id = Guid.NewGuid();
+        One(db, "INSERT INTO T VALUES (1, :d, :ts, :i, :r)", ("d", new DateOnly(2024, 1, 31)), ("ts", new DateTime(2024, 1, 31, 5, 0, 0)), ("i", new TimeOnly(5, 6, 7)), ("r", id));
+        One(db, "INSERT INTO T VALUES (2, :d, NULL, NULL, NULL)", ("d", new DateOnly(2024, 2, 1)));
+        Assert.AreEqual(1m, One(db, "SELECT SUM(ID) FROM T WHERE D = :d", ("d", new DateOnly(2024, 1, 31))));
+        Assert.AreEqual(1m, One(db, "SELECT SUM(ID) FROM T WHERE TRUNC(TS) = :d AND TS > :d", ("d", new DateOnly(2024, 1, 31))));
+        Assert.AreEqual(2m, One(db, "SELECT SUM(ID) FROM T WHERE D > :d", ("d", new DateOnly(2024, 1, 31))));
+        Assert.AreEqual(1m, One(db, "SELECT SUM(ID) FROM T WHERE I = :t AND R = :r", ("t", new TimeOnly(5, 6, 7)), ("r", id)));
+        Assert.AreEqual(id, new Guid((byte[])One(db, "SELECT R FROM T WHERE ID = 1")!));
+    }
+
+    [TestMethod]
+    public void Types_AreThoseOfDotNet()
+    {
+        using var db = Open(Memory);
+        db.Execute("CREATE TABLE T(ID NUMBER(9), N NUMBER(5,2), S VARCHAR2(10), C CHAR(3), D DATE, TS TIMESTAMP, F BINARY_FLOAT, G BINARY_DOUBLE, R RAW(4), L CLOB, B BOOLEAN, Z TIMESTAMP WITH TIME ZONE)");
+        using var c = db.CreateCommand();
+        c.CommandText = "SELECT * FROM T";
+        using var r = c.ExecuteReader();
+        Type[] types = [typeof(decimal), typeof(decimal), typeof(string), typeof(string), typeof(DateTime), typeof(DateTime), typeof(float), typeof(double), typeof(byte[]), typeof(string), typeof(bool), typeof(DateTimeOffset)];
+        string[] names = ["NUMBER(9)", "NUMBER(5,2)", "VARCHAR2(10)", "CHAR(3)", "DATE", "TIMESTAMP(6)", "BINARY_FLOAT", "BINARY_DOUBLE", "RAW(4)", "CLOB", "BOOLEAN", "TIMESTAMP(6) WITH TIME ZONE"];
+        for (var i = 0; i < types.Length; i++)
+        {
+            Assert.AreEqual(types[i], r.GetFieldType(i), r.GetName(i));
+            Assert.AreEqual(names[i], r.GetDataTypeName(i));
+        }
+    }
+
+    [TestMethod]
+    public void ADefinition_EndsTheTransaction()
+    {
+        using var db = Open(Memory);
+        db.Execute("CREATE TABLE T(A INT)");
+        using (var t = db.BeginTransaction())
+        {
+            db.Execute("INSERT INTO T VALUES (1)");
+            db.Execute("CREATE TABLE U(A INT)");
+            t.Rollback();
+        }
+        Assert.AreEqual(1m, One(db, "SELECT COUNT(*) FROM T"));
+        using (var t = db.BeginTransaction())
+        {
+            db.Execute("INSERT INTO T VALUES (2)");
+            db.Execute("SAVEPOINT S");
+            db.Execute("INSERT INTO T VALUES (3)");
+            db.Execute("ROLLBACK TO SAVEPOINT S");
+            t.Commit();
+        }
+        Assert.AreEqual(3m, One(db, "SELECT SUM(A) FROM T"));
+    }
+
+    [TestMethod]
+    public void Returning_FillsParameters()
+    {
+        using var db = Open(Memory);
+        db.Execute("CREATE TABLE T(ID NUMBER(9) GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, S VARCHAR2(10))");
+        using var c = db.CreateCommand();
+        c.CommandText = "INSERT INTO T(S) VALUES (:s) RETURNING ID, UPPER(S) INTO :id, :u";
+        c.Parameters.AddWithValue("s", "abc");
+        var id = new DnpDbParameter { ParameterName = "id", Direction = System.Data.ParameterDirection.Output };
+        var u = new DnpDbParameter { ParameterName = ":u", Direction = System.Data.ParameterDirection.ReturnValue };
+        c.Parameters.Add(id);
+        c.Parameters.Add(u);
+        Assert.AreEqual(1, c.ExecuteNonQuery());
+        Assert.AreEqual(1m, id.Value);
+        Assert.AreEqual("ABC", u.Value);
+        c.CommandText = "UPDATE T SET S = :s || 'd' WHERE ID = 7 RETURNING ID, S INTO :id, :u";
+        Assert.AreEqual(0, c.ExecuteNonQuery());
+        Assert.AreEqual(DBNull.Value, id.Value);
+        c.CommandText = "DELETE FROM T WHERE S = :s RETURNING ID, S INTO :id, :u";
+        Assert.AreEqual(1, c.ExecuteNonQuery());
+        Assert.AreEqual("abc", u.Value);
+        Assert.AreEqual(0m, One(db, "SELECT COUNT(*) FROM T"));
+    }
+
+    [TestMethod]
+    public void RowId_FindsItsRow()
+    {
+        using var db = Open(Memory);
+        db.Execute("CREATE TABLE T(ID INT PRIMARY KEY, S VARCHAR2(10)); INSERT INTO T SELECT LEVEL, 'x' FROM DUAL CONNECT BY LEVEL <= 1000");
+        var id = (string)One(db, "SELECT ROWID FROM T WHERE ID = 500")!;
+        Assert.AreEqual(500m, One(db, "SELECT ID FROM T WHERE ROWID = :r", ("r", id)));
+        using (var c = db.CreateCommand())
+        {
+            c.CommandText = "EXPLAIN SELECT ID FROM T WHERE ROWID = :r";
+            c.Parameters.AddWithValue("r", id);
+            using var r = c.ExecuteReader();
+            Assert.IsTrue(r.Read() && r.Read());
+            StringAssert.Contains(r.GetString(0), "Row ?1 of T");
+        }
+        One(db, "UPDATE T SET S = 'y' WHERE ROWID = :r", ("r", id));
+        Assert.AreEqual(500m, One(db, "SELECT MAX(ID) FROM T WHERE S = 'y'"));
+        Assert.IsNull(One(db, "SELECT ID FROM T WHERE ROWID = 'nothing'"));
+    }
+
+    [TestMethod]
+    public void ConnectBy_ReadsLargeTreesQuickly()
+    {
+        using var db = Open(Memory);
+        db.Execute("CREATE TABLE T(ID INT PRIMARY KEY, UP INT); INSERT INTO T SELECT LEVEL, NULLIF(TRUNC(LEVEL / 2), 0) FROM DUAL CONNECT BY LEVEL <= 20000");
+        var time = System.Diagnostics.Stopwatch.StartNew();
+        Assert.AreEqual(20000m, One(db, "SELECT COUNT(*) FROM T START WITH UP IS NULL CONNECT BY PRIOR ID = UP"));
+        Assert.IsTrue(time.ElapsedMilliseconds < 5000, $"{time.ElapsedMilliseconds} ms");
+    }
+
+    [TestMethod]
+    public void Errors_HaveTheNumbersOfOracle()
+    {
+        using var db = Open(Memory);
+        db.Execute("CREATE TABLE T(A INT PRIMARY KEY, S VARCHAR2(3))");
+        foreach (var (number, sql) in new[] { (942, "SELECT * FROM X"), (904, "SELECT X FROM T"), (1400, "INSERT INTO T VALUES (NULL, NULL)"), (12899, "INSERT INTO T VALUES (1, 'abcd')"), (1476, "SELECT 1/0 FROM DUAL"), (955, "CREATE TABLE T(A INT)") })
+            Assert.AreEqual(number, Assert.ThrowsExactly<DnpDbException>(() => db.Execute(sql)).Number, sql);
+        // One that comes while the rows are read
+        db.Execute("INSERT INTO T VALUES (1, 'x')");
+        Assert.AreEqual(1722, Assert.ThrowsExactly<DnpDbException>(() => One(db, "SELECT S + 1 FROM T")).Number);
+    }
+
+    [TestMethod]
+    public void AFile_KeepsTypesAndDefaults()
+    {
+        var folder = Directory.CreateTempSubdirectory("dnpdb_").FullName;
+        try
+        {
+            var text = $"File={Path.Combine(folder, "shop.db")};Close Delay=0";
+            using (var db = Open(text + ";Dialect=ORACLE"))
+            {
+                db.Execute("CREATE TABLE T(ID NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY PRIMARY KEY, N NUMBER(5,-2), F FLOAT(10), D DATE DEFAULT ON NULL SYSDATE, S VARCHAR2(3 CHAR), Z TIMESTAMP WITH LOCAL TIME ZONE)");
+                db.Execute("INSERT INTO T VALUES (NULL, 12345, 123.456, DATE '2024-01-31', '', NULL)");
+                db.Execute("INSERT INTO T (S, D) VALUES ('äöü', NULL)");
+            }
+            // The first time from the log, and then from the snapshot
+            for (var i = 0; i < 2; i++)
+            {
+                using var db = Open(text);
+                Assert.AreEqual("1 | 12300 | 123.5 | 31-JAN-24 | NULL", SqlScriptTests.Run(db, "SELECT ID, N, F, TO_CHAR(D), S FROM T WHERE ID = 1"));
+                Assert.AreEqual("1", SqlScriptTests.Run(db, "SELECT COUNT(*) FROM T WHERE D > DATE '2024-02-01' AND S = 'äöü'"));
+                Assert.AreEqual("0", SqlScriptTests.Run(db, "SELECT COUNT(*) FROM T WHERE S = ''"));
+                using var c = db.CreateCommand();
+                c.CommandText = "SELECT * FROM T";
+                using var r = c.ExecuteReader();
+                CollectionAssert.AreEqual(new[] { "NUMBER", "NUMBER(5,-2)", "FLOAT(10)", "DATE", "VARCHAR2(3 CHAR)", "TIMESTAMP(6) WITH LOCAL TIME ZONE" }, Enumerable.Range(0, 6).Select(r.GetDataTypeName).ToArray());
+                // The user has the name of the database
+                r.Close();
+                Assert.AreEqual("SHOP", SqlScriptTests.Run(db, "SELECT USER FROM DUAL"));
+                Assert.AreEqual("2", SqlScriptTests.Run(db, "SELECT COUNT(*) FROM SHOP.T"));
+            }
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    [TestMethod]
+    public void AFile_KeepsDefinitions()
+    {
+        var folder = Directory.CreateTempSubdirectory("dnpdb_").FullName;
+        try
+        {
+            var text = $"File={Path.Combine(folder, "shop.db")};Close Delay=0";
+            using (var db = Open(text + ";Dialect=ORACLE"))
+            {
+                foreach (var sql in new[]
+                {
+                    "CREATE TABLE T(ID NUMBER CONSTRAINT T_PK PRIMARY KEY, S VARCHAR2(9) CONSTRAINT S_NN NOT NULL, I NUMBER INVISIBLE, CONSTRAINT T_CK CHECK (ID > 0) DISABLE)", "INSERT INTO T VALUES (1, 'a')",
+                    "CREATE INDEX T_UP ON T(UPPER(S), ID DESC)", "CREATE TABLE R(ID NUMBER REFERENCES T DEFERRABLE INITIALLY DEFERRED)", "CREATE VIEW V AS SELECT ID, S FROM T WHERE ID < 9 WITH CHECK OPTION", "CREATE VIEW W AS SELECT ID FROM T WITH READ ONLY",
+                    "CREATE SYNONYM SY FOR V", "CREATE PUBLIC SYNONYM PS FOR T", "CREATE GLOBAL TEMPORARY TABLE G(A INT) ON COMMIT PRESERVE ROWS", "INSERT INTO G VALUES (1)", "CREATE MATERIALIZED VIEW M REFRESH ON COMMIT AS SELECT COUNT(*) N FROM T",
+                    "CREATE TABLE L(ID INT)", "ALTER TABLE L READ ONLY", "ALTER TABLE T ADD CONSTRAINT T_U UNIQUE (S) DISABLE"
+                }) db.Execute(sql);
+            }
+            for (var i = 0; i < 2; i++)
+            {
+                using var db = Open(text);
+                int Number(string sql) => Assert.ThrowsExactly<DnpDbException>(() => db.Execute(sql)).Number;
+                Assert.AreEqual("1 | a", SqlScriptTests.Run(db, "SELECT * FROM SY WHERE ID = 1"));
+                Assert.AreEqual($"{i + 1}", SqlScriptTests.Run(db, "SELECT COUNT(*) FROM PS"));
+                Assert.AreEqual($"{i + 1}", SqlScriptTests.Run(db, "SELECT N FROM M"));
+                Assert.AreEqual("0", SqlScriptTests.Run(db, "SELECT COUNT(*) FROM G"));
+                Assert.AreEqual(1402, Number("INSERT INTO SY VALUES (10, 'b')"));
+                Assert.AreEqual(42399, Number("DELETE FROM W"));
+                Assert.AreEqual(12081, Number("INSERT INTO L VALUES (1)"));
+                Assert.AreEqual(2091, Number("INSERT INTO R VALUES (7)"));
+                Assert.AreEqual("DISABLED | DISABLED", SqlScriptTests.Run(db, "SELECT MIN(STATUS), MAX(STATUS) FROM USER_CONSTRAINTS WHERE CONSTRAINT_NAME IN ('T_CK', 'T_U')"));
+                Assert.AreEqual("FUNCTION-BASED NORMAL", SqlScriptTests.Run(db, "SELECT INDEX_TYPE FROM USER_INDEXES WHERE INDEX_NAME = 'T_UP'"));
+                Assert.AreEqual("S_NN", SqlScriptTests.Run(db, "SELECT CONSTRAINT_NAME FROM USER_CONSTRAINTS WHERE SEARCH_CONDITION_VC LIKE '%NOT NULL'"));
+                db.Execute($"INSERT INTO T VALUES ({i + 2}, 'n')");
+            }
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    [TestMethod]
+    public void TemporaryTables_BelongToASession()
+    {
+        var name = $"Database={Guid.NewGuid():N};Dialect=ORACLE";
+        using var a = Open(Memory.Replace("Database=:memory:;Dialect=ORACLE", name));
+        using var b = Open(Memory.Replace("Database=:memory:;Dialect=ORACLE", name));
+        a.Execute("CREATE GLOBAL TEMPORARY TABLE G(A INT PRIMARY KEY) ON COMMIT PRESERVE ROWS");
+        a.Execute("CREATE GLOBAL TEMPORARY TABLE D(A INT)");
+        a.Execute("INSERT INTO G VALUES (1)");
+        b.Execute("INSERT INTO G VALUES (1)");
+        b.Execute("INSERT INTO G VALUES (2)");
+        Assert.AreEqual("1", SqlScriptTests.Run(a, "SELECT COUNT(*) FROM G"));
+        Assert.AreEqual("2", SqlScriptTests.Run(b, "SELECT COUNT(*) FROM G"));
+        using (var t = a.BeginTransaction())
+        {
+            using var c = a.CreateCommand();
+            c.Transaction = t;
+            c.CommandText = "INSERT INTO D VALUES (1)";
+            c.ExecuteNonQuery();
+            c.CommandText = "SELECT COUNT(*) FROM D";
+            Assert.AreEqual(1m, System.Convert.ToDecimal(c.ExecuteScalar()));
+            t.Commit();
+        }
+        Assert.AreEqual("0", SqlScriptTests.Run(a, "SELECT COUNT(*) FROM D"));
+        Assert.AreEqual(14452, Assert.ThrowsExactly<DnpDbException>(() => a.Execute("DROP TABLE G")).Number);
+        a.Execute("TRUNCATE TABLE G");
+        Assert.AreEqual("2", SqlScriptTests.Run(b, "SELECT COUNT(*) FROM G"));
+        a.Execute("CREATE PRIVATE TEMPORARY TABLE ORA$PTT_P(A INT) ON COMMIT PRESERVE DEFINITION");
+        Assert.AreEqual(942, Assert.ThrowsExactly<DnpDbException>(() => b.Execute("SELECT * FROM ORA$PTT_P")).Number);
+    }
+
+    [TestMethod]
+    public void LinesForSqlPlus_AreSkipped()
+    {
+        using var db = Open(Memory);
+        db.Execute("""
+            REM It's a script
+            SET DEFINE OFF
+            WHENEVER SQLERROR EXIT FAILURE
+            PROMPT Creating T; and more
+            CREATE TABLE T (
+              ID NUMBER,
+              COL NUMBER
+            )
+            /
+            column id -
+              format 999
+            INSERT INTO T VALUES (1, 2);
+            set role none;
+            COMMENT ON TABLE T IS 'x';
+            SHOW ERRORS
+            EXIT
+            """);
+        Assert.AreEqual("1 | 2", SqlScriptTests.Run(db, "SELECT ID,\nCOL FROM T"));
+    }
+}
+
+[TestClass]
+public class OracleThroughServerTests : OracleTests { protected override string Memory => SharedServer.Through("Database=:memory:;Dialect=ORACLE"); }

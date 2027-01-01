@@ -39,6 +39,8 @@ public static class DnpServiceCollectionExtensions
             .TryAdd<IMemberTranslatorProvider, DnpMemberTranslatorProvider>()
             .TryAdd<IQuerySqlGeneratorFactory, DnpQuerySqlGeneratorFactory>()
             .TryAdd<IRelationalSqlTranslatingExpressionVisitorFactory, DnpSqlTranslatingExpressionVisitorFactory>()
+            .TryAdd<ISingletonOptions, DnpSingletonOptions>(p => p.GetRequiredService<DnpSingletonOptions>())
+            .TryAddProviderSpecificServices(s => s.TryAddSingleton<DnpSingletonOptions, DnpSingletonOptions>())
             .TryAddCoreServices();
         return services;
     }

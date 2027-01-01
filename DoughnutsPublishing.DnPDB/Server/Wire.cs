@@ -6,7 +6,9 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 
 internal enum Request : byte
 {
-    Open, End, Begin, Commit, Rollback, Save, RollbackTo, Release, Execute, Fetch, Drop, Lock, Unlock, Exists, Create, Delete,
+    Open, End, Begin, Commit, Rollback, Save, RollbackTo, Release, Execute, Fetch, Drop, Lock, Unlock, Exists, Create, Delete, Fail,
+    /// <summary>The next result of a batch.</summary>
+    Next,
     /// <summary>Stops the request that has the same number. The only one that is sent while another one runs, and that has no answer.</summary>
     Cancel
 }
@@ -23,7 +25,7 @@ internal static class Wire
 {
     public const int DefaultPort = 9193;
     /// <summary>Changes whenever the messages do. Client and server must have the same.</summary>
-    public const ushort Version = 1;
+    public const ushort Version = 3;
     /// <summary>Starts every connection, so that anything else, such as a web browser, is turned away at once.</summary>
     public static ReadOnlySpan<byte> Hello => "DnPDB\0"u8;
     public const int HelloLength = 8;
@@ -47,7 +49,7 @@ internal static class Wire
         public void Cut(long length = 4) { _bytes.SetLength(length); _bytes.Position = length; }
 
         /// <summary>Replaces the first byte after the length.</summary>
-        public void First(bool value) => _bytes.GetBuffer()[4] = value ? (byte)1 : (byte)0;
+        public void First(byte value) => _bytes.GetBuffer()[4] = value;
 
         public ReadOnlyMemory<byte> Finish()
         {
@@ -98,6 +100,9 @@ internal static class Wire
         return n >= 0 && n <= limit ? n : throw new InvalidDataException("The message has no valid length.");
     }
 
+    public static void WriteDialect(BinaryWriter w, DnpDialect? d) => w.Write(d is { } id ? (byte)id : byte.MaxValue);
+    public static DnpDialect? ReadDialect(BinaryReader r) => r.ReadByte() is var b && b == byte.MaxValue ? null : (DnpDialect)b;
+
     public static void Write(this BinaryWriter w, Exception ex)
     {
         var (state, position) = ex switch
@@ -109,20 +114,31 @@ internal static class Wire
         w.Write(state);
         w.Write(ex.Message);
         w.Write(position);
+        w.Write((ex as DnpDbException)?.Number ?? 0);
+        w.Write(ex is not DnpDbException { EndsBatch: false });
+        w.Write((ex as DnpDbException)?.Detail ?? "");
+        w.Write((ex as DnpDbException)?.Hint ?? "");
+        var about = (ex as DnpDbException)?.About;
+        w.Write(about != null);
+        if (about != null) foreach (var s in new[] { about.Schema, about.Table, about.Column, about.Constraint }) w.Write(s ?? "");
         // So that the client can throw the same as without a server
         w.Write((byte)(ex switch { InvalidOperationException => 1, NotSupportedException => 2, ArgumentException => 3, _ => 0 }));
     }
 
     public static Exception ReadError(this BinaryReader r)
     {
-        var (state, message, position) = (r.ReadString(), r.ReadString(), r.ReadInt32());
+        var (state, message, position, number, ends) = (r.ReadString(), r.ReadString(), r.ReadInt32(), r.ReadInt32(), r.ReadBoolean());
+        var (detail, hint) = (r.ReadString(), r.ReadString());
+        var about = r.ReadBoolean() ? new ErrorObject(Text(), Text(), Text(), Text()) : null;
         return r.ReadByte() switch
         {
             1 => new InvalidOperationException(message),
             2 => new NotSupportedException(message),
             3 => new ArgumentException(message),
-            _ => new DnpDbException(state, message, position)
+            _ => DnpDbException.Remote(state, message, position, number, ends, detail.Length > 0 ? detail : null, hint.Length > 0 ? hint : null).For(about)
         };
+
+        string? Text() => r.ReadString() is { Length: > 0 } s ? s : null;
     }
 
     // ---- Password. It is never sent: each side proves to the other that it knows it.

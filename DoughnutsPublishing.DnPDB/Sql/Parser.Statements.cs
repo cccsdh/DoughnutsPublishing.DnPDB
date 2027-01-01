@@ -4,24 +4,35 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 
 internal sealed partial class Parser
 {
+    private string? TargetSchema() => Try("CURRENT_SCHEMA") ? null : Name();
+
     private Statement ParseStatement()
     {
         var t = Current;
-        if (IsSymbol("(") || StartsQuery()) return new QueryStatement(ParseQueryExpression());
+        if (_dialect.TSql && TSqlStatement() is { } other) return other;
+        if (_dialect.Postgres && PgStatement() is { } own) return own;
+        if (_dialect.MySql && MyStatement() is { } mine) return mine;
+        if (_dialect.Duck && DuckStatement() is { } duck) return duck;
+        if (_dialect.Oracle && OracleStatement() is { } theirs) return theirs;
+        if (_dialect.Firebird && FirebirdStatement() is { } fire) return fire;
+        if (IsSymbol("(") || StartsQuery()) return OfQuery(ParseQueryExpression());
         if (t.Kind != TokenKind.Word) throw Unexpected("a statement");
+        if (_dialect.Db2Syntax && Db2Statement() is { } special) return special;
         _i++;
         switch (t.Text)
         {
-            case "INSERT": _writes = true; return ParseInsert();
-            case "UPDATE": _writes = true; return ParseUpdate();
-            case "DELETE": _writes = true; return ParseDelete();
-            case "MERGE": _writes = true; return ParseMerge();
+            case "INSERT": _writes = true; return _dialect.TSql ? TSqlInsertOrCall() : ParseInsert();
+            case "UPDATE": _writes = true; return _dialect.TSql ? TSqlUpdate(null) : ParseUpdate();
+            case "DELETE": _writes = true; return _dialect.TSql ? TSqlDelete(null) : ParseDelete();
+            case "MERGE": _writes = true; return _dialect.TSql ? TSqlMerge(null) : ParseMerge();
             case "TRUNCATE":
                 _writes = true;
                 Expect("TABLE");
                 var target = QualifiedName("a table name");
                 var restart = Try("RESTART", "IDENTITY");
                 if (!restart) Try("CONTINUE", "IDENTITY");
+                if (_dialect.Db2Syntax) restart |= Db2TruncateOptions();
+                restart |= _dialect.TSql;
                 return new TruncateStatement(target, restart);
             case "CREATE": _writes = true; return ParseCreate();
             case "ALTER": _writes = true; return ParseAlter();
@@ -59,7 +70,8 @@ internal sealed partial class Parser
         {
             if (Try("ISOLATION", "LEVEL"))
             {
-                if (Try("READ", "COMMITTED")) level = IsolationLevel.ReadCommitted;
+                if (_dialect.TSql && Try("SNAPSHOT")) level = IsolationLevel.Snapshot;
+                else if (Try("READ", "COMMITTED")) level = IsolationLevel.ReadCommitted;
                 else if (Try("READ", "UNCOMMITTED")) level = IsolationLevel.ReadUncommitted;
                 else if (Try("REPEATABLE", "READ")) level = IsolationLevel.RepeatableRead;
                 else { Expect("SERIALIZABLE"); level = IsolationLevel.Serializable; }
@@ -73,8 +85,10 @@ internal sealed partial class Parser
 
     private SetStatement ParseSet()
     {
+        if (_dialect.Db2Syntax && IsAt(1, "SCHEMA")) Try("CURRENT");
         if (Try("SCHEMA"))
         {
+            if (_dialect.Db2Syntax) TrySymbol("=");
             if (Current.Kind == TokenKind.String) return new SetStatement("SCHEMA", _tokens[_i++].Text);
             return new SetStatement("SCHEMA", Name());
         }
@@ -103,9 +117,9 @@ internal sealed partial class Parser
         return new InsertStatement(table, columns, ParseQueryExpression(), overriding) { Pos = position };
     }
 
-    private string? Alias() => Try("AS") || IsName && !Is("SET") ? Name() : null;
+    private string? Alias() => Try("AS") || IsAlias && !Is("SET") ? Name() : null;
 
-    private List<Assignment> ParseAssignments() => Separated(() =>
+    private List<Assignment> ParseAssignments() => LikePg ? Separated(PgAssignment) : Separated(() =>
     {
         var position = Current.Start;
         if (IsSymbol("("))
@@ -114,11 +128,14 @@ internal sealed partial class Parser
             ExpectSymbol("=");
             return new Assignment(columns, ParseExpr(), position);
         }
+        if (_ps != null && Is("ROW") && IsSymbolAt(1, "=")) { _i += 2; return new Assignment(["\0ROW"], new PsSpreadExpr(ParsePrimary()) { Pos = position }, position); }
         var name = Name("a column name");
         // Some write the table's name in front
-        if (TrySymbol(".")) throw Err.Syntax("Only the column name stands left of =.", position);
-        ExpectSymbol("=");
-        return new Assignment([name], ParseExprOrDefault(), position);
+        string? table = null;
+        while (TrySymbol(".")) (table, name) = (name, _dialect.Db2Syntax || _dialect.TSql || _dialect.MySql || _dialect.Oracle || _dialect.Firebird ? Name("a column name") : throw Err.Syntax("Only the column name stands left of =.", position));
+        if (_dialect.TSql && Current is { Kind: TokenKind.Symbol, Text: "+=" or "-=" or "*=" or "/=" or "%=" or "&=" or "|=" or "^=" } op) { _i++; return new Assignment([name], ParseExpr(), position) { Op = op.Text[..1] }; }
+        if (!(_dialect.MySql && TrySymbol(":="))) ExpectSymbol("=");
+        return new Assignment([name], ParseExprOrDefault(), position) { Table = table };
     });
 
     private UpdateStatement ParseUpdate()
@@ -129,16 +146,20 @@ internal sealed partial class Parser
         Expect("SET");
         var set = ParseAssignments();
         if (Is("FROM")) throw Err.Syntax("ISO SQL has no UPDATE ... FROM. Use MERGE, or a subquery.", Current.Start);
-        return new UpdateStatement(table, alias, set, Try("WHERE") ? ParseExpr() : null) { Pos = position };
+        var where = Try("WHERE") ? ParseExpr() : null;
+        if (_dialect.Db2Syntax) Db2Isolation();
+        return new UpdateStatement(table, alias, set, where) { Pos = position };
     }
 
     private DeleteStatement ParseDelete()
     {
-        Expect("FROM");
+        if (!Try("FROM") && !((_dialect.Db2Syntax || _dialect.Oracle) && IsName)) throw Unexpected("FROM");
         var position = Current.Start;
         var table = QualifiedName("a table name");
         var alias = Alias();
-        return new DeleteStatement(table, alias, Try("WHERE") ? ParseExpr() : null) { Pos = position };
+        var where = Try("WHERE") ? ParseExpr() : null;
+        if (_dialect.Db2Syntax) Db2Isolation();
+        return new DeleteStatement(table, alias, where) { Pos = position };
     }
 
     private MergeStatement ParseMerge()
@@ -173,6 +194,7 @@ internal sealed partial class Parser
             clauses.Add(new MergeClause(false, condition, null, columns, values));
         }
         if (clauses.Count == 0) throw Unexpected("WHEN");
+        if (_dialect.Db2Syntax && Try("ELSE")) Expect("IGNORE");
         return new MergeStatement(table, alias, source, on, clauses) { Pos = position };
     }
 
@@ -222,13 +244,14 @@ internal sealed partial class Parser
             return new CreateViewStatement(view, names, query, sql, replace);
         }
         if (replace) throw Unexpected("VIEW");
-        if (Try("SCHEMA")) { var exists = IfNotExists(); return new CreateSchemaStatement(Name("a schema name"), exists); }
+        if (Try("SCHEMA")) { var exists = IfNotExists(); var schema = Name("a schema name"); if ((_dialect.Db2Syntax || _dialect.TSql) && Try("AUTHORIZATION")) Name(); return new CreateSchemaStatement(schema, exists); }
         if (Try("SEQUENCE"))
         {
             var exists = IfNotExists();
             return new CreateSequenceStatement(QualifiedName("a sequence name"), ParseSequenceOptions(false, []), exists);
         }
         var unique = Try("UNIQUE");
+        if (_dialect.TSql && !Try("CLUSTERED")) Try("NONCLUSTERED");
         if (Try("INDEX"))
         {
             Extension("CREATE INDEX", position);
@@ -245,8 +268,22 @@ internal sealed partial class Parser
                 return c;
             });
             ExpectSymbol(")");
+            if (_dialect.TSql)
+            {
+                var (filter, nulls) = TSqlFilter(columns);
+                TSqlStorage();
+                return new CreateIndexStatement(name.Name, table, columns, unique, exists) { ExcludeNulls = nulls, Filter = filter };
+            }
             if (Is("WHERE")) throw Err.Unsupported("An index with a filter", Current.Start);
-            return new CreateIndexStatement(name.Name, table, columns, unique, exists);
+            var excludeNulls = false;
+            if (_dialect.Db2Syntax)
+            {
+                Db2StorageOptions();
+                if (Try("EXCLUDE", "NULL")) { Expect("KEYS"); excludeNulls = columns.Count == 1 ? true : throw Err.Unsupported("EXCLUDE NULL KEYS with several columns", Previous.Start); }
+                else if (Try("INCLUDE", "NULL")) Expect("KEYS");
+                Db2StorageOptions();
+            }
+            return new CreateIndexStatement(name.Name, table, columns, unique, exists) { ExcludeNulls = excludeNulls };
         }
         if (unique) throw Unexpected("INDEX");
         if (Is("GLOBAL") || Is("LOCAL") || Is("TEMPORARY")) throw Err.Unsupported("A temporary table", Current.Start);
@@ -269,20 +306,32 @@ internal sealed partial class Parser
         if (IsSymbol("(") && Peek(2) is { Kind: TokenKind.Symbol, Text: "," or ")" }) names = NameList();
         else if (!Is("AS"))
         {
-            ExpectSymbol("(");
-            do
-            {
-                if (Current.Kind == TokenKind.Word && Current.Text is "CONSTRAINT" or "PRIMARY" or "UNIQUE" or "CHECK" or "FOREIGN") constraints.Add(ParseTableConstraint());
-                else columns.Add(ParseColumn());
-            } while (TrySymbol(","));
-            ExpectSymbol(")");
+            (columns, constraints) = TableElements();
+            if (_dialect.Db2Syntax) Db2StorageOptions();
+            if (_dialect.TSql) TSqlStorage();
             return new CreateTableStatement(name, columns, constraints, exists);
         }
         Expect("AS");
         var query = IsSymbol("(") ? ParenthesizedQuery() : ParseQueryExpression();
         var data = true;
         if (Try("WITH")) { data = !Try("NO"); Expect("DATA"); }
+        else if (_dialect.Db2Syntax && Try("DEFINITION", "ONLY")) data = false;
+        if (_dialect.Db2Syntax) Db2StorageOptions();
         return new CreateTableStatement(name, columns, constraints, exists) { As = query, AsColumns = names, WithData = data };
+    }
+
+    private (List<ColumnSpec>, List<ConstraintSpec>) TableElements()
+    {
+        var (columns, constraints) = (new List<ColumnSpec>(), new List<ConstraintSpec>());
+        ExpectSymbol("(");
+        do
+        {
+            if (_dialect.TSql && IsSymbol(")")) break;
+            if (StartsConstraint) constraints.Add(ParseTableConstraint());
+            else columns.Add(ParseColumn());
+        } while (TrySymbol(","));
+        ExpectSymbol(")");
+        return (columns, constraints);
     }
 
     private SourceExpr Source(Func<Expr> parse)
@@ -305,9 +354,19 @@ internal sealed partial class Parser
     private ColumnSpec ParseColumn()
     {
         var name = Name("a column name");
-        var column = new ColumnSpec(name, ParseType());
+        if (_dialect.Oracle && Current is { Kind: TokenKind.Word, Text: "VARCHAR2" or "VARCHAR" or "NVARCHAR2" or "RAW" } && !IsSymbolAt(1, "(")) throw Err.Make("42611", "missing left parenthesis", Current.Start).As(906);
+        var column = _dialect.TSql && Try("AS") ? TSqlComputed(name) : new ColumnSpec(name, _dialect.Oracle && (IsSymbol(",") || IsSymbol(")") || Current is { Kind: TokenKind.Word, Text: "GENERATED" or "AS" or "PRIMARY" or "UNIQUE" or "DEFAULT" or "NOT" or "NULL" or "CONSTRAINT" or "CHECK" or "REFERENCES" }) ? SqlType.Null : ParseType());
+        return ColumnOptions(column);
+    }
+
+    private ColumnSpec ColumnOptions(ColumnSpec column)
+    {
+        var name = column.Name;
         while (true)
         {
+            if (_dialect.Db2Syntax && Db2ColumnOption(column) is { } changed) { column = changed; continue; }
+            if (_dialect.TSql && TSqlColumnOption(column) is { } other) { column = other; continue; }
+            if (_dialect.Oracle && OracleColumnOption(column) is { } theirs) { column = theirs; continue; }
             if (Try("DEFAULT")) { column = column with { Default = Source(ParseAdditive) }; continue; }
             if (Try("GENERATED"))
             {
@@ -335,7 +394,8 @@ internal sealed partial class Parser
                 else if (Try("CHECK")) c = new CheckSpec(InParentheses());
                 else c = ParseReferences([name]);
                 c.Name = constraintName;
-                ConstraintTiming();
+                if (_dialect.Oracle) OracleTiming(c);
+                else ConstraintTiming();
                 column.Constraints.Add(c);
                 continue;
             }
@@ -345,7 +405,7 @@ internal sealed partial class Parser
 
     private bool NullsDistinct()
     {
-        if (!Try("NULLS")) return true;
+        if (!Try("NULLS")) return !_dialect.UniqueNulls;
         var distinct = !Try("NOT");
         Expect("DISTINCT");
         return distinct;
@@ -355,6 +415,8 @@ internal sealed partial class Parser
     {
         while (true)
         {
+            if (_dialect.TSql) TSqlStorage();
+            if (_dialect.Db2Syntax && (Try("ENABLE", "QUERY") || Try("DISABLE", "QUERY"))) { Expect("OPTIMIZATION"); continue; }
             if (Try("NOT", "DEFERRABLE") || Try("INITIALLY", "IMMEDIATE") || Try("ENFORCED")) continue;
             if (Is("DEFERRABLE") || Is("INITIALLY") || Is("NOT") && IsAt(1, "ENFORCED")) throw Err.Unsupported("A deferred or unenforced constraint", Current.Start);
             return;
@@ -363,11 +425,14 @@ internal sealed partial class Parser
 
     private ConstraintSpec ParseTableConstraint()
     {
+        if (_dialect.TSql && Try("INDEX")) return TSqlIndex(null);
         var name = Try("CONSTRAINT") ? Name("a constraint name") : null;
         ConstraintSpec c;
-        if (Try("PRIMARY")) { Expect("KEY"); c = new KeySpec(true, NameList(), true); }
-        else if (Try("UNIQUE")) { var distinct = NullsDistinct(); c = new KeySpec(false, NameList(), distinct); }
-        else if (Try("CHECK")) c = new CheckSpec(InParentheses());
+        if (_dialect.Postgres && Is("EXCLUDE")) throw Err.Unsupported("An exclusion constraint", Current.Start);
+        if (_dialect.Postgres && (Is("PRIMARY") || Is("UNIQUE"))) c = PgKey();
+        else if (Try("PRIMARY")) { Expect("KEY"); c = new KeySpec(true, KeyList(), true); }
+        else if (Try("UNIQUE")) { var distinct = NullsDistinct(); c = new KeySpec(false, KeyList(), distinct); }
+        else if (Try("CHECK")) { if (_dialect.TSql) TSqlStorage(); c = new CheckSpec(InParentheses()); }
         else
         {
             Expect("FOREIGN");
@@ -377,9 +442,13 @@ internal sealed partial class Parser
             c = ParseReferences(columns);
         }
         c.Name = name;
-        ConstraintTiming();
+        if (_dialect.Postgres) { if (Try("NO")) Expect("INHERIT"); PgTiming(c); }
+        else if (_dialect.Oracle) OracleTiming(c);
+        else ConstraintTiming();
         return c;
     }
+
+    private List<string> KeyList() => _dialect.TSql ? TSqlKeys() : NameList();
 
     private ForeignSpec ParseReferences(List<string> columns)
     {
@@ -410,7 +479,7 @@ internal sealed partial class Parser
 
     private SequenceOptions ParseSequenceOptions(bool identity, HashSet<string> given)
     {
-        var o = new SequenceOptions();
+        var o = _dialect.Db2Syntax ? new SequenceOptions { Type = SqlType.Integer } : new SequenceOptions { Full = _dialect.TSql };
         while (true)
         {
             var position = Current.Start;
@@ -419,9 +488,10 @@ internal sealed partial class Parser
             {
                 Expect("BY");
                 o = o with { Increment = Whole() };
-                if (o.Increment == 0) throw Err.Make("2200H", "The increment cannot be 0.", position);
+                if (o.Increment == 0) throw Err.Make("2200H", "The increment cannot be 0.", position) is var no && _dialect.Oracle ? no.As(4002) : no;
                 given.Add("INCREMENT");
             }
+            else if (_dialect.Oracle && OracleSequenceOption(identity, given, ref o)) { }
             else if (Try("MINVALUE")) { o = o with { Min = Whole() }; given.Add("MIN"); }
             else if (Try("MAXVALUE")) { o = o with { Max = Whole() }; given.Add("MAX"); }
             else if (Try("CYCLE")) { o = o with { Cycle = true }; given.Add("CYCLE"); }
@@ -432,7 +502,9 @@ internal sealed partial class Parser
             }
             else if (Try("RESTART")) o = o with { Restart = true, RestartWith = Try("WITH") ? Whole() : null };
             else if (!identity && Try("AS")) o = o with { Type = ParseType() };
-            else if (Try("CACHE")) { Extension("CACHE", position); Whole(); }
+            else if (_dialect.Db2Syntax && (Try("NO", "CACHE") || Try("NO", "ORDER") || Try("ORDER") || Try("NOCACHE") || Try("NOORDER"))) { }
+            else if (_dialect.TSql && Try("NO", "CACHE")) { }
+            else if (Try("CACHE")) { Extension("CACHE", position); if (!_dialect.TSql || Current.Kind == TokenKind.Number) Whole(); }
             else if (identity && TrySymbol(",")) { }
             else return o;
         }
@@ -444,7 +516,7 @@ internal sealed partial class Parser
         {
             var sequence = QualifiedName("a sequence name");
             if (Try("RENAME")) { Extension("RENAME", Previous.Start); Expect("TO"); return new RenameStatement("SEQUENCE", sequence, Name()); }
-            if (Try("SET", "SCHEMA")) return new MoveStatement("SEQUENCE", sequence, Name());
+            if (Try("SET", "SCHEMA")) return new MoveStatement("SEQUENCE", sequence, TargetSchema());
             var given = new HashSet<string>();
             return new AlterSequenceStatement(sequence, ParseSequenceOptions(false, given), given);
         }
@@ -460,8 +532,8 @@ internal sealed partial class Parser
         Expect("TABLE");
         var table = QualifiedName("a table name");
         if (Is("RENAME") && IsAt(1, "TO")) { Extension("RENAME", Current.Start); _i += 2; return new RenameStatement("TABLE", table, Name()); }
-        if (Try("SET", "SCHEMA")) { Extension("SET SCHEMA", Previous.Start); return new MoveStatement("TABLE", table, Name()); }
-        return new AlterTableStatement(table, Separated(ParseAlterAction));
+        if (Try("SET", "SCHEMA")) { Extension("SET SCHEMA", Previous.Start); return new MoveStatement("TABLE", table, TargetSchema()); }
+        return new AlterTableStatement(table, _dialect.Db2Syntax ? Db2AlterActions() : Separated(ParseAlterAction));
     }
 
     private AlterAction ParseAlterAction()
@@ -475,6 +547,11 @@ internal sealed partial class Parser
         }
         if (Try("DROP"))
         {
+            if (_dialect.Db2Syntax)
+            {
+                if (Try("PRIMARY", "KEY")) return new DropConstraint(null, false, false);
+                if (Try("FOREIGN", "KEY") || Try("UNIQUE") || Try("CHECK")) return new DropConstraint(Name(), false, false);
+            }
             if (Try("CONSTRAINT")) { var missing = IfExists(); return new DropConstraint(Name(), missing, Cascade()); }
             Try("COLUMN");
             var exists = IfExists();

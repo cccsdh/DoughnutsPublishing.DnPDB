@@ -31,12 +31,13 @@ internal sealed class XConst : X
     public readonly SqlValue Value;
     public XConst(SqlValue value, SqlType type) { Value = value; Type = type; }
     public override SqlValue Eval(Ctx c) => Value;
-    public override string ToString() => Value.Kind == Kind.String ? $"'{Value.AsString}'" : Value.Kind is Kind.Null or Kind.Boolean or Kind.Integer or Kind.Decimal ? Value.ToString() : $"{Type} '{Value}'";
+    public override string ToString() => Value.Kind == Kind.Array ? $"{Type}[{string.Join(", ", Value.AsArray.Select(v => new XConst(v, Type.Element ?? Type)))}]" : Value.Kind == Kind.String ? $"'{Value.AsString}'" : Value.Kind is Kind.Null or Kind.Boolean or Kind.Integer or Kind.Decimal ? Value.ToString() : $"{Type} '{Value}'";
 }
 
 internal sealed class XParam : X
 {
     private readonly int _index;
+    public int Index => _index;
     public XParam(int index, SqlType type) { _index = index; Type = type; }
     public override SqlValue Eval(Ctx c) => c.Params[_index];
     public override string ToString() => $"?{_index + 1}";
@@ -56,6 +57,7 @@ internal sealed class XArith : X
     private readonly BinOp _op;
     private readonly X _l, _r;
     private readonly SqlTypeCode _code;
+    private readonly bool _short;
 
     public XArith(BinOp op, X l, X r, SqlType type)
     {
@@ -64,6 +66,7 @@ internal sealed class XArith : X
         Volatile = l.Volatile || r.Volatile;
         HasSubquery = l.HasSubquery || r.HasSubquery;
         _code = type.Code;
+        _short = type.Variant == Variant.Number;
     }
 
     public override SqlValue Eval(Ctx c)
@@ -90,7 +93,8 @@ internal sealed class XArith : X
                 default:
                     decimal p = a.AsDecimal, q = b.AsDecimal;
                     if (_op == BinOp.Div && q == 0) throw Zero();
-                    return SqlValue.Dec(_op switch { BinOp.Add => p + q, BinOp.Sub => p - q, BinOp.Mul => p * q, _ => p / q });
+                    var n2 = _op switch { BinOp.Add => p + q, BinOp.Sub => p - q, BinOp.Mul => p * q, _ => p / q };
+                    return SqlValue.Dec(_short ? OracleText.Strip(n2) : n2);
             }
         }
         catch (OverflowException) { throw Err.Make("22003", $"The result of {a} {Symbol(_op)} {b} is out of range for {Type}."); }
@@ -268,6 +272,24 @@ internal sealed class XCase : X
     public override string ToString() => $"CASE {string.Join(' ', _branches.Select(b => $"WHEN {b.When} THEN {b.Then}"))}{(_else == null ? "" : $" ELSE {_else}")} END";
 }
 
+/// <summary>A string that compares as if the shorter of two had blanks at its end. Its text is that of the string, since the two are the same.</summary>
+internal sealed class XMarked : X
+{
+    private readonly X _e;
+    private readonly short _how;
+    /// <summary>With another collation in its type.</summary>
+    public XMarked(X e, short how, SqlType type) : this(e, how) => Type = type;
+    /// <summary>Whether COLLATE of MySQL made it, which counts more than what a column has.</summary>
+    public bool Explicit { get; init; }
+    public XMarked(X e, short how) => (_e, _how, Type, Slots, Volatile, HasSubquery) = (e, how, e.Type, e.Slots, e.Volatile, e.HasSubquery);
+    /// <summary>Whether COLLATE asked for another comparison than the dialect's.</summary>
+    public bool Exact => (_how & SqlValue.Exact) != 0;
+    public short Mark => _how;
+    public X Inner => _e;
+    public override SqlValue Eval(Ctx c) => _e.Eval(c).Marked(_how);
+    public override string ToString() => Exact ? $"{_e} COLLATE exact" : Type.Variant >= Variant.Unicode ? $"{_e} COLLATE {Type.Variant}" : Type.Variant != _e.Type.Variant || Explicit ? $"{_e} COLLATE {MySqlText.CollationName(Type)}" : _e.ToString();
+}
+
 /// <summary>CASE with an operand, which is evaluated once and compared with each WHEN; also COALESCE's way of stopping early.</summary>
 internal sealed class XCoalesce : X
 {
@@ -296,13 +318,14 @@ internal sealed class XLike : X
     public readonly X E, Pattern;
     private readonly X? _escape;
     private readonly bool _regex;
+    private readonly Dialect _dialect;
     private Compiled? _last;
 
     private sealed record Compiled(string Pattern, string? Escape, Func<string, bool> Test);
 
-    public XLike(X e, X pattern, X? escape, bool regex)
+    public XLike(X e, X pattern, X? escape, bool regex, Dialect dialect)
     {
-        (E, Pattern, _escape, _regex, Type) = (e, pattern, escape, regex, SqlType.Boolean);
+        (E, Pattern, _escape, _regex, _dialect, Type) = (e, pattern, escape, regex, dialect, SqlType.Boolean);
         var all = new[] { e, pattern }.Concat(escape == null ? [] : [escape]).ToList();
         Slots = Union(all);
         Volatile = all.Exists(x => x.Volatile);
@@ -314,8 +337,8 @@ internal sealed class XLike : X
     {
         get
         {
-            if (_regex || Pattern is not XConst { Value.Kind: Kind.String } p || _escape is not (null or XConst { Value.Kind: Kind.String })) return null;
-            var (text, any) = Pieces(p.Value.AsString, (_escape as XConst)?.Value.AsString);
+            if (_regex || _dialect.IgnoresCase || _dialect.MySql || Pattern is not XConst { Value.Kind: Kind.String } p || _escape is not (null or XConst { Value.Kind: Kind.String })) return null;
+            var (text, any) = Pieces(p.Value.AsString, (_escape as XConst)?.Value.AsString, _dialect.Postgres);
             var n = 0;
             while (n < text.Length && !any[n]) n++;
             return n == 0 ? null : text[..n];
@@ -336,29 +359,31 @@ internal sealed class XLike : X
             escape = e.AsString;
         }
         var last = _last;
-        if (last == null || last.Pattern != p.AsString || last.Escape != escape) _last = last = new Compiled(p.AsString, escape, _regex ? Regex(p.AsString, escape) : Like(p.AsString, escape));
+        if (last == null || last.Pattern != p.AsString || last.Escape != escape) _last = last = new Compiled(p.AsString, escape, _regex ? Regex(p.AsString, escape) : _dialect.IgnoresCase ? Classes(p.AsString, escape) : Like(p.AsString, escape));
         return SqlValue.Bool(last.Test(v.AsString));
     }
 
     private static Func<string, bool> Regex(string pattern, string? flags)
     {
+        var r = Expression(pattern, flags);
+        return s =>
+        {
+            try { return r.IsMatch(s); }
+            catch (RegexMatchTimeoutException) { throw Err.Make("2201B", "The regular expression takes too long."); }
+        };
+    }
+
+    public static Regex Expression(string pattern, string? flags)
+    {
         var options = RegexOptions.CultureInvariant;
         foreach (var f in flags ?? "")
             options |= f switch { 'i' => RegexOptions.IgnoreCase, 's' => RegexOptions.Singleline, 'm' => RegexOptions.Multiline, 'x' => RegexOptions.IgnorePatternWhitespace, _ => throw Err.Make("2201S", $"Unknown regular expression flag '{f}'.") };
-        try
-        {
-            var r = new Regex(pattern, options, TimeSpan.FromSeconds(5));
-            return s =>
-            {
-                try { return r.IsMatch(s); }
-                catch (RegexMatchTimeoutException) { throw Err.Make("2201B", "The regular expression takes too long."); }
-            };
-        }
+        try { return new Regex(pattern, options, TimeSpan.FromSeconds(5)); }
         catch (ArgumentException ex) { throw Err.Make("2201B", $"Invalid regular expression: {ex.Message}"); }
     }
 
     // The characters of the pattern, and which of them are % (true) or _ (true, kept as such in the text)
-    private static (string Text, bool[] Wild) Pieces(string pattern, string? escape)
+    private static (string Text, bool[] Wild) Pieces(string pattern, string? escape, bool any)
     {
         if (escape is { Length: not 1 }) throw Err.Make("22019", "The escape of LIKE must be one character.");
         var text = new System.Text.StringBuilder();
@@ -368,7 +393,7 @@ internal sealed class XLike : X
             var ch = pattern[i];
             if (escape != null && ch == escape[0])
             {
-                if (++i == pattern.Length || pattern[i] is not ('%' or '_') && pattern[i] != escape[0]) throw Err.Make("22025", "In LIKE, the escape character must stand before %, _ or itself.");
+                if (++i == pattern.Length || !any && pattern[i] is not ('%' or '_') && pattern[i] != escape[0]) throw Err.Make("22025", "In LIKE, the escape character must stand before %, _ or itself.");
                 text.Append(pattern[i]);
                 wild.Add(false);
             }
@@ -381,9 +406,75 @@ internal sealed class XLike : X
         return (text.ToString(), [.. wild]);
     }
 
-    private static Func<string, bool> Like(string pattern, string? escape)
+    // SQL Server's LIKE: without regard to case and to blanks at the end of the string, and with [a-z] and [^a-z]
+    private Func<string, bool> Classes(string pattern, string? escape)
     {
-        var (p, wild) = Pieces(pattern, escape);
+        if (escape is { Length: not 1 }) throw Err.Make("22019", "The escape of LIKE must be one character.");
+        var exact = E is XMarked { Exact: true } || Pattern is XMarked { Exact: true };
+        // The blanks at the end of an NVARCHAR count
+        var blank = E.Type.Variant == Variant.None && Pattern.Type.Variant == Variant.None;
+        // A pattern of only text and % needs no regular expression
+        if (escape == null && pattern.AsSpan().IndexOfAny('_', '[') < 0 && pattern.Trim('%') is { Length: > 0 } text && !text.Contains('%') && !text.EndsWith(' '))
+        {
+            var how = exact ? StringComparison.Ordinal : StringComparison.InvariantCultureIgnoreCase;
+            var (leading, trailing) = (pattern[0] == '%', pattern[^1] == '%');
+            if (leading && trailing) return s => s.Contains(text, how);
+            if (trailing) return s => s.StartsWith(text, how);
+            if (leading) return s => (blank ? s.TrimEnd(' ') : s).EndsWith(text, how);
+            return s => (blank ? s.TrimEnd(' ') : s).Equals(text, how);
+        }
+        var r = Pattern_(pattern, escape, blank, exact);
+        return s =>
+        {
+            try { return r?.IsMatch(s) ?? false; }
+            catch (RegexMatchTimeoutException) { throw Err.Make("2201B", "The pattern of LIKE takes too long."); }
+        };
+    }
+
+    /// <summary>Where a pattern of SQL Server is found, counted from 1.</summary>
+    public static int Position(string pattern, string s)
+    {
+        // What comes before the first % must be at the start
+        var free = pattern.StartsWith('%');
+        var m = Pattern_(pattern.TrimStart('%'), null, true, false, free ? "" : "^")?.Match(s);
+        return m is { Success: true } ? m.Index + 1 : 0;
+    }
+
+    private static Regex? Pattern_(string pattern, string? escape, bool blank, bool exact, string start = "^")
+    {
+        var regex = new System.Text.StringBuilder(start);
+        for (var i = 0; i < pattern.Length; i++)
+        {
+            var c = pattern[i];
+            if (escape != null && c == escape[0] && i + 1 < pattern.Length) regex.Append(Escaped(pattern[++i]));
+            else if (c == '%') regex.Append(".*");
+            else if (c == '_') regex.Append('.');
+            else if (c != '[') regex.Append(Escaped(c));
+            else
+            {
+                var close = pattern.IndexOf(']', i + 1);
+                // Without an end it matches nothing, and neither does an empty one
+                if (close <= i + 1) return null;
+                var not = pattern[i + 1] == '^' && close > i + 2;
+                var inside = pattern[(i + (not ? 2 : 1))..close];
+                regex.Append(not ? "[^" : "[");
+                for (var k = 0; k < inside.Length; k++)
+                {
+                    if (k > 0 && k + 1 < inside.Length && inside[k] == '-') regex.Append('-');
+                    else regex.Append($"\\u{(int)inside[k]:x4}");
+                }
+                regex.Append(']');
+                i = close;
+            }
+        }
+        return Expression(regex + (blank ? " *\\z" : "\\z"), exact ? "s" : "si");
+
+        static string Escaped(char c) => $"\\u{(int)c:x4}";
+    }
+
+    private Func<string, bool> Like(string pattern, string? escape)
+    {
+        var (p, wild) = Pieces(pattern, escape, _dialect.Postgres);
         var count = wild.Count(w => w);
         if (count == 0) return s => s == p;
         bool leading = wild[0] && p[0] == '%', trailing = wild[^1] && p[^1] == '%';
@@ -483,11 +574,13 @@ internal sealed class ValueSet
     }
 }
 
-internal enum SubqueryUse : byte { Scalar, Exists, In, Any, All }
+internal enum SubqueryUse : byte { Scalar, Exists, In, Any, All, Rows }
 
 /// <summary>A subquery inside an expression. When it looks at nothing outside, its answer is kept.</summary>
 internal sealed class XSubquery : X
 {
+    /// <summary>The name of the only column of a query that stands for a value.</summary>
+    public string? Called { get; init; }
     private readonly SubqueryUse _use;
     public readonly Op Plan;
     private readonly int _slot, _cache;
@@ -514,6 +607,11 @@ internal sealed class XSubquery : X
                 var v = Scalar(c);
                 if (_keep) c.Cache[_cache] = v;
                 return v;
+            case SubqueryUse.Rows:
+                if (_keep && c.Cache[_cache] is SqlValue made) return made;
+                var array = SqlValue.Array([.. Materialize(c).Select(r => r[0])]);
+                if (_keep) c.Cache[_cache] = array;
+                return array;
             case SubqueryUse.Exists:
                 if (_keep && c.Cache[_cache] is bool b) return SqlValue.Bool(b);
                 var any = false;
@@ -564,7 +662,7 @@ internal sealed class XSubquery : X
         var v = SqlValue.Null;
         foreach (var _ in Plan.Run(c))
         {
-            if (found) throw Err.Make("21000", "A subquery used as a value returned more than one row.");
+            if (found) throw Err.Make("21000", c.Session.Dialect.Duck ? "Invalid Input Error: More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row." : "A subquery used as a value returned more than one row.");
             found = true;
             v = c.Rows[_slot]![0];
         }

@@ -18,7 +18,7 @@ public sealed class DnpDbConnectionStringBuilder : DbConnectionStringBuilder
     {
         ["Database"] = "Database", ["Initial Catalog"] = "Database", ["File"] = "File", ["Data Source"] = "File", ["DataSource"] = "File", ["Filename"] = "File",
         ["Keep Alive"] = "Keep Alive", ["KeepAlive"] = "Keep Alive", ["Lock Timeout"] = "Lock Timeout", ["LockTimeout"] = "Lock Timeout",
-        ["Command Timeout"] = "Command Timeout", ["CommandTimeout"] = "Command Timeout", ["Strict"] = "Strict", ["Create"] = "Create", ["Sync"] = "Sync",
+        ["Command Timeout"] = "Command Timeout", ["CommandTimeout"] = "Command Timeout", ["Strict"] = "Strict", ["Dialect"] = "Dialect", ["Create"] = "Create", ["Sync"] = "Sync",
         ["Close Delay"] = "Close Delay", ["CloseDelay"] = "Close Delay",
         ["Server"] = "Server", ["Host"] = "Server", ["Port"] = "Port", ["Password"] = "Password", ["Pwd"] = "Password",
         ["Connect Timeout"] = "Connect Timeout", ["ConnectTimeout"] = "Connect Timeout", ["Connection Timeout"] = "Connect Timeout"
@@ -38,6 +38,7 @@ public sealed class DnpDbConnectionStringBuilder : DbConnectionStringBuilder
         {
             var name = Name(keyword);
             if (value is string s) Check(name, s);
+            if (value is DnpDialect d) value = Engine.Dialect.Of(d).Name;
             base[name] = value is bool b ? (b ? "true" : "false") : value;
         }
     }
@@ -47,6 +48,7 @@ public sealed class DnpDbConnectionStringBuilder : DbConnectionStringBuilder
     {
         if (name is "Keep Alive" or "Strict" or "Create" or "Sync") ToBool(name, value);
         if (name is "Lock Timeout" or "Command Timeout" or "Close Delay" or "Connect Timeout") ToInt(name, value);
+        if (name == "Dialect") ToDialect(value);
         if (name == "Port" && ToInt(name, value) is < 1 or > 65535) throw new ArgumentException("Port is a number from 1 to 65535.");
     }
 
@@ -56,6 +58,8 @@ public sealed class DnpDbConnectionStringBuilder : DbConnectionStringBuilder
         "false" or "no" or "0" => false,
         _ => throw new ArgumentException($"{name} is true or false, not '{s}'.")
     };
+
+    private static DnpDialect ToDialect(string s) => Engine.Dialect.Find(s)?.Id ?? throw new ArgumentException($"Dialect is one of {Engine.Dialect.Known}, not '{s}'.");
 
     private static int ToInt(string name, string s) =>
         int.TryParse(s, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) && n >= -1 ? n : throw new ArgumentException($"{name} is a number of seconds, not '{s}'.");
@@ -76,6 +80,11 @@ public sealed class DnpDbConnectionStringBuilder : DbConnectionStringBuilder
     public int CommandTimeout { get => Number("Command Timeout", 30); set => this["Command Timeout"] = value; }
     /// <summary>Whether to reject everything that is not in the ISO standard. Default false.</summary>
     public bool Strict { get => Flag("Strict", false); set => this["Strict"] = value; }
+    /// <summary>
+    /// Whose SQL the database understands besides ISO SQL. It is set by the connection that creates the database, which keeps it. Others
+    /// can leave it out; naming another one is an error. Without it, a new database is <see cref="DnpDialect.Iso"/>.
+    /// </summary>
+    public DnpDialect? Dialect { get => Text("Dialect") is { } s ? ToDialect(s) : null; set { if (value is { } d) this["Dialect"] = d; else Remove("Dialect"); } }
     /// <summary>Whether opening may create a file. Default true.</summary>
     public bool Create { get => Flag("Create", true); set => this["Create"] = value; }
     /// <summary>Whether each commit waits for the disk, so that it also survives a power failure. Default false, which survives the end of the process.</summary>
@@ -97,6 +106,7 @@ public sealed class DnpDbConnectionStringBuilder : DbConnectionStringBuilder
     {
         if (Server != null && File != null) throw new ArgumentException("With Server, a database has a name rather than a path: Database=name. The server decides where its files are.");
         if (Server == null && (ContainsKey("Port") || ContainsKey("Password"))) throw new ArgumentException("Port and Password belong to a Server, and the connection string has none.");
+        if (Strict && Dialect is not (null or DnpDialect.Iso)) throw new ArgumentException("Strict allows only ISO SQL, so it does not go together with another Dialect.");
         return this;
     }
 

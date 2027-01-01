@@ -114,7 +114,7 @@ internal sealed class Scan : Op
 
     public override IEnumerable<bool> Run(Ctx c)
     {
-        var data = c.Root.Table(Table.Id);
+        var data = c.Seen.Table(Table.Id);
         if (_index >= 0)
         {
             var k = _reverse ? data.Indexes[_index]!.Last() : data.Indexes[_index]!.First();
@@ -189,7 +189,7 @@ internal sealed class Seek : Op
 
     private IEnumerable<bool> ById(Ctx c, SqlValue[] prefix, SqlValue low, SqlValue high)
     {
-        var rows = c.Root.Table(_table.Id).Rows;
+        var rows = c.Seen.Table(_table.Id).Rows;
         if (prefix.Length == 1)
         {
             if (Whole(prefix[0], out var id) && rows.TryGet(id, out var row))
@@ -242,7 +242,7 @@ internal sealed class Seek : Op
 
     private IEnumerable<bool> ByIndex(Ctx c, SqlValue[] prefix, SqlValue low, SqlValue high)
     {
-        var data = c.Root.Table(_table.Id);
+        var data = c.Seen.Table(_table.Id);
         var n = prefix.Length;
         var ranged = _low != null || _high != null;
         // NULL sorts first and is in no range
@@ -308,6 +308,7 @@ internal sealed class Computed : Op
 
 internal sealed class ValuesOp : Op
 {
+    public int Count => _rows.Length;
     private readonly int _slot;
     private readonly X[][] _rows;
 
@@ -551,6 +552,8 @@ internal sealed class Project : Op
     private readonly X[] _items;
     private readonly int _slot;
 
+    public Op Child => _child;
+
     public Project(Op child, X[] items, int slot)
     {
         (_child, _items, _slot) = (child, items, slot);
@@ -689,14 +692,18 @@ internal sealed record Limit(X? Offset, X? Fetch, bool Percent, bool Ties)
     {
         if (x == null) return normal;
         var v = x.Eval(c);
+        if (v.IsNull && (c.Session.Dialect.Postgres || c.Session.Dialect.Duck)) return normal;
         if (v.IsNull) throw Err.Make("22004", $"The number of rows for {what} cannot be NULL.");
+        // LIMIT 18446744073709551615 is how MySQL says that there is no limit
+        if (v.Kind == Kind.Decimal && c.Session.Dialect.MySql && v.AsDecimal > long.MaxValue) return long.MaxValue;
         var n = Convert.Cast(v, SqlType.BigInt).Bits;
-        return n >= 0 ? n : throw Err.Make(state, $"The number of rows for {what} cannot be negative.");
+        return n >= 0 ? n : throw Err.Make(state, c.Session.Dialect.Duck ? "Binder Error: LIMIT/OFFSET cannot be negative" : $"The number of rows for {what} cannot be negative.");
     }
 
     public long OfPercent(Ctx c, int rows)
     {
         var p = Fetch!.Eval(c);
+        if (c.Session.Dialect.Duck) return p.IsNull ? rows : p.AsDouble is >= 0 and <= 100 ? (long)(p.AsDouble * rows / 100) : throw Err.Make("2201W", "Out of Range Error: Limit percent out of range, should be between 0% and 100%");
         if (p.IsNull || p.AsDecimal < 0) throw Err.Make("2201W", "The percentage for FETCH cannot be NULL or negative.");
         return (long)Math.Ceiling(p.AsDecimal * rows / 100);
     }
@@ -890,4 +897,95 @@ internal sealed class Recursive : Op
     }
 
     protected override string Label => $"Recursive #{_slot}";
+}
+
+/// <summary>A function that gives rows, computed anew for each row on its left.</summary>
+internal sealed class Generator : Op
+{
+    private readonly int _slot;
+    private readonly string _name;
+    private readonly X[] _args;
+    private readonly RowsOf _rows;
+
+    public Generator(int slot, string name, X[] args, RowsOf rows, bool changes = false)
+    {
+        if (changes) ChangesData();
+        (_slot, _name, _args, _rows) = (slot, name, args, rows);
+        Out = [slot];
+        Fills(slot);
+        Reads(args);
+        Estimate = 10;
+    }
+
+    public override IEnumerable<bool> Run(Ctx c)
+    {
+        foreach (var row in _rows(c, Values(c, _args)))
+        {
+            c.Tick();
+            c.Rows[_slot] = row;
+            yield return true;
+        }
+    }
+
+    protected override string Label => $"{_name}({List(_args)}) #{_slot}";
+}
+
+/// <summary>Turns columns into rows, without those that are NULL.</summary>
+internal sealed class Unpivot : Op
+{
+    private readonly Op _child;
+    private readonly X[] _rest, _values;
+    private readonly SqlValue[] _names;
+    private readonly int _slot;
+
+    public Unpivot(Op child, X[] rest, X[] values, SqlValue[] names, int slot)
+    {
+        (_child, _rest, _values, _names, _slot) = (child, rest, values, names, slot);
+        Out = [slot];
+        Has(child);
+        Fills(slot);
+        Reads([.. rest, .. values]);
+        Estimate = child.Estimate * values.Length;
+    }
+
+    public override IEnumerable<bool> Run(Ctx c)
+    {
+        foreach (var _ in _child.Run(c))
+            for (var i = 0; i < _values.Length; i++)
+            {
+                var v = _values[i].Eval(c);
+                if (v.IsNull) continue;
+                c.Rows[_slot] = [.. Values(c, _rest), v, _names[i]];
+                yield return true;
+            }
+    }
+
+    protected override string Label => $"Unpivot {List(_values)} #{_slot}";
+}
+
+/// <summary>All rows as one text; none when there are no rows.</summary>
+internal sealed class RowsAsText : Op
+{
+    private readonly Op _child;
+    private readonly int _from, _slot;
+    private readonly Func<List<SqlValue[]>, SqlValue> _write;
+
+    public RowsAsText(Op child, int from, int slot, Func<List<SqlValue[]>, SqlValue> write)
+    {
+        (_child, _from, _slot, _write) = (child, from, slot, write);
+        Out = [slot];
+        Has(child);
+        Fills(slot);
+    }
+
+    public override IEnumerable<bool> Run(Ctx c)
+    {
+        var rows = new List<SqlValue[]>();
+        foreach (var _ in _child.Run(c)) rows.Add(c.Rows[_from]!);
+        if (rows.Count == 0) yield break;
+        c.Rows[_slot] = [_write(rows)];
+        yield return true;
+    }
+
+    protected override string Label => $"All rows as text #{_slot}";
 }

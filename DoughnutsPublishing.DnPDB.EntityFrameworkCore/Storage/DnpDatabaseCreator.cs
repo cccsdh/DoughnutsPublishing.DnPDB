@@ -17,8 +17,8 @@ public sealed class DnpDatabaseCreator(RelationalDatabaseCreatorDependencies dep
         try
         {
             using var command = Connection.CreateCommand();
-            command.CommandText = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA <> 'INFORMATION_SCHEMA'";
-            return (long)command.ExecuteScalar()! > 0;
+            command.CommandText = Connection.Dialect == DnpDialect.Firebird ? "SELECT COUNT(*) FROM RDB$RELATIONS WHERE RDB$SYSTEM_FLAG = 0" : "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE UPPER(TABLE_SCHEMA) NOT IN ('INFORMATION_SCHEMA', 'PG_CATALOG')";
+            return Convert.ToInt64(command.ExecuteScalar()) > 0;
         }
         finally { Dependencies.Connection.Close(); }
     }

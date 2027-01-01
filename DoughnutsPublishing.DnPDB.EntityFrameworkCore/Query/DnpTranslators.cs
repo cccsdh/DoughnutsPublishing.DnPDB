@@ -325,7 +325,7 @@ internal sealed class DnpMemberTranslator(ISqlExpressionFactory sql) : IMemberTr
             return member.Name switch
             {
                 nameof(DateTime.UtcNow) => sql.Fragment(type == typeof(DateTime) ? "CAST(CURRENT_TIMESTAMP(7) AT TIME ZONE INTERVAL '0:00' HOUR TO MINUTE AS TIMESTAMP(7))" : "(CURRENT_TIMESTAMP(7) AT TIME ZONE INTERVAL '0:00' HOUR TO MINUTE)", returnType),
-                nameof(DateTime.Now) => sql.Fragment(type == typeof(DateTime) ? "LOCALTIMESTAMP(7)" : "CURRENT_TIMESTAMP(7)", returnType),
+                nameof(DateTime.Now) => sql.Fragment(type == typeof(DateTime) ? "LOCALTIMESTAMP(7)" : "(CURRENT_TIMESTAMP(7) AT LOCAL)", returnType),
                 nameof(DateTime.Today) => sql.Fragment("CAST(CURRENT_DATE AS TIMESTAMP(7))", returnType),
                 _ => null
             };

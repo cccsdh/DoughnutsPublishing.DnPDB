@@ -22,6 +22,11 @@ public sealed class DnpServerOptions
     public string? Directory { get; set; }
     /// <summary>Whether each commit to a file waits for the disk. Default false.</summary>
     public bool Sync { get; set; }
+    /// <summary>
+    /// Whether clients may read and write files of this computer, with COPY, read_csv and the like of the DuckDB dialect. Default false,
+    /// because they could then use any file that this process can.
+    /// </summary>
+    public bool AllowFiles { get; set; }
 }
 
 /// <summary>Lets other processes use databases of this one, with <c>Server=localhost;Database=name</c> in their connection string.</summary>
@@ -45,7 +50,7 @@ public sealed class DnpServer : IDisposable
         _password = options.Password ?? "";
         if (!IPAddress.IsLoopback(options.Address) && _password.Length == 0)
             throw new ArgumentException($"A server that listens on {options.Address} can be reached from other computers, so it needs a password.");
-        _options = new DnpServerOptions { Port = options.Port, Address = options.Address, Sync = options.Sync };
+        _options = new DnpServerOptions { Port = options.Port, Address = options.Address, Sync = options.Sync, AllowFiles = options.AllowFiles };
         if (options.Directory is { } directory) System.IO.Directory.CreateDirectory(_directory = Path.GetFullPath(directory));
         if (_password.Length > 0) _key = Wire.KeyOf(_password, _salt);
         _listener = new TcpListener(options.Address, options.Port);
@@ -121,20 +126,20 @@ public sealed class DnpServer : IDisposable
 
     // ---- Databases
 
-    private DnpDbConnectionStringBuilder Settings(string database, bool create)
+    private DnpDbConnectionStringBuilder Settings(string database, bool create, DnpDialect? dialect = null)
     {
-        if (_directory == null) return new DnpDbConnectionStringBuilder { Database = database };
+        if (_directory == null) return new DnpDbConnectionStringBuilder { Database = database, Dialect = dialect };
         // A name must not lead out of the directory, or to a device
         var stem = database.Split('.')[0].TrimEnd().ToUpperInvariant();
         if (database.Length is 0 or > 100 || !database.All(c => char.IsLetterOrDigit(c) || c is '_' or '-' or '.' or ' ') || database[0] is '.' or ' ' || database[^1] is '.' or ' '
             || stem is "CON" or "PRN" or "AUX" or "NUL" || stem.Length == 4 && (stem.StartsWith("COM") || stem.StartsWith("LPT")) && !char.IsAsciiLetter(stem[3]))
             throw new DnpDbException("08004", $"'{database}' cannot be the name of a database on this server. Use letters, digits, '_', '-', '.' and spaces.");
-        return new DnpDbConnectionStringBuilder { File = Path.Combine(_directory, database + ".db"), Create = create, Sync = _options.Sync, CloseDelay = 0 };
+        return new DnpDbConnectionStringBuilder { File = Path.Combine(_directory, database + ".db"), Create = create, Sync = _options.Sync, CloseDelay = 0, Dialect = dialect };
     }
 
-    private Registry.Entry? Acquire(string database, bool create)
+    private Registry.Entry? Acquire(string database, bool create, DnpDialect? dialect)
     {
-        var s = Private(database) ? new DnpDbConnectionStringBuilder() : Settings(database, create);
+        var s = Private(database) ? new DnpDbConnectionStringBuilder() : Settings(database, create, dialect);
         var entry = Registry.Acquire(s);
         if (entry == null) return null;
         Hold(database, s);
@@ -150,12 +155,12 @@ public sealed class DnpServer : IDisposable
 
     private bool Exists(string database) => Private(database) || Registry.Exists(Settings(database, false));
 
-    private bool Create(string database)
+    private bool Create(string database, DnpDialect? dialect)
     {
         if (Private(database)) return false;
         var s = Settings(database, true);
         var isNew = !Registry.Exists(s);
-        Registry.Release(Acquire(database, true)!);
+        Registry.Release(Acquire(database, true, dialect)!);
         return isNew;
     }
 
@@ -177,6 +182,8 @@ public sealed class DnpServer : IDisposable
         private Session? _session;
         private Registry.Entry? _entry;
         private readonly Dictionary<int, StatementResult> _cursors = [];
+        // What follows in batches that gave a result already
+        private readonly Dictionary<int, StatementResult> _following = [];
         private int _nextCursor;
 
         // A portion of rows ends with whichever comes first
@@ -290,7 +297,7 @@ public sealed class DnpServer : IDisposable
             }
             // Known only now
             m.Writer.Flush();
-            m.First(_session?.InTransaction == true);
+            m.First((byte)((_session?.InTransaction == true ? 1 : 0) | (int)(_session?.Dialect.Modes ?? 0) << 1));
             _stream.Write(m.Finish().Span);
         }
 
@@ -304,9 +311,15 @@ public sealed class DnpServer : IDisposable
                 case Request.Open:
                 {
                     var (name, lockTimeout, strict, create) = (r.ReadString(), r.ReadInt32(), r.ReadBoolean(), r.ReadBoolean());
+                    var dialect = Wire.ReadDialect(r);
                     End();
-                    _entry = server.Acquire(name, create);
-                    _session = new Session(_entry?.Database ?? Registry.NewPrivate(), lockTimeout, strict);
+                    _entry = server.Acquire(name, create, dialect);
+                    _session = new Session(_entry?.Database ?? Registry.NewPrivate(dialect), lockTimeout, strict) { FilesAllowed = server._options.AllowFiles };
+                    if (strict && _session.Dialect != Dialect.Iso) { var other = _session.Dialect; End(); throw Err.Make("08004", $"The database {name} has the dialect {other.Name}, and Strict=true allows only ISO SQL."); }
+                    try { _session.Connected(); }
+                    catch { End(); throw; }
+                    // The client reads the SQL too
+                    w.Write((byte)_session.Dialect.Id);
                     break;
                 }
                 case Request.End: End(); break;
@@ -316,12 +329,14 @@ public sealed class DnpServer : IDisposable
                 case Request.Save: Session.Save(r.ReadString()); break;
                 case Request.RollbackTo: Session.RollbackTo(r.ReadString()); break;
                 case Request.Release: Session.ReleaseSavepoint(r.ReadString()); break;
+                case Request.Fail: Session.Fail(); break;
                 case Request.Lock: Session.Lock(r.ReadString(), cancel); break;
                 case Request.Unlock: Session.Unlock(r.ReadString()); break;
                 case Request.Exists: w.Write(server.Exists(r.ReadString())); break;
-                case Request.Create: w.Write(server.Create(r.ReadString())); break;
+                case Request.Create: w.Write(server.Create(r.ReadString(), Wire.ReadDialect(r))); break;
                 case Request.Delete: w.Write(server.Delete(r.ReadString())); break;
                 case Request.Execute: Execute(r, m, cancel); break;
+                case Request.Next: Write(_following.Remove(r.ReadInt32(), out var following) ? following : throw Err.Make("24000", "The results are not available any more."), m); break;
                 case Request.Drop: if (_cursors.Remove(r.ReadInt32(), out var dropped)) dropped.Dispose(); break;
                 case Request.Fetch:
                 {
@@ -341,7 +356,9 @@ public sealed class DnpServer : IDisposable
 
         private void Execute(BinaryReader r, Wire.Message m, CancellationToken cancel)
         {
-            var script = Database.ScriptFor(r.ReadString(), Session.Strict);
+            var text = r.ReadString();
+            // As the client read it, since a statement of the same text can have changed that
+            var script = Database.ScriptFor(text, Session.Strict, Session.Dialect.With((LexModes)r.ReadByte()));
             var index = r.ReadInt32();
             var deadline = Deadline(r.ReadInt32());
             var types = new SqlType[r.Read7BitEncodedInt()];
@@ -349,8 +366,27 @@ public sealed class DnpServer : IDisposable
             var values = Store.ReadRow(r);
             var result = Session.Execute(script, index, values, types, deadline, cancel);
 
+            Write(result, m);
+        }
+
+        private void Write(StatementResult result, Wire.Message m)
+        {
             var w = m.Writer;
             w.Write(result.Affected);
+            w.Write7BitEncodedInt(result.Messages.Length);
+            foreach (var s in result.Messages) w.Write(s);
+            w.Write7BitEncodedInt(result.Outputs.Length);
+            foreach (var (slot, value, type) in result.Outputs)
+            {
+                w.Write7BitEncodedInt(slot);
+                Store.WriteType(w, type);
+                Store.WriteRow(w, [value]);
+            }
+            w.Write(result.Failure != null);
+            if (result.Failure != null) w.Write(result.Failure);
+            var next = result.More?.Invoke();
+            if (next != null) _following[++_nextCursor] = next;
+            w.Write(next == null ? 0 : _nextCursor);
             w.Write(result.Cols != null);
             if (result.Cols == null) return;
             var cursor = ++_nextCursor;
@@ -396,6 +432,7 @@ public sealed class DnpServer : IDisposable
         {
             foreach (var c in _cursors.Values) c.Dispose();
             _cursors.Clear();
+            _following.Clear();
             _session?.Dispose();
             _session = null;
             if (_entry != null) Registry.Release(_entry);

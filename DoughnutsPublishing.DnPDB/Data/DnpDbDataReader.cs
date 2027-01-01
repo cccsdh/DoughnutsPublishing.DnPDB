@@ -20,8 +20,10 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
     private readonly CancellationToken _outer;
     private int _next;
     private StatementResult? _result;
+    // What follows in the same batch
+    private Func<StatementResult?>? _more;
     private SqlValue[]? _row, _ahead;
-    private bool _peeked, _hasRows, _closed, _failed;
+    private bool _peeked, _hasRows, _closed, _failed, _took;
     private int _affected = -1;
 
     internal DnpDbDataReader(DnpDbCommand command, DnpDbConnection connection, Script script, SqlValue[] values, SqlType[] types, CommandBehavior behavior, int timeout,
@@ -39,29 +41,37 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
     internal bool Advance()
     {
         Leave();
-        while (_next < _script.Statements.Count)
-            if (Run(_next++)) return true;
-        return false;
+        while (true)
+        {
+            if (_more != null ? Run(-1) : _next < _script.Statements.Count && Run(_next++)) return true;
+            if (_more == null && _next >= _script.Statements.Count) return false;
+        }
     }
 
     internal async Task<bool> AdvanceAsync()
     {
         Leave();
-        while (_next < _script.Statements.Count)
+        while (true)
         {
+            if (_more != null) { if (Run(-1)) return true; continue; }
+            if (_next >= _script.Statements.Count) return false;
             var index = _next++;
             try { await _connection.Require().PrepareAsync(_script, index, _values, _types, Deadline, _source.Token).ConfigureAwait(false); }
             catch (Exception ex) { throw Failed(ex); }
             if (Run(index)) return true;
         }
-        return false;
     }
 
+    // A statement, or for -1 the next result of the last one
     private bool Run(int index)
     {
         try
         {
-            var result = _connection.Require().Execute(_script, index, _values, _types, Deadline, _source.Token);
+            var result = index < 0 ? _more!()! : _connection.Require().Execute(_script, index, _values, _types, Deadline, _source.Token);
+            _more = result.More;
+            foreach (var m in result.Messages) _connection.Tell(m);
+            foreach (var (slot, value, type) in result.Outputs) _command.Take(_script, slot, value, type);
+            if (result.Failure != null) throw result.Failure;
             if (result.Affected >= 0) _affected = Math.Max(_affected, 0) + result.Affected;
             if (result.Cols == null) return false;
             _result = result;
@@ -69,6 +79,7 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
             if (!_behavior.HasFlag(CommandBehavior.SchemaOnly)) _ahead = result.Next();
             _peeked = true;
             _hasRows = _ahead != null;
+            if (_ahead != null && !_took && (_script.Dialect.Postgres || _script.Dialect.Firebird)) { _command.Take(_ahead, result.Cols); _took = true; }
             return true;
         }
         catch (Exception ex) { throw Failed(ex); }
@@ -76,10 +87,26 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
 
     private Exception Failed(Exception ex)
     {
+        if (!_failed) Finish(ex);
         _failed = true;
         Close();
         if (ex is DnpDbException { SqlState: "57014" } or OperationCanceledException && _outer.IsCancellationRequested) return new OperationCanceledException(ex.Message, ex, _outer);
         return ex is DnpDbException e ? e.Locate(_command.CommandText) : ex;
+    }
+
+    // After most errors SQL Server goes on with the next statement
+    private void Finish(Exception ex)
+    {
+        _failed = true;
+        while (ex is DnpDbException { EndsBatch: false } && _script.Dialect.TSql && _next < _script.Statements.Count && _connection.Session is { Broken: false } session && !_source.IsCancellationRequested)
+        {
+            try
+            {
+                using var r = session.Execute(_script, _next++, _values, _types, Deadline, _source.Token);
+                if (r.Cols != null) while (r.Next() != null) { }
+            }
+            catch (Exception next) { ex = next; }
+        }
     }
 
     private void Leave()
@@ -135,8 +162,9 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
     private Col At(int ordinal) => (uint)ordinal < (uint)Cols.Length ? Cols[ordinal] : throw new IndexOutOfRangeException($"There is no column {ordinal}.");
 
     public override string GetName(int ordinal) => At(ordinal).Name;
-    public override string GetDataTypeName(int ordinal) => At(ordinal).Type.ToString();
-    public override Type GetFieldType(int ordinal) => Clr.TypeOf(At(ordinal).Type);
+    public override string GetDataTypeName(int ordinal) => NameOf(At(ordinal).Type);
+    private string NameOf(SqlType t) => _script.Dialect.MySql ? MySqlText.NameOf(t) : _script.Dialect.Oracle ? OracleText.NameOf(t) : _script.Dialect.Duck ? DuckDbText.NameOf(t) : _script.Dialect.Firebird ? FirebirdText.NameOf(t) : t.ToString();
+    public override Type GetFieldType(int ordinal) => _script.Dialect.Duck ? Clr.TypeOfDuck(At(ordinal).Type) : _script.Dialect.Firebird ? Clr.TypeOfFb(At(ordinal).Type) : Clr.TypeOf(At(ordinal).Type);
 
     public override int GetOrdinal(string name)
     {
@@ -163,7 +191,7 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
     }
 
     public override bool IsDBNull(int ordinal) => Value(ordinal).IsNull;
-    public override object GetValue(int ordinal) => Clr.ToObject(Value(ordinal), Cols[ordinal].Type);
+    public override object GetValue(int ordinal) => _script.Dialect.Duck ? Clr.ToObjectDuck(Value(ordinal), Cols[ordinal].Type) : _script.Dialect.Firebird ? Clr.ToObjectFb(Value(ordinal), Cols[ordinal].Type) : Clr.ToObject(Value(ordinal), Cols[ordinal].Type);
     public override int GetValues(object[] values)
     {
         var n = Math.Min(values.Length, FieldCount);
@@ -183,6 +211,8 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
         // Without boxing
         if (typeof(T) == typeof(int) && v.Kind == Kind.Integer) return (T)(object)checked((int)v.Bits);
         if (typeof(T) == typeof(long) && v.Kind == Kind.Integer) return (T)(object)v.Bits;
+        // In MySQL, conditions are numbers
+        if (_script.Dialect.MySql && (typeof(T) == typeof(bool) || typeof(T) == typeof(bool?)) && v.Kind is Kind.Integer or Kind.Decimal) return (T)(object)(v.AsDecimal != 0);
         return (T)Clr.To(typeof(T), v, Cols[ordinal].Type);
     }
 
@@ -221,13 +251,13 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
 
     private sealed class Column : DbColumn
     {
-        public Column(Col c, int ordinal)
+        public Column(Col c, int ordinal, string type, Type clr)
         {
             ColumnName = c.Name;
             ColumnOrdinal = ordinal;
             AllowDBNull = c.Nullable;
-            DataType = Clr.TypeOf(c.Type);
-            DataTypeName = c.Type.ToString();
+            DataType = clr;
+            DataTypeName = type;
             ColumnSize = (c.Type.IsString || c.Type.IsBinary) && c.Type.Length >= 0 ? c.Type.Length : null;
             NumericPrecision = c.Type.IsDecimal ? c.Type.Length >= 0 ? c.Type.Length : SqlType.MaxPrecision : null;
             NumericScale = c.Type.IsDecimal && c.Type.Length >= 0 ? c.Type.Scale : null;
@@ -235,7 +265,7 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
         }
     }
 
-    public ReadOnlyCollection<DbColumn> GetColumnSchema() => new([.. Cols.Select((c, i) => (DbColumn)new Column(c, i))]);
+    public ReadOnlyCollection<DbColumn> GetColumnSchema() => new([.. Cols.Select((c, i) => (DbColumn)new Column(c, i, NameOf(c.Type), GetFieldType(i)))]);
 
     public override DataTable GetSchemaTable()
     {

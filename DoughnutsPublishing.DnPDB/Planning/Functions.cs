@@ -30,6 +30,8 @@ internal static class Functions
     {
         if (b.Strict && Extensions.Contains(f.Name)) throw Err.Make("0A000", $"{f.Name} is not ISO SQL, and Strict=true allows nothing else.", f.Pos);
         if (f.Star || f.Distinct || f.Filter != null || f.WithinGroup != null) throw Err.Make("42809", $"{f.Name} is not an aggregate function.", f.Pos);
+        if (b.Dialect.Functions?.Invoke(b, f, a) is { } own) return own;
+        if (b.Dialect.MySql) return b.CallMy(f, a);
         if (Floats.TryGetValue(f.Name, out var math))
         {
             Need(1);
@@ -224,7 +226,7 @@ internal static class Functions
             case "CURRENT_TIMESTAMP":
                 return new XCast(new XCall(f.Name, SqlType.TimestampTz, [], (c, _) => TimeZoneInfo.ConvertTime(c.Now, c.Zone) is var n ? SqlValue.TimestampTz(n.UtcTicks, (int)n.Offset.TotalMinutes) : default), new SqlType(SqlTypeCode.TimestampTz, -1, Digits(6)));
             case "CURRENT_USER" or "SESSION_USER" or "SYSTEM_USER" or "CURRENT_ROLE": return new XConst(SqlValue.Str("PUBLIC"), SqlType.VarChar);
-            case "CURRENT_SCHEMA": return new XCall(f.Name, SqlType.VarChar, [], (c, _) => SqlValue.Str(c.Session.Schema));
+            case "CURRENT_SCHEMA": return new XCall(f.Name, SqlType.VarChar, [], (c, _) => SqlValue.Str(c.Session.ShownSchema));
             case "CURRENT_CATALOG": return new XCall(f.Name, SqlType.VarChar, [], (c, _) => SqlValue.Str(c.Session.Database.Name));
 
             // ---- JSON
@@ -245,8 +247,8 @@ internal static class Functions
         {
             if (a.Length < min || a.Length > (max ?? min)) throw Err.Make("42883", $"{f.Name} takes {(max is null || max == min ? min : max == int.MaxValue ? $"at least {min}" : $"{min} to {max}")} argument(s), not {a.Length}.", f.Pos);
         }
-        void Text(int i) => a[i] = a[i].Type.IsString || a[i].Type.IsNull ? a[i] : throw Wrong(i, "a string");
-        void Number(int i) { if (!a[i].Type.IsNumber && !a[i].Type.IsNull) throw Wrong(i, "a number"); }
+        void Text(int i) => a[i] = (a[i] = b.Assigned(a[i], SqlType.VarChar)).Type.IsString || a[i].Type.IsNull ? a[i] : throw Wrong(i, "a string");
+        void Number(int i) { if (a[i].Type.IsString) a[i] = b.Assigned(a[i], SqlType.DecFloat); if (!a[i].Type.IsNumber && !a[i].Type.IsNull) throw Wrong(i, "a number"); }
         void Integer(int i) { if (!a[i].Type.IsInteger && !a[i].Type.IsNull) throw Wrong(i, "a whole number"); }
         DnpDbException Wrong(int i, string wanted) => Err.Make("42804", $"Argument {i + 1} of {f.Name} must be {wanted}, not {a[i].Type}.", f.Pos);
     }

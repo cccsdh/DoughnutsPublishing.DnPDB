@@ -23,6 +23,7 @@ internal sealed class JoinRel(JoinKind kind, Rel l, Rel r, List<X> on) : Rel
     public Rel L => l;
     public Rel R => r;
     public List<X> On => on;
+    public bool Asof { get; init; }
     public override SlotSet Slots { get; } = l.Slots | r.Slots;
     public override SlotSet Free { get; } = (l.Free | r.Free | on.Aggregate(SlotSet.Empty, (s, x) => s | x.Slots)) - (l.Slots | r.Slots);
 }
@@ -37,6 +38,7 @@ internal sealed partial class Binder
     {
         if (rel is LeafRel leaf) return leaf.Table != null ? Access(leaf.Slot, leaf.Table, conditions, available) : Restrict(leaf.Op!, conditions, available);
         var join = (JoinRel)rel;
+        if (join.Asof || join.Kind >= JoinKind.Semi) return Matched(join, conditions, available);
         switch (join.Kind)
         {
             case JoinKind.Inner:
@@ -64,7 +66,7 @@ internal sealed partial class Binder
 
         static void Flatten(Rel rel, List<Rel> parts, List<X> conditions)
         {
-            if (rel is JoinRel { Kind: JoinKind.Inner } j)
+            if (rel is JoinRel { Kind: JoinKind.Inner, Asof: false } j)
             {
                 Flatten(j.L, parts, conditions);
                 Flatten(j.R, parts, conditions);
@@ -168,6 +170,15 @@ internal sealed partial class Binder
         Sizes[t.Id] = count;
         var scan = new Scan(slot, t) { Estimate = count };
         if (conditions.Count == 0) return scan;
+        if (_dialect.Oracle)
+            foreach (var x in conditions)
+            {
+                if (x is not XCmp { Op: BinOp.Eq } eq) continue;
+                var id = eq.L is XRowId a && a.Slot == slot ? eq.R : eq.R is XRowId b && b.Slot == slot ? eq.L : null;
+                if (id == null || id.Volatile || id.Slots.Contains(slot)) continue;
+                var others = conditions.FindAll(o => o != x);
+                return others.Count == 0 ? new RowOfId(slot, t, id) : new Filter(new RowOfId(slot, t, id), others);
+            }
         var terms = new List<Term>();
         foreach (var x in conditions)
         {
@@ -205,11 +216,12 @@ internal sealed partial class Binder
                 {
                     if (terms.Find(k => k.Column == next && k.Op is BinOp.Gt or BinOp.Ge && k.Column == next && k.Value != null) is { } from) { low = new Bound(from.Value!, from.Op == BinOp.Ge); used.Add(from.Condition); }
                     if (terms.Find(k => k.Column == next && k.Op is BinOp.Lt or BinOp.Le && k.Column == next && k.Value != null) is { } to) { high = new Bound(to.Value!, to.Op == BinOp.Le); used.Add(to.Condition); }
-                    if (low == null && high == null && i >= 0 && terms.Find(k => k.Column == next && k.Prefix != null) is { Prefix: { } p })
+                    // Without regard to case, or in the order of a language, what starts alike does not stand together
+                    if (low == null && high == null && i >= 0 && (_dialect.Strings & (SqlValue.NoCase | SqlValue.Linguistic)) == 0 && terms.Find(k => k.Column == next && k.Prefix != null) is { Prefix: { } p })
                     {
                         // The filter stays, because the pattern may ask for more than its start
-                        low = new Bound(new XConst(SqlValue.Str(p), SqlType.VarChar), true);
-                        high = new Bound(new XConst(SqlValue.Str(p + '\uffff'), SqlType.VarChar), true);
+                        low = new Bound(new XConst(_dialect.String(_dialect.PadsStrings ? p + '\0' : p), SqlType.VarChar), true);
+                        high = new Bound(new XConst(_dialect.String(p + '\uffff'), SqlType.VarChar), true);
                     }
                 }
             }

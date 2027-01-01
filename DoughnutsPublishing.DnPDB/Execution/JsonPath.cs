@@ -6,7 +6,7 @@ using System.Text.Json;
 namespace DoughnutsPublishing.DnPDB.Engine;
 
 /// <summary>The SQL/JSON path language: members, elements, wildcards, last, size(), type() and filters. Arithmetic is left out.</summary>
-internal sealed class JsonPath
+internal sealed partial class JsonPath
 {
     private abstract record Step;
     private sealed record Member(string Name) : Step;
@@ -36,7 +36,7 @@ internal sealed class JsonPath
         });
     }
 
-    private sealed class Reader(string text, JsonPath path)
+    private sealed partial class Reader(string text, JsonPath path, bool more = false)
     {
         private int _i;
 
@@ -95,6 +95,7 @@ internal sealed class JsonPath
             var steps = new List<Step>();
             while (true)
             {
+                if (more && More(steps)) continue;
                 if (Take("."))
                 {
                     if (Take("*")) { steps.Add(new AllMembers()); continue; }
@@ -155,7 +156,7 @@ internal sealed class JsonPath
         {
             if (Take("!"))
             {
-                var inner = Group();
+                var inner = more && text[_i..].StartsWith("exists") ? Comparison() : Group();
                 return (root, item) => !inner(root, item);
             }
             return _i < text.Length && text[_i] == '(' ? Group() : Comparison();
@@ -185,6 +186,7 @@ internal sealed class JsonPath
                 var prefix = Value();
                 return (root, item) => path.Any(left, prefix, root, item, (a, b) => a.ValueKind == JsonValueKind.String && b.ValueKind == JsonValueKind.String ? a.GetString()!.StartsWith(b.GetString()!, StringComparison.Ordinal) : null);
             }
+            if (more && MoreTests(left) is { } own) return own;
             var op = Array.Find(["==", "!=", "<>", "<=", ">=", "<", ">"], Take) ?? throw Bad();
             var right = Value();
             return (root, item) => path.Any(left, right, root, item, (a, b) => Compare(a, b) is not { } c ? null : op switch
@@ -257,6 +259,7 @@ internal sealed class JsonPath
 
     private void Apply(Step step, JsonElement root, JsonElement e, List<JsonElement> result)
     {
+        if (MoreSteps(step, e, result)) return;
         switch (step)
         {
             case Filter f: if (f.Test(root, e) is true) result.Add(e); return;

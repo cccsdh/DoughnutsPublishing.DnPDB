@@ -6,6 +6,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 internal interface ISession : IDisposable
 {
     bool Strict { get; }
+    Dialect Dialect { get; }
     bool InTransaction { get; }
     /// <summary>Whether the way to the database is gone, so that nothing more can be done.</summary>
     bool Broken { get; }
@@ -16,6 +17,8 @@ internal interface ISession : IDisposable
     void Save(string name);
     void RollbackTo(string name);
     void ReleaseSavepoint(string name);
+    /// <summary>Tells the transaction of a statement that could not even be read.</summary>
+    void Fail();
 
     /// <summary>Does what can be waited for without blocking a thread, before <see cref="Execute"/> with the same arguments.</summary>
     Task PrepareAsync(Script script, int index, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel);

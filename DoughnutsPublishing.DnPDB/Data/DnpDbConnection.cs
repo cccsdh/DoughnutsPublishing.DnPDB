@@ -34,6 +34,8 @@ public sealed class DnpDbConnection : DbConnection
     }
 
     public override string Database => _settings.Database;
+    /// <summary>The SQL dialect of the open database. Before, that of the connection string, or null when it does not say.</summary>
+    public DnpDialect? Dialect => Session?.Dialect.Id ?? _settings.Dialect;
     public override string DataSource => _settings.Server is { } server ? $"{server}:{_settings.Port}" : _settings.File ?? "";
     public override string ServerVersion => typeof(DnpDbConnection).Assembly.GetName().Version!.ToString(3);
     public override ConnectionState State => Session == null ? ConnectionState.Closed : Session.Broken ? ConnectionState.Broken : ConnectionState.Open;
@@ -48,8 +50,17 @@ public sealed class DnpDbConnection : DbConnection
         if (_settings.Server != null) { Opened(RemoteSession.Open(_settings)); return; }
         _entry = Registry.Acquire(_settings);
         // A private database lives as long as this object, so closing in between does not lose it
-        var database = _entry?.Database ?? (_private ??= Registry.NewPrivate());
-        Opened(new Session(database, _settings.LockTimeout < 0 ? -1 : _settings.LockTimeout * 1000, _settings.Strict));
+        var database = _entry?.Database ?? (_private ??= Registry.NewPrivate(_settings.Dialect));
+        var session = new Session(database, _settings.LockTimeout < 0 ? -1 : _settings.LockTimeout * 1000, _settings.Strict);
+        try { session.Connected(); }
+        catch
+        {
+            session.Dispose();
+            if (_entry != null) Registry.Release(_entry);
+            _entry = null;
+            throw;
+        }
+        Opened(session);
     }
 
     private void Opened(ISession session)
@@ -95,6 +106,10 @@ public sealed class DnpDbConnection : DbConnection
         base.Dispose(disposing);
     }
 
+    /// <summary>For what PRINT says in databases with the dialect of SQL Server, and RAISE NOTICE in those with that of PostgreSQL.</summary>
+    public event EventHandler<DnpDbInfoMessageEventArgs>? InfoMessage;
+    internal void Tell(string message) => InfoMessage?.Invoke(this, new DnpDbInfoMessageEventArgs(message));
+
     internal ISession Require() => Session ?? throw new InvalidOperationException("The connection is not open.");
     internal void Track(DnpDbDataReader reader) => _readers.Add(reader);
     internal void Forget(DnpDbDataReader reader) => _readers.Remove(reader);
@@ -110,7 +125,8 @@ public sealed class DnpDbConnection : DbConnection
             _ => throw new NotSupportedException($"Isolation level {isolationLevel} is not supported.")
         };
         var session = Require();
-        if (session.InTransaction) throw new InvalidOperationException("The connection has a transaction already.");
+        // One that SET autocommit = 0 of MySQL has begun ends here
+        if (session.InTransaction && !(session.Dialect.MySql && Transaction == null)) throw new InvalidOperationException("The connection has a transaction already.");
         session.Begin(level);
         return Transaction = new DnpDbTransaction(this, level);
     }
@@ -175,7 +191,7 @@ public sealed class DnpDbConnection : DbConnection
     /// <summary>A view of INFORMATION_SCHEMA by its name, such as Tables or Columns. Restrictions compare its first columns.</summary>
     public override DataTable GetSchema(string collectionName, string?[]? restrictionValues)
     {
-        var view = Information.Find(collectionName.ToUpperInvariant()) ?? throw new ArgumentException($"There is no collection {collectionName}.", nameof(collectionName));
+        var view = Information.Find(collectionName.ToUpperInvariant(), Engine.Dialect.Iso) ?? throw new ArgumentException($"There is no collection {collectionName}.", nameof(collectionName));
         using var c = CreateCommand();
         c.CommandText = $"SELECT * FROM INFORMATION_SCHEMA.{view.Name}";
         for (var i = 0; i < (restrictionValues?.Length ?? 0); i++)
@@ -189,4 +205,10 @@ public sealed class DnpDbConnection : DbConnection
         table.Load(reader);
         return table;
     }
+}
+
+/// <summary>A message from the database that is no error.</summary>
+public sealed class DnpDbInfoMessageEventArgs(string message) : EventArgs
+{
+    public string Message => message;
 }

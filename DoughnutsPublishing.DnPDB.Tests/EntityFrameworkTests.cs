@@ -1,9 +1,10 @@
+using System.Collections.Concurrent;
 using System.ComponentModel.DataAnnotations;
 using DoughnutsPublishing.DnPDB.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 
-#pragma warning disable EF1002 // the interpolated parts are names made up here
+#pragma warning disable EF1002, EF1003 // the interpolated parts are names made up here
 
 namespace DoughnutsPublishing.DnPDB.Tests;
 
@@ -86,6 +87,8 @@ public class TestContext(string connectionString, string schema, bool retry = fa
         model.Entity<Batch>().HasIndex(b => b.Name).IsUnique();
         model.Entity<Item>().Property(i => i.Status).HasConversion<string>().HasMaxLength(20);
         model.Entity<Account>().HasKey(a => a.Key);
+        // Without a length, it takes 2000 characters there
+        if (new DnpDbConnectionStringBuilder(connectionString).Dialect == DnpDialect.Oracle) model.Entity<Item>().Property(i => i.Notes).HasColumnType("NCLOB");
     }
 
     private sealed class PerSchema : IModelCacheKeyFactory
@@ -102,13 +105,32 @@ public class EntityFrameworkTests
     private const string Schema = "App";
 
     // Every test starts with a copy of this
-    private static readonly Lazy<DnpDatabase> Template = new(() =>
+    private static readonly ConcurrentDictionary<DnpDialect, Lazy<DnpDatabase>> Templates = [];
+
+    private static DnpDatabase NewTemplate(DnpDialect dialect)
     {
-        var database = new DnpDatabase();
+        var database = new DnpDatabase(null, dialect);
         using var db = new TestContext(database.ConnectionString, Schema);
         db.Database.EnsureCreated();
         return database;
-    });
+    }
+
+    /// <summary>Lets the same tests run on databases with another dialect.</summary>
+    protected virtual DnpDialect Dialect => DnpDialect.Iso;
+    protected virtual sbyte SmallestByte => sbyte.MinValue;
+    /// <summary>The decimals of 10.0 / 3.</summary>
+    protected virtual int QuotientScale => 10;
+    /// <summary>How many ticks the last decimal of a second has.</summary>
+    protected virtual int SmallestTicks => 1;
+    /// <summary>Whether a time keeps the offset that it came with.</summary>
+    protected virtual bool KeepsOffsets => true;
+    /// <summary>Whether LIKE without ESCAPE takes a backslash as one.</summary>
+    protected virtual bool BackslashEscapes => false;
+    protected virtual string DuplicateKey => "23505";
+    /// <summary>Whether an empty string is NULL.</summary>
+    protected virtual bool EmptyIsNull => false;
+    /// <summary>Names as the dialect writes them.</summary>
+    private string Sql(string text) => Dialect == DnpDialect.MySql ? text.Replace('"', '`') : text;
 
     /// <summary>Lets the same tests run through a server.</summary>
     protected virtual string Through(string text) => text;
@@ -122,7 +144,7 @@ public class EntityFrameworkTests
     [TestInitialize]
     public void Create()
     {
-        _database = Template.Value.Clone();
+        _database = Templates.GetOrAdd(Dialect, d => new(() => NewTemplate(d))).Value.Clone();
         _connection = Through(_database.ConnectionString);
     }
 
@@ -179,10 +201,10 @@ public class EntityFrameworkTests
     {
         var e = new Everything
         {
-            Id = Guid.NewGuid(), Byte = 255, SByte = -128, Short = -5, UShort = ushort.MaxValue, UInt = uint.MaxValue, ULong = ulong.MaxValue, Float = 1.5f,
-            Double = -2.25e10, Char = 'é', Date = new(2024, 2, 29), Time = new TimeOnly(1, 2, 3).Add(TimeSpan.FromTicks(1234567)),
-            Span = new TimeSpan(-1, 2, 3, 4, 5), Local = new DateTime(2024, 2, 29, 1, 2, 3).AddTicks(7654321),
-            Zoned = new DateTimeOffset(2024, 2, 29, 1, 2, 3, TimeSpan.FromHours(-5)).AddTicks(7654321), Precise = 123456789012345678.0123456789m, Tags = ["a", "b'c"]
+            Id = Guid.NewGuid(), Byte = 255, SByte = SmallestByte, Short = -5, UShort = ushort.MaxValue, UInt = uint.MaxValue, ULong = ulong.MaxValue, Float = 1.5f,
+            Double = -2.25e10, Char = 'é', Date = new(2024, 2, 29), Time = new TimeOnly(1, 2, 3).Add(TimeSpan.FromTicks(1234567 / SmallestTicks * SmallestTicks)),
+            Span = new TimeSpan(-1, 2, 3, 4, 5), Local = new DateTime(2024, 2, 29, 1, 2, 3).AddTicks(7654321 / SmallestTicks * SmallestTicks),
+            Zoned = new DateTimeOffset(2024, 2, 29, 1, 2, 3, TimeSpan.FromHours(KeepsOffsets ? -5 : 0)).AddTicks(7654321 / SmallestTicks * SmallestTicks), Precise = 123456789012345678.0123456789m, Tags = ["a", "b'c"]
         };
         await using (var db = Open())
         {
@@ -198,7 +220,7 @@ public class EntityFrameworkTests
                 var value = property.PropertyInfo!.GetValue(e);
                 if (value == null) continue;
                 var literal = property.GetRelationalTypeMapping().GenerateSqlLiteral(value);
-                var count = (await db.Database.SqlQueryRaw<int>($"SELECT COUNT(*) AS \"Value\" FROM \"{_schema}\".\"Everythings\" WHERE \"{property.Name}\" = {literal}").ToListAsync()).Single();
+                var count = (await db.Database.SqlQueryRaw<int>(Sql($"SELECT COUNT(*) AS \"Value\" FROM \"{_schema}\".\"Everythings\" WHERE \"{property.Name}\" = ") + literal).ToListAsync()).Single();
                 Assert.AreEqual(1, count, $"{property.Name} = {literal}");
             }
             Assert.IsTrue(await db.Everythings.AnyAsync(x => x.Id == e.Id && x.Zoned == e.Zoned.ToUniversalTime() && x.Span == e.Span && x.Precise == e.Precise && x.Time == e.Time));
@@ -230,7 +252,7 @@ public class EntityFrameworkTests
         Assert.AreEqual(9.125m, await db.Items.AverageAsync(i => i.Amount));
         Assert.AreEqual(20m, await db.Items.MaxAsync(i => i.Amount));
         Assert.AreEqual(3m, await db.Items.SumAsync(i => i.Fee));
-        Assert.AreEqual(3.3333333333m, Math.Round(await db.Items.Where(i => i.Amount == 10.5m).Select(i => (i.Amount - 0.5m) / 3m).SingleAsync(), 10));
+        Assert.AreEqual(Math.Round(3.3333333333m, QuotientScale), Math.Round(await db.Items.Where(i => i.Amount == 10.5m).Select(i => (i.Amount - 0.5m) / 3m).SingleAsync(), QuotientScale));
         Assert.IsTrue(await db.Batches.AllAsync(b => b.Name != ""));
 
         var groups = await db.Items.GroupBy(i => i.Batch!.Name).Select(g => new { g.Key, N = g.Count(), Sum = g.Sum(i => i.Amount), Active = g.Count(i => i.Active), Last = g.Max(i => i.Created) })
@@ -250,7 +272,7 @@ public class EntityFrameworkTests
         Assert.HasCount(3, await db.Batches.Include(b => b.Items).OrderBy(b => b.Id).Take(5).ToListAsync());
         Assert.AreEqual(3, await db.Items.Select(i => i.Batch!.Name).Union(db.Batches.Select(b => b.Name)).CountAsync());
         Assert.HasCount(2, await db.Items.GroupBy(i => i.BatchId).Select(g => g.OrderByDescending(i => i.Amount).First()).ToListAsync());
-        Assert.HasCount(1, await db.Batches.FromSqlRaw($"SELECT * FROM \"{_schema}\".\"Batches\" WHERE \"Name\" = {{0}}", "two").Where(b => b.Id > 0).ToListAsync());
+        Assert.HasCount(1, await db.Batches.FromSqlRaw(Sql($"SELECT * FROM \"{_schema}\".\"Batches\" WHERE \"Name\" = {{0}}"), "two").Where(b => b.Id > 0).ToListAsync());
     }
 
     [TestMethod]
@@ -265,7 +287,7 @@ public class EntityFrameworkTests
         await Is(1, i => i.Notes!.Contains("\\"));
         await Is(1, i => i.Code!.Contains("_"));
         await Is(1, i => i.Code!.Contains(under));
-        await Is(3, i => i.Code!.Contains(empty));
+        await Is(EmptyIsNull ? 0 : 3, i => i.Code!.Contains(empty));
         await Is(2, i => i.Code!.StartsWith(a));
         await Is(2, i => i.Code!.StartsWith("A-"));
         await Is(1, i => i.Code!.EndsWith(two));
@@ -281,7 +303,7 @@ public class EntityFrameworkTests
         await Is(1, i => string.IsNullOrWhiteSpace(i.Code));
         await Is(1, i => string.IsNullOrEmpty(i.Code));
         await Is(1, i => i.Code + "!" == "A-1!");
-        await Is(1, i => EF.Functions.Like(i.Notes, "a\\b"));
+        await Is(BackslashEscapes ? 0 : 1, i => EF.Functions.Like(i.Notes, "a\\b"));
         await Is(1, i => string.Compare(i.Code, "A-1") > 0 && i.Amount == 20);
         await Is(4, i => i.Id.ToString() != "");
         CollectionAssert.AreEquivalent(new[] { "one/A-1", "one/A-2", "one/", "two/ b_3 " }, await db.Items.Select(i => i.Batch!.Name + "/" + i.Code).ToListAsync());
@@ -312,6 +334,23 @@ public class EntityFrameworkTests
         Assert.IsLessThan(60, Math.Abs((now.Utc - DateTime.UtcNow).TotalSeconds), $"{now.Utc}");
         Assert.IsLessThan(60, Math.Abs((now.Local - DateTime.Now).TotalSeconds), $"{now.Local}");
         Assert.AreEqual(2, await db.Items.CountAsync(i => i.Created - Noon >= TimeSpan.FromDays(1)));
+    }
+
+    [TestMethod]
+    public async Task Arguments_CanBeCalculated()
+    {
+        await SeedAsync();
+        await using var db = Open();
+        var (one, two) = (1, 2);
+        var r = await db.Items.Where(i => i.Code == "A-1").Select(i => new
+        {
+            Days = i.Created.AddDays(i.Code!.Length - one), Months = i.Created.AddMonths(i.Code.Length + one), Span = i.Created - i.Created.AddHours(-(i.Code.Length + one)),
+            Cut = i.Code.Substring(i.Code.Length - two, one), Left = (i.Code.Length + one) << (one + one), Right = -(i.Code.Length + two) >> one, Whole = (i.Code.Length + two) / two,
+            Far = (i.Created - new DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero)).TotalDays
+        }).SingleAsync();
+        Assert.AreEqual((Noon.AddDays(2), Noon.AddMonths(4), TimeSpan.FromHours(4)), (r.Days, r.Months, r.Span));
+        Assert.AreEqual(("-", 16, -5 >> 1, 2, 8825.5), (r.Cut, r.Left, r.Right, r.Whole, r.Far));
+        Assert.AreEqual(1, await db.Items.CountAsync(i => i.Created - new DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero) > TimeSpan.FromDays(8827)));
     }
 
     [TestMethod]
@@ -355,7 +394,7 @@ public class EntityFrameworkTests
         db.ChangeTracker.Clear();
         db.Add(new Account { Key = "k" });
         var error = await Assert.ThrowsExactlyAsync<DbUpdateException>(() => db.SaveChangesAsync());
-        Assert.AreEqual("23505", ((DnpDbException)error.InnerException!).SqlState);
+        Assert.AreEqual(DuplicateKey, ((DnpDbException)error.InnerException!).SqlState);
     }
 
     [TestMethod]
@@ -506,7 +545,7 @@ public class EntityFrameworkTests
         Assert.AreEqual(("***A-1", "A-1", 2.625m, 1), (r.Pad, r.Cut, r.Half, r.Number));
         Assert.AreNotEqual(Guid.Empty, r.New);
         var joined = await db.Items.GroupBy(i => i.Batch!.Name).OrderBy(g => g.Key).Select(g => string.Join("; ", g.OrderByDescending(i => i.Amount).Select(i => i.Code))).ToListAsync();
-        Assert.AreEqual("A-2; A-1; | b_3 ", string.Join('|', joined));
+        Assert.AreEqual(EmptyIsNull ? "A-2; A-1| b_3 " : "A-2; A-1; | b_3 ", string.Join('|', joined));
         Assert.AreEqual(1, await db.Items.CountAsync(i => i.Amount % 4 == 2.5m));
         var recent = await db.Items.Where(i => EF.Functions.Like(i.Code!, "A-_")).Select(i => i.Id).ToListAsync();
         Assert.HasCount(2, recent);

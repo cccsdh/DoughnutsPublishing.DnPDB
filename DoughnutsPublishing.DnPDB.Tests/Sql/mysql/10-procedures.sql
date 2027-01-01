@@ -1,0 +1,779 @@
+## Procedures
+CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(10) NOT NULL, n INT)
+
+CREATE PROCEDURE add_t (IN p_name VARCHAR(10), p_n INT, OUT p_id INT)
+BEGIN
+  INSERT INTO t (name, n) VALUES (p_name, p_n);
+  SET p_id = LAST_INSERT_ID();
+END
+
+CALL add_t('a', 5, @id)
+
+SELECT @id, id, name, n FROM t
+--> 1 | 1 | a | 5
+
+CALL ADD_T('b', '7', @id)
+
+SELECT @id, ROW_COUNT(), LAST_INSERT_ID()
+--> 2 | 1 | 2
+
+CALL add_t('c', 1)
+--> error 42000 1318
+
+CALL add_t('c', 1, 2)
+--> error 42000 1414
+
+CALL add_t('much too long for this', 1, @id)
+--> error 22001 1406
+
+CALL add_t(NULL, 1, @id)
+--> error 23000 1048
+
+CALL nothing()
+--> error 42000 1305
+
+CREATE PROCEDURE add_t () SELECT 1
+--> error 42000 1304
+
+CREATE PROCEDURE IF NOT EXISTS add_t () SELECT 1
+
+CREATE PROCEDURE two () BEGIN SELECT id, name FROM t ORDER BY id; SELECT COUNT(*) FROM t; END
+
+CALL two
+--> 1 | a
+--> 2 | b
+--> 2
+
+CALL two()
+--> 1 | a
+--> 2 | b
+--> 2
+
+CREATE PROCEDURE one (a INT) SELECT a + 1 AS b, a
+
+CALL one(1 + 2)
+--> 4 | 3
+
+CALL one((SELECT MAX(id) FROM t))
+--> 3 | 2
+
+CREATE PROCEDURE twice (INOUT x INT) SET x = x * 2
+
+SET @x = 21
+
+CALL twice(@x)
+
+SELECT @x
+--> 42
+
+CALL twice(@unknown)
+
+SELECT @unknown
+--> NULL
+
+DROP PROCEDURE two
+
+CALL two()
+--> error 42000 1305
+
+DROP PROCEDURE two
+--> error 42000 1305
+
+DROP PROCEDURE IF EXISTS two
+
+ALTER PROCEDURE one COMMENT 'what it does'
+
+ALTER PROCEDURE two COMMENT 'what it does'
+--> error 42000 1305
+
+## Blocks and variables
+CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20))
+
+INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')
+
+CREATE PROCEDURE p ()
+BEGIN
+  DECLARE a, b INT DEFAULT 3;
+  DECLARE c VARCHAR(5) DEFAULT CONCAT('x', a);
+  DECLARE d INT;
+  SELECT a, b, c, d;
+  SET a = a + 1, b = a;
+  SET @u = a, d = 7;
+  SELECT a, b, @u, d;
+  BEGIN
+    DECLARE a VARCHAR(10) DEFAULT 'inner';
+    SELECT a, b;
+    SET b = 99;
+  END;
+  SELECT a, b;
+END
+
+CALL p()
+--> 3 | 3 | x3 | NULL
+--> 4 | 4 | 4 | 7
+--> inner | 4
+--> 4 | 99
+
+CREATE PROCEDURE q (id INT)
+BEGIN
+  DECLARE v VARCHAR(20) DEFAULT 'variable';
+  SELECT id, v, t.v FROM t WHERE t.id = id ORDER BY t.id;
+  SELECT v INTO v FROM t WHERE t.id = 2;
+  SELECT v;
+  SELECT t.v INTO v FROM t WHERE t.id = 2;
+  SELECT v;
+END
+
+CALL q(1)
+--> 1 | variable | one
+--> variable
+--> two
+
+CREATE PROCEDURE r ()
+BEGIN
+  DECLARE n INT DEFAULT 1;
+  DECLARE s VARCHAR(20);
+  SELECT id, v INTO n, s FROM t WHERE id = 3;
+  SELECT n, s;
+  SELECT id, v INTO n, s FROM t WHERE id = 30;
+  SELECT n, s;
+  SELECT id, v FROM t WHERE id = 2 INTO @n, s;
+  SELECT @n, s;
+  SELECT id INTO n FROM t;
+END
+
+CALL r()
+--> error 42000 1172
+
+CREATE PROCEDURE s () BEGIN DECLARE n TINYINT; SET n = 1000; SELECT n; END
+
+CALL s()
+--> error 22003 1264
+
+CREATE PROCEDURE s2 () BEGIN DECLARE n INT; SET n = 'abc'; SELECT n; END
+
+CALL s2()
+--> error HY000 1366
+
+CREATE PROCEDURE s3 () BEGIN DECLARE n VARCHAR(3); SET n = 'abcd'; SELECT n; END
+
+CALL s3()
+--> error 22001 1406
+
+CREATE PROCEDURE s4 () BEGIN DECLARE n DECIMAL(5,2) DEFAULT 1.239; DECLARE d DATE DEFAULT '2024-02-03'; DECLARE e DATETIME DEFAULT '2024-02-03 04:05:06.7'; SELECT n, d, e, d + INTERVAL 1 DAY, n / 3; END
+
+CALL s4()
+--> 1.24 | 2024-02-03 | 2024-02-03 04:05:07 | 2024-02-04 | 0.413333
+
+CREATE PROCEDURE bad () BEGIN DECLARE a INT; DECLARE a INT; END
+--> error 42000 1331
+
+CREATE PROCEDURE bad () BEGIN SELECT 1; DECLARE a INT; END
+--> error 42000 1064
+
+CREATE PROCEDURE bad () BEGIN SET nothing = 1; END
+--> error HY000 1193
+
+CREATE PROCEDURE bad () BEGIN SELECT 1 INTO nothing; END
+--> error 42000 1327
+
+CREATE PROCEDURE bad () BEGIN DECLARE a INT; SELECT 1, 2 INTO a; END
+
+CALL bad()
+--> error 21000 1222
+
+CREATE PROCEDURE bad2 () SELECT nothing FROM t
+
+CALL bad2()
+--> error 42S22 1054
+
+CREATE PROCEDURE bad3 (a INT, a INT) SELECT 1
+--> error 42000 1330
+
+CREATE PROCEDURE bad4 () BEGIN SELECT 1
+--> error 42000 1064
+
+CREATE PROCEDURE limits (m INT, n INT) SELECT id FROM t ORDER BY id LIMIT m, n
+
+CALL limits(1, 1)
+--> 2
+
+## IF and CASE
+CREATE PROCEDURE i (n INT)
+BEGIN
+  IF n > 10 THEN SELECT 'big';
+  ELSEIF n > 5 THEN SELECT 'middle';
+  ELSEIF n IS NULL THEN SELECT 'null';
+  ELSE SELECT 'small'; SELECT n;
+  END IF;
+END
+
+CALL i(11)
+--> big
+
+CALL i(6)
+--> middle
+
+CALL i(NULL)
+--> null
+
+CALL i(1)
+--> small
+--> 1
+
+CREATE PROCEDURE c (n INT)
+BEGIN
+  CASE n WHEN 1 THEN SELECT 'one'; WHEN 2 THEN BEGIN END; ELSE SELECT 'other'; END CASE;
+  CASE WHEN n > 1 THEN SELECT 'more'; WHEN n = 1 THEN SELECT 'just one'; END CASE;
+END
+
+CALL c(1)
+--> one
+--> just one
+
+CALL c(2)
+--> more
+
+CALL c(0)
+--> error 20000 1339
+
+CREATE PROCEDURE e () BEGIN IF 'a' THEN SELECT 1; ELSE SELECT 0; END IF; IF (SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'nothing') THEN SELECT 1; ELSE SELECT 0; END IF; END
+
+CALL e()
+--> 0
+--> 0
+
+## Loops
+CREATE PROCEDURE w (n INT)
+BEGIN
+  DECLARE s VARCHAR(100) DEFAULT '';
+  WHILE n > 0 DO SET s = CONCAT(s, n), n = n - 1; END WHILE;
+  SELECT s;
+END
+
+CALL w(5)
+--> 54321
+
+CALL w(0)
+-->
+
+CREATE PROCEDURE r ()
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  DECLARE s VARCHAR(100) DEFAULT '';
+  REPEAT SET i = i + 1; SET s = CONCAT(s, i); UNTIL i >= 3 END REPEAT;
+  outer_loop: LOOP
+    SET i = i + 1;
+    IF i = 5 THEN ITERATE outer_loop; END IF;
+    inner_loop: LOOP
+      SET s = CONCAT(s, '-', i);
+      IF i > 7 THEN LEAVE outer_loop; END IF;
+      LEAVE inner_loop;
+    END LOOP inner_loop;
+    SET s = CONCAT(s, '+');
+  END LOOP;
+  SELECT s;
+END
+
+CALL r()
+--> 123-4+-6+-7+-8
+
+CREATE PROCEDURE l (n INT)
+main: BEGIN
+  IF n = 1 THEN LEAVE main; END IF;
+  SELECT 'went on';
+END main
+
+CALL l(1)
+
+CALL l(2)
+--> went on
+
+CREATE PROCEDURE bad () BEGIN LEAVE nowhere; END
+--> error 42000 1308
+
+CREATE PROCEDURE bad () a: BEGIN ITERATE a; END a
+--> error 42000 1308
+
+CREATE PROCEDURE bad () a: LOOP LEAVE a; END LOOP b
+--> error 42000 1310
+
+CREATE PROCEDURE bad () a: LOOP a: LOOP LEAVE a; END LOOP; END LOOP
+--> error 42000 1309
+
+CREATE PROCEDURE bad () RETURN 1
+--> error 42000 1313
+
+## Cursors
+CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20))
+
+INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')
+
+CREATE PROCEDURE p (least INT)
+BEGIN
+  DECLARE done INT DEFAULT FALSE;
+  DECLARE n INT;
+  DECLARE s, a VARCHAR(100) DEFAULT '';
+  DECLARE c CURSOR FOR SELECT id, v FROM t WHERE id >= least ORDER BY id DESC;
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = TRUE;
+  OPEN c;
+  read_loop: LOOP
+    FETCH c INTO n, s;
+    IF done THEN LEAVE read_loop; END IF;
+    INSERT INTO t VALUES (n + 10, s);
+    SET a = CONCAT(a, n, s, ',');
+  END LOOP;
+  CLOSE c;
+  SELECT a;
+END
+
+CALL p(2)
+--> 3three,2two,
+
+SELECT * FROM t ORDER BY id
+--> 1 | one
+--> 2 | two
+--> 3 | three
+--> 12 | two
+--> 13 | three
+
+CREATE PROCEDURE q () BEGIN DECLARE n INT; DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 1; OPEN c; FETCH NEXT FROM c INTO n; SELECT n; FETCH c INTO n; SELECT n; END
+
+CALL q()
+--> error 02000 1329
+
+CREATE PROCEDURE q2 () BEGIN DECLARE n INT; DECLARE c CURSOR FOR SELECT id FROM t; FETCH c INTO n; END
+
+CALL q2()
+--> error 24000 1326
+
+CREATE PROCEDURE q3 () BEGIN DECLARE c CURSOR FOR SELECT id FROM t; OPEN c; OPEN c; END
+
+CALL q3()
+--> error 24000 1325
+
+CREATE PROCEDURE q4 () BEGIN DECLARE n INT; DECLARE c CURSOR FOR SELECT id, v FROM t; OPEN c; FETCH c INTO n; END
+
+CALL q4()
+--> error HY000 1328
+
+CREATE PROCEDURE q5 () BEGIN DECLARE c CURSOR FOR SELECT id, v FROM t; CLOSE c; END
+
+CALL q5()
+--> error 24000 1326
+
+CREATE PROCEDURE bad () BEGIN OPEN nothing; END
+--> error 42000 1324
+
+CREATE PROCEDURE bad () BEGIN DECLARE c CURSOR FOR SELECT 1; DECLARE c CURSOR FOR SELECT 1; END
+--> error 42000 1333
+
+CREATE PROCEDURE bad () BEGIN DECLARE c CURSOR FOR SELECT 1; DECLARE a INT; END
+--> error 42000 1337
+
+CREATE PROCEDURE bad () BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION SELECT 1; DECLARE c CURSOR FOR SELECT 1; END
+--> error 42000 1338
+
+## Handlers
+CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20))
+
+INSERT INTO t VALUES (1, 'one')
+
+CREATE PROCEDURE x (n INT)
+BEGIN
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION SELECT 'exit', n;
+  INSERT INTO t VALUES (n, 'x');
+  SELECT 'added', n;
+END
+
+CALL x(1)
+--> exit | 1
+
+CALL x(2)
+--> added | 2
+
+CREATE PROCEDURE y ()
+BEGIN
+  DECLARE seen INT DEFAULT 0;
+  DECLARE CONTINUE HANDLER FOR 1062 SET seen = seen + 1;
+  DECLARE CONTINUE HANDLER FOR SQLSTATE '42S02' SET seen = seen + 10;
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET seen = seen + 100;
+  INSERT INTO t VALUES (5, 'a'), (1, 'b');
+  INSERT INTO nowhere VALUES (1);
+  INSERT INTO t VALUES (NULL, 'c');
+  INSERT INTO t VALUES (6, 'd');
+  SELECT seen;
+END
+
+CALL y()
+--> 111
+
+SELECT * FROM t ORDER BY id
+--> 1 | one
+--> 2 | x
+--> 6 | d
+
+CREATE PROCEDURE z ()
+BEGIN
+  DECLARE dup CONDITION FOR SQLSTATE '23000';
+  DECLARE gone CONDITION FOR 1146;
+  BEGIN
+    DECLARE EXIT HANDLER FOR dup SELECT 'dup';
+    INSERT INTO t VALUES (1, 'x');
+    SELECT 'not here';
+  END;
+  BEGIN
+    DECLARE EXIT HANDLER FOR gone BEGIN SELECT 'gone'; END;
+    SELECT * FROM nowhere;
+  END;
+  SELECT 'after';
+END
+
+CALL z()
+--> dup
+--> gone
+--> after
+
+CREATE PROCEDURE o ()
+BEGIN
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION SELECT 'outer';
+  BEGIN
+    DECLARE EXIT HANDLER FOR 1146 SELECT 'inner';
+    BEGIN
+      DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN SELECT 'first'; SELECT * FROM nowhere; SELECT 'no'; END;
+      INSERT INTO t VALUES (1, 'x');
+    END;
+    SELECT 'no';
+  END;
+  SELECT 'goes on';
+END
+
+CALL o()
+--> first
+--> inner
+--> goes on
+
+CREATE PROCEDURE f () BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'h'; IF (SELECT x FROM nowhere) THEN SELECT 'yes'; ELSE SELECT 'no'; END IF; SELECT 'after'; END
+
+CALL f()
+--> h
+--> after
+
+CREATE PROCEDURE n () BEGIN DECLARE v INT DEFAULT 3; DECLARE CONTINUE HANDLER FOR NOT FOUND SET v = -1; SELECT id INTO v FROM t WHERE id = 77; SELECT v; UPDATE t SET v = 'q' WHERE id = 77; DELETE FROM t WHERE id = 77; SELECT v; END
+
+CALL n()
+--> -1
+--> -1
+
+CREATE PROCEDURE bad () BEGIN DECLARE EXIT HANDLER FOR 1062 SELECT 1; DECLARE CONTINUE HANDLER FOR 1062 SELECT 2; END
+--> error 42000 1413
+
+CREATE PROCEDURE bad () BEGIN DECLARE EXIT HANDLER FOR nothing SELECT 1; END
+--> error 42000 1319
+
+CREATE PROCEDURE bad () BEGIN DECLARE UNDO HANDLER FOR SQLEXCEPTION SELECT 1; END
+--> error 42000 1064
+
+CREATE PROCEDURE bad () BEGIN DECLARE EXIT HANDLER FOR SQLSTATE '00000' SELECT 1; END
+--> error 42000 1407
+
+CREATE PROCEDURE inner_p () INSERT INTO t VALUES (1, 'x')
+
+CREATE PROCEDURE outer_p () BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION SELECT 'caught'; SELECT 'before'; CALL inner_p(); SELECT 'no'; END
+
+CALL outer_p()
+--> before
+--> caught
+
+## SIGNAL
+CREATE PROCEDURE s (n INT)
+BEGIN
+  DECLARE mine CONDITION FOR SQLSTATE '45001';
+  IF n = 1 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'my words';
+  ELSEIF n = 2 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'my words', MYSQL_ERRNO = 5000;
+  ELSEIF n = 3 THEN SIGNAL mine;
+  ELSEIF n = 4 THEN SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = 'only a warning';
+  ELSEIF n = 5 THEN SIGNAL SQLSTATE '02000';
+  ELSEIF n = 6 THEN SIGNAL SQLSTATE VALUE '23000' SET MYSQL_ERRNO = 1062;
+  END IF;
+  SELECT 'went on';
+END
+
+CALL s(1)
+--> error 45000 1644
+
+CALL s(2)
+--> error 45000 5000
+
+CALL s(3)
+--> error 45001 1644
+
+CALL s(4)
+--> went on
+
+CALL s(5)
+--> error 02000 1643
+
+CALL s(6)
+--> error 23000 1062
+
+SIGNAL SQLSTATE '45000'
+--> error 45000 1644
+
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'x', MESSAGE_TEXT = 'y'
+--> error 42000 1641
+
+SIGNAL SQLSTATE '00000'
+--> error 42000 1407
+
+RESIGNAL
+--> error 0K000 1645
+
+CREATE PROCEDURE r (n INT)
+BEGIN
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION
+  BEGIN
+    DECLARE st CHAR(5);
+    DECLARE no INT;
+    DECLARE m TEXT;
+    GET DIAGNOSTICS CONDITION 1 st = RETURNED_SQLSTATE, no = MYSQL_ERRNO, m = MESSAGE_TEXT;
+    SELECT st, no, m;
+    IF n = 1 THEN RESIGNAL; END IF;
+    IF n = 2 THEN RESIGNAL SET MESSAGE_TEXT = 'other words'; END IF;
+    IF n = 3 THEN RESIGNAL SQLSTATE '45009' SET MYSQL_ERRNO = 5009; END IF;
+  END;
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'hello', MYSQL_ERRNO = 1234;
+END
+
+CALL r(0)
+--> NULL | NULL | NULL
+
+CALL r(1)
+--> error 45000 1234
+
+CALL r(2)
+--> error 45000 1234
+
+CALL r(3)
+--> error 45009 5009
+
+CREATE PROCEDURE v (m VARCHAR(200)) SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = m
+
+CALL v('from a variable')
+--> error 45000 1644
+
+CREATE TABLE t (id INT PRIMARY KEY)
+
+CREATE PROCEDURE g () BEGIN DECLARE n, k INT; INSERT INTO t VALUES (1), (2), (3); GET DIAGNOSTICS n = ROW_COUNT, k = NUMBER; SELECT n, k, ROW_COUNT(); UPDATE t SET id = id + 10 WHERE id > 1; SELECT ROW_COUNT(); SELECT ROW_COUNT(); END
+
+CALL g()
+--> 3 | 0 | 3
+--> 2
+--> -1
+
+GET DIAGNOSTICS @c = ROW_COUNT, @d = NUMBER
+
+SELECT @c, @d
+--> 0 | 0
+
+## Transactions
+CREATE TABLE t (id INT PRIMARY KEY)
+
+CREATE PROCEDURE a () BEGIN INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); INSERT INTO t VALUES (1); INSERT INTO t VALUES (3); END
+
+CALL a()
+--> error 23000 1062
+
+SELECT * FROM t
+--> 1
+--> 2
+
+CREATE PROCEDURE b () BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; SELECT 'undone'; END; START TRANSACTION; INSERT INTO t VALUES (5); INSERT INTO t VALUES (1); COMMIT; END
+
+CALL b()
+--> undone
+
+SELECT * FROM t
+--> 1
+--> 2
+
+CREATE PROCEDURE c () BEGIN START TRANSACTION; INSERT INTO t VALUES (6); SAVEPOINT s; INSERT INTO t VALUES (7); ROLLBACK TO SAVEPOINT s; COMMIT; END
+
+CALL c()
+
+SELECT * FROM t
+--> 1
+--> 2
+--> 6
+
+START TRANSACTION
+
+CALL a()
+--> error 23000 1062
+
+DELETE FROM t WHERE id = 1
+--> count 1
+
+CALL a()
+--> error 23000 1062
+
+SELECT * FROM t
+--> 1
+--> 2
+--> 6
+
+ROLLBACK
+
+SELECT * FROM t
+--> 1
+--> 2
+--> 6
+
+CREATE PROCEDURE d () BEGIN CREATE TABLE made (id INT); INSERT INTO made VALUES (1); SELECT * FROM made; DROP TABLE made; CREATE TEMPORARY TABLE tt (n INT); INSERT INTO tt VALUES (5); SELECT * FROM tt; END
+
+CALL d()
+--> 1
+--> 5
+
+SELECT * FROM tt
+--> 5
+
+CREATE PROCEDURE e () BEGIN TRUNCATE TABLE t; END
+
+CALL e()
+
+SELECT COUNT(*) FROM t
+--> 0
+
+CREATE PROCEDURE bad () USE mysql
+--> error 0A000 1314
+
+CREATE PROCEDURE bad () LOCK TABLES t READ
+--> error 0A000 1314
+
+## Procedures in procedures
+CREATE PROCEDURE leaf (IN a INT, OUT b INT, INOUT c INT) BEGIN SET b = a * 2; SET c = c + 1; SET a = 100; END
+
+CREATE PROCEDURE root ()
+BEGIN
+  DECLARE x INT DEFAULT 1;
+  DECLARE y INT;
+  DECLARE z INT DEFAULT 5;
+  CALL leaf(x, y, z);
+  SELECT x, y, z;
+  CALL leaf(10, @y, z);
+  SELECT @y, z;
+END
+
+CALL root()
+--> 1 | 2 | 6
+--> 20 | 7
+
+CREATE PROCEDURE wrong () CALL leaf(1, 2, 3)
+
+CALL wrong()
+--> error 42000 1414
+
+CREATE PROCEDURE again (n INT) BEGIN IF n > 0 THEN CALL again(n - 1); END IF; SELECT n; END
+
+CALL again(0)
+--> 0
+
+CALL again(1)
+--> error HY000 1456
+
+SET max_sp_recursion_depth = 3
+
+CALL again(2)
+--> 0
+--> 1
+--> 2
+
+CALL again(5)
+--> error HY000 1456
+
+## PREPARE
+CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20))
+
+PREPARE s FROM 'INSERT INTO t VALUES (?, ?)'
+
+SET @a = 1, @b = 'one'
+
+EXECUTE s USING @a, @b
+
+SET @a = 2
+
+EXECUTE s USING @a, @b
+
+EXECUTE s USING @a
+--> error HY000 1210
+
+EXECUTE s
+--> error HY000 1210
+
+SELECT * FROM t ORDER BY id
+--> 1 | one
+--> 2 | one
+
+SET @q = 'SELECT v, @a FROM t WHERE id = ?'
+
+PREPARE s FROM @q
+
+EXECUTE s USING @a
+--> one | 2
+
+DEALLOCATE PREPARE s
+
+EXECUTE s USING @a
+--> error HY000 1243
+
+DROP PREPARE s
+--> error HY000 1243
+
+PREPARE s FROM 'SELECT 1; SELECT 2'
+--> error 42000 1064
+
+PREPARE s FROM 'nonsense'
+--> error 42000 1064
+
+CREATE PROCEDURE p (tab VARCHAR(20), n INT) BEGIN SET @sql = CONCAT('SELECT COUNT(*) FROM ', tab, ' WHERE id >= ?'); SET @n = n; PREPARE x FROM @sql; EXECUTE x USING @n; DEALLOCATE PREPARE x; END
+
+CALL p('t', 2)
+--> 1
+
+CALL p('nowhere', 2)
+--> error 42S02 1146
+
+## sql_mode and database of a program
+CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(3))
+
+SET sql_mode = 'ANSI_QUOTES,PIPES_AS_CONCAT'
+
+CREATE PROCEDURE p () SELECT "id" || '-' || "v", @@sql_mode FROM "t"
+
+CREATE PROCEDURE loose () INSERT INTO t VALUES (1, 'too long')
+
+SET sql_mode = DEFAULT
+
+CALL loose()
+
+CALL p()
+--> 1-too | PIPES_AS_CONCAT,ANSI_QUOTES
+
+SELECT "a" || 0, @@sql_mode
+--> 0 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+
+CREATE DATABASE IF NOT EXISTS other_one
+
+CREATE PROCEDURE other_one.q () BEGIN CREATE TABLE IF NOT EXISTS z (id INT); INSERT INTO z VALUES (4); SELECT DATABASE(), id FROM z; END
+
+CALL other_one.q()
+--> other_one | 4
+
+SELECT DATABASE() = 'other_one', COUNT(*) FROM other_one.z
+--> 0 | 1
+
+DROP DATABASE other_one
+
+CALL other_one.q()
+--> error 42000 1305

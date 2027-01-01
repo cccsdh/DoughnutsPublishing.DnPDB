@@ -13,8 +13,22 @@ internal sealed class Ctx
     public required object?[] Cache;
     public required DateTimeOffset Now;
     public CancellationToken Cancel;
+    /// <summary>The types of the parameters, for definitions that hold a query.</summary>
+    public SqlType[] Types = [];
     /// <summary>When to give up, in Environment.TickCount64; 0 is never.</summary>
     public long Deadline;
+    /// <summary>What to read, if not Root: the data from before the statement, when WITH has changes.</summary>
+    public Root? Before;
+    public Root Seen => Before ?? Root;
+    /// <summary>Checks that wait for the end of the statement, if it has several changes.</summary>
+    public List<Action>? Late;
+    /// <summary>In MySQL, what becomes of values that do not fit.</summary>
+    public Fit Fit;
+    /// <summary>The tables of MySQL that the statement uses.</summary>
+    public int[] Tables = [];
+    /// <summary>The variables of the PL/SQL that it belongs to, and a value on its way into another type.</summary>
+    public PsFrame? Frame;
+    public SqlValue In;
     private int _ticks;
 
     public TimeZoneInfo Zone => Session.Zone;
@@ -30,7 +44,7 @@ internal sealed class Ctx
     /// <summary>A state for the rules of a table, whose only slot is the row being written.</summary>
     public Ctx ForRules(int cache) => new()
     {
-        Root = Root, Session = Session, Params = [], Rows = new SqlValue[]?[1], Cache = new object?[cache], Now = Now, Cancel = Cancel, Deadline = Deadline
+        Root = Root, Session = Session, Params = [], Rows = new SqlValue[]?[1], Cache = new object?[cache], Now = Now, Cancel = Cancel, Deadline = Deadline, Fit = Fit
     };
 }
 

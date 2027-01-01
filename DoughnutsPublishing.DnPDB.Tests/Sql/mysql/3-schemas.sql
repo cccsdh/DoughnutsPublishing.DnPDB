@@ -1,0 +1,454 @@
+## Creating tables
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20) NOT NULL DEFAULT 'x', n INT DEFAULT -1 COMMENT 'a number', t TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, KEY (name), UNIQUE KEY u (n, name), INDEX part (name(3) DESC)) ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='first'
+
+INSERT INTO a (name) VALUES ('p'), ('q')
+
+INSERT INTO a VALUES (NULL, 'r', 5, NULL), (0, 's', 6, NULL), (20, 't', 7, NULL), (DEFAULT, DEFAULT, DEFAULT, NULL)
+
+SELECT id, name, n FROM a ORDER BY id
+--> 10 | p | -1
+--> 11 | q | -1
+--> 12 | r | 5
+--> 13 | s | 6
+--> 20 | t | 7
+--> 21 | x | -1
+
+SELECT LAST_INSERT_ID()
+--> 12
+
+INSERT INTO a (name, n) VALUES ('t', 7)
+--> error 23000 1062
+
+INSERT INTO a (name) VALUES (NULL)
+--> error 23000 1048
+
+CREATE TABLE a (id INT)
+--> error 42S01 1050
+
+CREATE TABLE IF NOT EXISTS a (id INT)
+
+CREATE TABLE b (id INT, id INT)
+--> error 42S21 1060
+
+CREATE TABLE b (id INT AUTO_INCREMENT)
+--> error 42000 1075
+
+CREATE TABLE b (id INT AUTO_INCREMENT, k INT, KEY (id))
+
+INSERT INTO b (k) VALUES (1), (2)
+
+SELECT * FROM b
+--> 1 | 1
+--> 2 | 2
+
+CREATE TABLE c (id INT PRIMARY KEY, PRIMARY KEY (id))
+--> error 42000 1068
+
+CREATE TABLE c (id INT, KEY x (id), KEY x (id))
+--> error 42000 1061
+
+CREATE TABLE c (id INT, KEY (nope))
+--> error 42000 1072
+
+CREATE TABLE c (id INT DEFAULT 'abc')
+--> error 42000 1067
+
+CREATE TABLE c (id INT NOT NULL DEFAULT NULL)
+--> error 42000 1067
+
+CREATE TABLE c (t TEXT DEFAULT 'abc')
+--> error 42000 1101
+
+CREATE TABLE c (t TEXT, KEY (t))
+--> error 42000 1170
+
+CREATE TABLE c (t VARCHAR(10) AUTO_INCREMENT PRIMARY KEY)
+--> error 42000 1063
+
+CREATE TABLE c (t TEXT DEFAULT ('abc'), u VARCHAR(36) DEFAULT (UPPER('q')), n INT NOT NULL, e ENUM('a','b') NOT NULL, KEY (t(5)), UNIQUE KEY (u(1)))
+
+INSERT INTO c (n) VALUES (1)
+
+INSERT INTO c (n, u) VALUES (1, 'QX')
+--> error 23000 1062
+
+INSERT INTO c (u) VALUES ('Z')
+--> error HY000 1364
+
+INSERT INTO c (n, u) VALUES (1, 'z'), (NULL, 'y')
+--> error 23000 1048
+
+SELECT * FROM c
+--> abc | Q | 1 | a
+
+DROP TABLE a, nope
+--> error 42S02 1051
+
+DROP TABLE IF EXISTS b, nope
+
+SELECT * FROM b
+--> error 42S02 1146
+
+SELECT nope FROM a
+--> error 42S22 1054
+
+DROP TABLE a, c
+
+SELECT * FROM a
+--> error 42S02 1146
+
+## Foreign keys
+CREATE TABLE p (id INT PRIMARY KEY, code VARCHAR(10) UNIQUE, z INT)
+
+CREATE TABLE k (id INT PRIMARY KEY, p_id INT, code VARCHAR(10), CONSTRAINT fk_p FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (code) REFERENCES p (code) ON DELETE SET NULL)
+
+INSERT INTO p VALUES (1, 'a', 1), (2, 'b', 2)
+
+INSERT INTO k VALUES (1, 1, 'A'), (2, 2, 'b')
+
+INSERT INTO k VALUES (3, 9, NULL)
+--> error 23000 1452
+
+UPDATE p SET id = 5 WHERE id = 1
+--> count 1
+
+SELECT * FROM k ORDER BY id
+--> 1 | 5 | A
+--> 2 | 2 | b
+
+UPDATE p SET code = 'q' WHERE id = 2
+--> error 23000 1451
+
+DELETE FROM p WHERE id = 5
+--> count 1
+
+SELECT * FROM k ORDER BY id
+--> 2 | 2 | b
+
+DROP TABLE p
+--> error HY000 3730
+
+TRUNCATE TABLE p
+--> error 42000 1701
+
+CREATE TABLE m (id INT, FOREIGN KEY (id) REFERENCES nope (id))
+--> error HY000 1824
+
+CREATE TABLE m (id INT, FOREIGN KEY (id) REFERENCES p (z))
+--> error HY000 6125
+
+CREATE TABLE m (id BIGINT, FOREIGN KEY (id) REFERENCES p (id))
+--> error HY000 3780
+
+CREATE TABLE m (id INT, CONSTRAINT fk_p FOREIGN KEY (id) REFERENCES p (id))
+--> error HY000 1826
+
+CREATE TABLE m (id INT NOT NULL, FOREIGN KEY (id) REFERENCES p (id) ON DELETE SET NULL)
+--> error HY000 1830
+
+CREATE TABLE m (id INT, FOREIGN KEY (id, id) REFERENCES p (id))
+--> error 42S21 1060
+
+CREATE TABLE m (id INT REFERENCES p (id))
+
+INSERT INTO m VALUES (99)
+--> error 23000 1452
+
+SET foreign_key_checks = 0
+
+INSERT INTO m VALUES (99)
+
+CREATE TABLE late (id INT, FOREIGN KEY (id) REFERENCES later (id))
+
+INSERT INTO late VALUES (1)
+
+SET foreign_key_checks = 1
+
+CREATE TABLE later (id INT PRIMARY KEY)
+
+INSERT INTO late VALUES (2)
+--> error 23000 1452
+
+INSERT INTO later VALUES (2)
+
+INSERT INTO late VALUES (2)
+
+ALTER TABLE late DROP INDEX id
+--> error HY000 1553
+
+ALTER TABLE late DROP COLUMN id
+--> error 42000 1090
+
+ALTER TABLE later DROP COLUMN id
+--> error 42000 1090
+
+ALTER TABLE late DROP FOREIGN KEY late_ibfk_1
+
+ALTER TABLE late DROP FOREIGN KEY late_ibfk_1
+--> error 42000 1091
+
+ALTER TABLE late ADD CONSTRAINT late_fk FOREIGN KEY (id) REFERENCES later (id)
+--> error 23000 1452
+
+DROP TABLE later, late
+
+## Checks and generated columns
+CREATE TABLE g (id INT PRIMARY KEY, w INT CHECK (w > 0), h INT, area INT AS (w * h) STORED, twice INT GENERATED ALWAYS AS (w * 2) VIRTUAL, CONSTRAINT tall CHECK (h < 100), CHECK (w < h) NOT ENFORCED)
+
+INSERT INTO g (id, w, h) VALUES (1, 2, 3), (2, 5, 4)
+
+SELECT * FROM g
+--> 1 | 2 | 3 | 6 | 4
+--> 2 | 5 | 4 | 20 | 10
+
+INSERT INTO g (id, w, h) VALUES (3, 0, 3)
+--> error HY000 3819
+
+INSERT INTO g (id, w, h) VALUES (3, 1, 300)
+--> error HY000 3819
+
+INSERT INTO g VALUES (3, 1, 2, 3, 4)
+--> error HY000 3105
+
+INSERT INTO g VALUES (3, 1, 2, DEFAULT, DEFAULT)
+
+UPDATE g SET area = 5
+--> error HY000 3105
+
+ALTER TABLE g ALTER CHECK tall NOT ENFORCED
+
+INSERT INTO g (id, w, h) VALUES (4, 1, 300)
+
+ALTER TABLE g ALTER CHECK tall ENFORCED
+--> error HY000 3819
+
+ALTER TABLE g DROP CHECK tall
+
+ALTER TABLE g DROP CHECK tall
+--> error HY000 3821
+
+ALTER TABLE g DROP COLUMN w
+--> error HY000 3959
+
+ALTER TABLE g ADD CONSTRAINT id_big CHECK (id > 2)
+--> error HY000 3819
+
+SELECT * FROM g ORDER BY id
+--> 1 | 2 | 3 | 6 | 4
+--> 2 | 5 | 4 | 20 | 10
+--> 3 | 1 | 2 | 2 | 2
+--> 4 | 1 | 300 | 300 | 2
+
+## Changing tables
+CREATE TABLE t (a INT, b VARCHAR(10), c INT, KEY bc (b, c))
+
+INSERT INTO t VALUES (1, '10', 100), (2, '20', NULL)
+
+ALTER TABLE t ADD COLUMN d INT NOT NULL AFTER a, ADD e VARCHAR(5) DEFAULT 'e' FIRST, ADD COLUMN (f INT, g INT DEFAULT 7)
+
+SELECT * FROM t
+--> e | 1 | 0 | 10 | 100 | NULL | 7
+--> e | 2 | 0 | 20 | NULL | NULL | 7
+
+ALTER TABLE t MODIFY b INT NOT NULL, CHANGE c cc BIGINT AFTER e
+
+SELECT * FROM t
+--> e | 100 | 1 | 0 | 10 | NULL | 7
+--> e | NULL | 2 | 0 | 20 | NULL | 7
+
+ALTER TABLE t MODIFY cc BIGINT NOT NULL
+--> error 22004 1138
+
+ALTER TABLE t MODIFY e INT
+--> error HY000 1366
+
+ALTER TABLE t DROP COLUMN nope
+--> error 42000 1091
+
+ALTER TABLE t DROP INDEX nope
+--> error 42000 1091
+
+ALTER TABLE t ADD COLUMN a INT
+--> error 42S21 1060
+
+ALTER TABLE t DROP PRIMARY KEY
+--> error 42000 1091
+
+ALTER TABLE t ADD PRIMARY KEY (a), ADD UNIQUE (b)
+
+ALTER TABLE t ADD PRIMARY KEY (a)
+--> error 42000 1068
+
+ALTER TABLE t MODIFY a INT AUTO_INCREMENT
+
+INSERT INTO t (b) VALUES (30)
+--> error HY000 1364
+
+INSERT INTO t (b, d) VALUES (30, 1)
+
+SELECT * FROM t
+--> e | 100 | 1 | 0 | 10 | NULL | 7
+--> e | NULL | 2 | 0 | 20 | NULL | 7
+--> e | NULL | 3 | 1 | 30 | NULL | 7
+
+ALTER TABLE t DROP COLUMN b, DROP COLUMN f, RENAME COLUMN g TO h
+
+ALTER TABLE t ALTER COLUMN h SET DEFAULT 8
+
+INSERT INTO t (d) VALUES (4)
+
+SELECT * FROM t
+--> e | 100 | 1 | 0 | 7
+--> e | NULL | 2 | 0 | 7
+--> e | NULL | 3 | 1 | 7
+--> e | NULL | 4 | 4 | 8
+
+ALTER TABLE t RENAME TO t2
+
+RENAME TABLE t2 TO t3, t3 TO t4
+
+ALTER TABLE t4 AUTO_INCREMENT = 50
+
+INSERT INTO t4 (d) VALUES (5)
+
+SELECT MAX(a) FROM t4
+--> 50
+
+ALTER TABLE t4 DROP PRIMARY KEY
+--> error 42000 1075
+
+ALTER TABLE t4 MODIFY a INT NOT NULL, DROP PRIMARY KEY
+
+CREATE INDEX dd ON t4 (d)
+
+CREATE UNIQUE INDEX dd ON t4 (d)
+--> error 42000 1061
+
+CREATE UNIQUE INDEX dh ON t4 (h)
+--> error 23000 1062
+
+CREATE UNIQUE INDEX low ON t4 ((LOWER(e)), a)
+
+DROP INDEX dd ON t4
+
+ALTER TABLE t4 RENAME INDEX low TO lower_e
+
+ALTER TABLE t4 ENGINE = InnoDB, COMMENT 'x'
+
+ALTER TABLE t4 CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+
+SELECT COUNT(*) FROM t4 WHERE e = 'E'
+--> 0
+
+TRUNCATE t4
+
+SELECT COUNT(*) FROM t4
+--> 0
+
+## Copies and temporary tables
+CREATE TABLE s (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(10) NOT NULL DEFAULT 'n', at TIMESTAMP(3) NULL, UNIQUE (name))
+
+INSERT INTO s (name, at) VALUES ('a', '2024-01-02 03:04:05.678'), ('b', NULL)
+
+CREATE TABLE l LIKE s
+
+INSERT INTO l (name) VALUES ('a')
+
+INSERT INTO l (name) VALUES ('A')
+--> error 23000 1062
+
+SELECT * FROM l
+--> 1 | a | NULL
+
+CREATE TABLE q AS SELECT * FROM s
+
+SELECT * FROM q
+--> 1 | a | 2024-01-02 03:04:05.678
+--> 2 | b | NULL
+
+INSERT INTO q (at) VALUES (NULL)
+
+SELECT id, name FROM q ORDER BY id
+--> 0 | n
+--> 1 | a
+--> 2 | b
+
+CREATE TABLE r (extra INT DEFAULT 5, name CHAR(3), KEY (name)) SELECT name, id * 2 AS twice FROM s
+
+SELECT * FROM r
+--> 5 | a | 2
+--> 5 | b | 4
+
+CREATE TABLE r SELECT 1
+--> error 42S01 1050
+
+CREATE TEMPORARY TABLE s (x INT)
+
+INSERT INTO s VALUES (1)
+
+SELECT * FROM s
+--> 1
+
+DROP TEMPORARY TABLE s
+
+SELECT COUNT(*) FROM s
+--> 2
+
+CREATE TEMPORARY TABLE tmp SELECT id FROM s
+
+ALTER TABLE tmp ADD y INT DEFAULT 3
+
+SELECT * FROM tmp ORDER BY id
+--> 1 | 3
+--> 2 | 3
+
+TRUNCATE TABLE tmp
+
+SELECT COUNT(*) FROM tmp
+--> 0
+
+DROP TABLE tmp
+
+SELECT * FROM tmp
+--> error 42S02 1146
+
+## Views and databases
+CREATE TABLE t (a INT, b INT)
+
+INSERT INTO t VALUES (1, 2)
+
+CREATE VIEW v AS SELECT a, a + b AS s FROM t
+
+SELECT * FROM v
+--> 1 | 3
+
+CREATE VIEW v AS SELECT 1
+--> error 42S01 1050
+
+CREATE OR REPLACE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW v (x) AS SELECT b FROM t
+
+SELECT x FROM v
+--> 2
+
+ALTER VIEW v AS SELECT 5 AS five
+
+SELECT * FROM v
+--> 5
+
+CREATE VIEW w AS SELECT * FROM nope
+--> error 42S02 1146
+
+DROP VIEW w
+--> error 42S02 1051
+
+DROP VIEW IF EXISTS w
+
+DROP TABLE v
+--> error 42S02 1051
+
+DROP VIEW v, t
+--> error HY000 1347
+
+DROP TABLE t
+
+DROP VIEW v

@@ -31,6 +31,8 @@ internal sealed class Link : IDisposable
     public bool Broken { get; private set; }
     /// <summary>Whether the session had a transaction after the last request.</summary>
     public bool InTransaction { get; private set; }
+    /// <summary>How the session reads text, after SET sql_mode of MySQL.</summary>
+    public LexModes Modes { get; private set; }
 
     // ---- Connecting
 
@@ -203,7 +205,8 @@ internal sealed class Link : IDisposable
 
     private BinaryReader Answer(BinaryReader r)
     {
-        InTransaction = r.ReadBoolean();
+        var state = r.ReadByte();
+        (InTransaction, Modes) = ((state & 1) != 0, (LexModes)(state >> 1));
         return r.ReadBoolean() ? r : throw r.ReadError();
     }
 
@@ -239,9 +242,11 @@ internal sealed class RemoteSession : ISession
     private readonly Link _link;
     private StatementResult? _ready;
 
-    private RemoteSession(Target target, Link link, bool strict) => (_target, _link, Strict) = (target, link, strict);
+    private RemoteSession(Target target, Link link, bool strict, Dialect dialect) => (_target, _link, Strict, _dialect) = (target, link, strict, dialect);
 
     public bool Strict { get; }
+    private readonly Dialect _dialect;
+    public Dialect Dialect => _dialect.With(_link.Modes);
     public bool InTransaction => _link.InTransaction;
     public bool Broken => _link.Broken;
 
@@ -256,11 +261,12 @@ internal sealed class RemoteSession : ISession
             w.Write(s.LockTimeout < 0 ? -1 : s.LockTimeout * 1000);
             w.Write(s.Strict);
             w.Write(s.Create);
-        }, "08006", (link, _) => new RemoteSession(Target.Of(s), link, s.Strict), false, cancel);
+            Wire.WriteDialect(w, s.Dialect);
+        }, "08006", (link, r) => new RemoteSession(Target.Of(s), link, s.Strict, Dialect.Of((DnpDialect)r.ReadByte())), false, cancel);
 
     /// <summary>Asks something about a database, without opening it: Exists, Create or Delete.</summary>
     public static bool Ask(DnpDbConnectionStringBuilder s, Request request) =>
-        WithLink(true, s, request, w => w.Write(s.Database), request == Request.Exists ? "08006" : "08007", (_, r) => r.ReadBoolean(), true, default).GetAwaiter().GetResult();
+        WithLink(true, s, request, w => { w.Write(s.Database); if (request == Request.Create) Wire.WriteDialect(w, s.Dialect); }, request == Request.Exists ? "08006" : "08007", (_, r) => r.ReadBoolean(), true, default).GetAwaiter().GetResult();
 
     private static async ValueTask<T> WithLink<T>(bool sync, DnpDbConnectionStringBuilder s, Request request, Action<BinaryWriter> arguments, string lost, Func<Link, BinaryReader, T> use, bool giveBack, CancellationToken cancel)
     {
@@ -292,6 +298,7 @@ internal sealed class RemoteSession : ISession
     public void Save(string name) => _link.Call(Request.Save, w => w.Write(name));
     public void RollbackTo(string name) => _link.Call(Request.RollbackTo, w => w.Write(name));
     public void ReleaseSavepoint(string name) => _link.Call(Request.Release, w => w.Write(name));
+    public void Fail() => _link.Call(Request.Fail);
 
     public void Lock(string name, CancellationToken cancel) => _link.Call(Request.Lock, w => w.Write(name), cancel);
 
@@ -310,6 +317,7 @@ internal sealed class RemoteSession : ISession
     private static Action<BinaryWriter> Arguments(Script script, int index, SqlValue[] values, SqlType[] types, long deadline) => w =>
     {
         w.Write(script.Text);
+        w.Write((byte)script.Dialect.Modes);
         w.Write(index);
         w.Write(Left(deadline));
         w.Write7BitEncodedInt(types.Length);
@@ -333,12 +341,24 @@ internal sealed class RemoteSession : ISession
     private StatementResult Result(BinaryReader r, long deadline, CancellationToken cancel)
     {
         var affected = r.ReadInt32();
-        if (!r.ReadBoolean()) return new StatementResult(affected);
+        var messages = new string[r.Read7BitEncodedInt()];
+        for (var i = 0; i < messages.Length; i++) messages[i] = r.ReadString();
+        var outputs = new (int, SqlValue, SqlType)[r.Read7BitEncodedInt()];
+        for (var i = 0; i < outputs.Length; i++)
+        {
+            var (slot, type) = (r.Read7BitEncodedInt(), Store.ReadType(r));
+            outputs[i] = (slot, Store.ReadRow(r)[0], type);
+        }
+        var failure = r.ReadBoolean() ? r.ReadError() as DnpDbException : null;
+        var next = r.ReadInt32();
+        // Everything has run already, so what follows only has to be fetched
+        Func<StatementResult?>? more = next == 0 ? null : () => Result(_link.Call(Request.Next, w => w.Write(next), cancel), deadline, cancel);
+        if (!r.ReadBoolean()) return new StatementResult(affected) { Messages = messages, Outputs = outputs, Failure = failure, More = more };
         var cursor = r.ReadInt32();
         var cols = new Col[r.Read7BitEncodedInt()];
         for (var i = 0; i < cols.Length; i++) cols[i] = new Col(r.ReadString(), Store.ReadType(r), r.ReadBoolean());
         var rows = new RemoteRows(_link, cursor, r, cancel) { Deadline = deadline };
-        return new StatementResult(affected, cols, rows, d => rows.Deadline = d);
+        return new StatementResult(affected, cols, rows, d => rows.Deadline = d) { Messages = messages, Outputs = outputs, Failure = failure, More = more };
     }
 
     /// <summary>Rows that come in portions.</summary>
