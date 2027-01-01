@@ -5,7 +5,12 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 /// <summary>A type: one that is known, or the name of one, also as in t.c%TYPE and t%ROWTYPE.</summary>
 internal sealed record PsType(SqlType? Known, string[] Name, string? Percent, int Pos);
 
-internal sealed record PsParameter(string Name, ParameterMode Mode, PsType Type, Expr? Default, int Pos);
+internal sealed record PsParameter(string Name, ParameterMode Mode, PsType Type, Expr? Default, int Pos)
+{
+    public bool NotNull { get; init; }
+    /// <summary>The default of Firebird as it is written, with = or DEFAULT.</summary>
+    public string? Source { get; init; }
+}
 
 /// <summary>The head of a procedure or function.</summary>
 internal sealed record PsHead(string Name, bool IsFunction, List<PsParameter> Parameters, PsType? Returns, int Pos)
@@ -13,6 +18,9 @@ internal sealed record PsHead(string Name, bool IsFunction, List<PsParameter> Pa
     public bool Deterministic { get; init; }
     public bool Pipelined { get; init; }
     public bool AsInvoker { get; init; }
+    /// <summary>In Firebird, whether it has SUSPEND, and whether its value must not be NULL.</summary>
+    public bool Suspends { get; init; }
+    public bool ReturnsValue { get; init; }
 }
 
 internal abstract record PsDeclaration(string Name, int Pos);
@@ -36,6 +44,9 @@ internal sealed record PsTypeDeclaration(string Name, char Kind, List<PsVariable
 /// <summary>A procedure or function; without a body it is only announced.</summary>
 internal sealed record PsRoutine(PsHead Head, PsBlock? Body) : PsDeclaration(Head.Name, Head.Pos)
 {
+    /// <summary>In Firebird, where AS begins, and the end.</summary>
+    public int BodyAt { get; init; }
+    public int BodyEnd { get; init; }
     public bool Autonomous { get; init; }
 }
 
@@ -104,14 +115,15 @@ internal sealed record PsCurrentExpr(string[] Cursor) : Expr;
 /// <summary>A block that a client sends.</summary>
 internal sealed record PsBlockStatement(PsBlock Block) : Statement
 {
-    private (Catalog Catalog, Catalog? Temporary, string Types, PsCode Code)? _code;
+    // One object, so that other threads see all of it or nothing
+    private Tuple<Catalog, Catalog?, string, PsCode>? _code;
     /// <summary>Ready to run, with the catalog and the types of the parameters that there are now.</summary>
     public PsCode Code(Root root, string schema, SqlType[] types)
     {
         var key = schema + "\0" + Database.KeyOf(types);
-        if (_code is { } known && known.Catalog == root.Catalog && known.Temporary == root.Temporary?.Catalog && known.Types == key) return known.Code;
+        if (_code is { } known && known.Item1 == root.Catalog && known.Item2 == root.Temporary?.Catalog && known.Item3 == key) return known.Item4;
         var made = PsCompiler.Block(Block, root, schema, types);
-        _code = (root.Catalog, root.Temporary?.Catalog, key, made);
+        _code = Tuple.Create(root.Catalog, root.Temporary?.Catalog, key, made);
         return made;
     }
 
@@ -138,10 +150,17 @@ internal sealed record PsTrigger(string Name, ObjectName Table, TriggerTime Time
     public List<(TriggerTime Time, bool Row, PsBlock Body)> Parts { get; init; } = [];
     /// <summary>Where the body begins.</summary>
     public int BodyAt { get; init; }
+    public int BodyEnd { get; init; }
+    /// <summary>In Firebird, its place among those for the same event, what it is for if not for a table, and the definitions that DDL means.</summary>
+    public long Position { get; init; }
+    public string? On { get; init; }
+    public HashSet<string>? Ddl { get; init; }
+    public string EventText { get; init; } = "";
 }
 
 internal sealed record PsPackage(string Name, List<PsDeclaration> Declarations, List<PsNode>? Start, List<PsHandler> Handlers)
 {
+    public int At { get; init; }
     public bool AsInvoker { get; init; }
 }
 

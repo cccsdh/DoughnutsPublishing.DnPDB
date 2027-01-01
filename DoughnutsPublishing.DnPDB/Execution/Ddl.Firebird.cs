@@ -20,6 +20,7 @@ internal sealed partial class Ddl
             case AlterSequenceStatement x: AlterSequenceFb(x); return 0;
             case CreateDomainStatement x: CreateDomainFb(x); return 0;
             case FbDomainStatement x: foreach (var step in x.Steps) AlterDomainFb(x, step); return 0;
+            case FbUnitStatement x: UnitFb(x); return 0;
             case FbObjectStatement x: PutObject(x); return 0;
             case FbCommentStatement x: CommentFb(x); return 0;
             case DropStatement x: DropFb(x); return 0;
@@ -245,7 +246,9 @@ internal sealed partial class Ddl
             }
             case DropConstraint a when Array.Find(t.Columns, x => x.DefaultName == a.Name) is { } x: Redefine(With(t, x with { Nullable = true, DefaultName = null })); return;
             case DropColumn a:
+                var before = _root;
                 Alter(t, a);
+                CheckUsersFb(before, a.Name);
                 Forget($"COLUMN:{t.Name}.{a.Name}");
                 return;
             case RenameColumn a:
@@ -452,6 +455,7 @@ internal sealed partial class Ddl
                 if (index.Constraint) throw Err.Make("2BP01", $"The index {name} belongs to a constraint.");
                 Rebuild(owner, owner with { Indexes = [.. owner.Indexes.Where(i => i.Name != index.Name)] });
                 break;
+            case "PROCEDURE" or "FUNCTION" or "PACKAGE" or "PACKAGE BODY" or "TRIGGER": DropUnitFb(s.Kind, name); break;
             case "SEQUENCE":
                 if (SequenceFb(name) == null) { if (s.IfExists) return; throw Err.Make("42704", $"Generator not found: {name}"); }
                 _root = _root.WithCatalog(Catalog.Without(Main, Catalog.SequenceName(name)).Without(Main, DuckDef.Key('G', name)));
@@ -461,7 +465,9 @@ internal sealed partial class Ddl
                 var old = Catalog.Find(Main, name);
                 if (old == null && s.IfExists) return;
                 if (s.Kind == "TABLE" && old is not TableDef || s.Kind == "VIEW" && old is not ViewDef) throw Err.Make("42P01", $"{(s.Kind == "VIEW" ? "View" : "Table")} {name} does not exist");
+                var before = _root;
                 Drop(s);
+                CheckUsersFb(before, name);
                 _root = _root.WithCatalog(Catalog.Without(Main, DuckDef.Key('V', name)));
                 break;
         }

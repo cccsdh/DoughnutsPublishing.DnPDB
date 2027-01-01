@@ -232,6 +232,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (limit is not { Ties: true } && InOrder(op, keys, limit != null) is { } ordered) op = ordered;
             else return new Sort(op, [.. keys], limit);
         }
+        if (limit != null) ProcedureRows.Stop(op, limit);
         return limit == null ? op : new LimitOp(op, limit);
     }
 
@@ -699,6 +700,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         var system = _dialect.Oracle ? Meant(n.Name) : n.Name;
         if (_dialect.Views?.Invoke(system.Schema ?? (_dialect.Postgres ? "pg_catalog" : schema), system.Name) is { } own)
             return new From(new LeafRel(slot, null, new Computed(slot, own.Name, RowsOf(own))), [new Source(alias, n.Alias == null ? n.Name.Schema : null, slot, Rename(own.Cols, n.Columns, alias))], []);
+        if (_dialect.Firebird && root.Catalog is var _ && ProcedureFb(n.Name, [], n.Alias, n.Columns, n.Pos) is { } rows) return rows;
         if (_dialect.Duck && n.Name.Schema == null && DuckDbFiles.FunctionFor(n.Name.Name) is { } reader)
         {
             var call = new FunctionExpr(reader.ToUpperInvariant(), [new LiteralExpr(SqlValue.Str(n.Name.Name), SqlType.VarChar)]) { Pos = n.Pos };

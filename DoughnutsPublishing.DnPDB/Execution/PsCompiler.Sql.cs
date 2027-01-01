@@ -7,7 +7,7 @@ internal sealed partial class PsCompiler
     private sealed class Into(PsTarget[] targets, bool bulk)
     {
         // How the columns of the last rows are converted, since the same come again
-        private (Col[] Cols, PsConversion[] How, bool Whole)? _known;
+        private Tuple<Col[], PsConversion[], bool>? _known;
         public bool Bulk => bulk;
 
         /// <summary>Whether rows with these columns fit. Where they are known only later, the run says so.</summary>
@@ -18,11 +18,11 @@ internal sealed partial class PsCompiler
 
         private (Col[], PsConversion[] How, bool Whole) How(Col[] cols)
         {
-            if (_known is { } k && ReferenceEquals(k.Cols, cols)) return k;
+            if (_known is { } k && ReferenceEquals(k.Item1, cols)) return (k.Item1, k.Item2, k.Item3);
             if (!Fits(cols)) throw Ps.Error(targets.Length < cols.Length ? 913 : 947, targets.Length < cols.Length ? "too many values" : "not enough values");
             var whole = IsWhole(cols);
             var how = cols.Select((c, i) => PsConversion.Of(c.Type, whole ? Of(0).Fields![i].Type : Of(i))).ToArray();
-            _known = (cols, how, whole);
+            _known = Tuple.Create(cols, how, whole);
             return (cols, how, whole);
         }
 

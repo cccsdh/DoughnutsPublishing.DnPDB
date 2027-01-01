@@ -79,7 +79,7 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
             if (!_behavior.HasFlag(CommandBehavior.SchemaOnly)) _ahead = result.Next();
             _peeked = true;
             _hasRows = _ahead != null;
-            if (_ahead != null && !_took && _script.Dialect.Postgres) { _command.Take(_ahead, result.Cols); _took = true; }
+            if (_ahead != null && !_took && (_script.Dialect.Postgres || _script.Dialect.Firebird)) { _command.Take(_ahead, result.Cols); _took = true; }
             return true;
         }
         catch (Exception ex) { throw Failed(ex); }

@@ -32,7 +32,7 @@ internal sealed partial class Session
             // The provider counts 0 rows for what changes none
             return r.Cols == null ? r.Affected < 0 ? new StatementResult(0) { Messages = r.Messages } : r : new StatementResult(r.Affected, r.Cols, new StatedRows(r), r.Extend, r.Watch) { Messages = r.Messages };
         }
-        catch (DnpDbException ex) { throw FirebirdErrors.Translated(ex, defines); }
+        catch (DnpDbException ex) { throw FirebirdErrors.Shown(FirebirdErrors.Translated(ex, defines)); }
     }
 
     // Values of .NET as Firebird has them: times have four decimals, and a Guid is 16 bytes
@@ -77,7 +77,7 @@ internal sealed partial class Session
                 Current = row;
                 return true;
             }
-            catch (DnpDbException ex) { throw FirebirdErrors.Translated(ex); }
+            catch (DnpDbException ex) { throw FirebirdErrors.Shown(FirebirdErrors.Translated(ex)); }
         }
     }
 }

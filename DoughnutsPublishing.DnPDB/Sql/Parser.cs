@@ -37,12 +37,13 @@ internal sealed partial class Parser
             var statements = new List<Statement>();
             while (true)
             {
-                while (p.TrySymbol(";")) { }
+                while (p._term == null ? p.TrySymbol(";") : p.EndStatement()) { }
                 if (p.Current.Kind == TokenKind.End) break;
-                p._writes = p._assigns = false;
+                p._writes = p._assigns = p._changedTerm = false;
                 var start = p.Current.Start;
                 var s = p.ParseStatement();
-                if (p.Current.Kind != TokenKind.End && !p.IsSymbol(";")) throw p.Unexpected();
+                if (p._changedTerm) continue;
+                if (p.Current.Kind != TokenKind.End && !p.AtTerm && !(dialect.Firebird && p.Previous.Text == ";")) throw p.Unexpected();
                 statements.Add(s with { Writes = p._writes, Assigns = p._assigns, Text = sql[start..p.Previous.End] });
             }
             return new Script(sql, statements, p._parameters) { Dialect = dialect };
@@ -800,6 +801,13 @@ internal sealed partial class Parser
         if (_dialect.TSql) TSqlTableHints();
         if (_dialect.Oracle) OracleSample();
         if (_dialect.MySql && TryWords("PARTITION")) NameList();
+        if (_dialect.Firebird && TrySymbol("("))
+        {
+            List<Expr> args = IsSymbol(")") ? [] : Separated(ParseExpr);
+            ExpectSymbol(")");
+            var (called, names) = Correlation();
+            return new FunctionTable(name.Name, args, null, called, names) { Pos = position, Call = new FunctionExpr(name.Name, args) { Path = name.Schema == null ? null : [name.Schema, name.Name], Pos = position } };
+        }
         if (IsSymbol("(")) throw Err.Unsupported("A table function", position);
         var (alias, columns) = Correlation();
         if (_dialect.TSql) TSqlTableHints();
@@ -811,6 +819,7 @@ internal sealed partial class Parser
     private (string?, List<string>?) Correlation()
     {
         string? alias = null;
+        if (_fb != null && Is("AS") && IsAt(1, "CURSOR")) return (null, null);
         if (_dialect.Oracle && Is("AS") && !IsAt(1, "OF")) throw Err.Syntax("AS cannot stand before the alias of a table.", Current.Start).As(3048);
         if (Try("AS")) alias = Name();
         else if (IsAlias && !Is("CROSS")) alias = Name();

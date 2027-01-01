@@ -25,7 +25,7 @@ internal sealed partial class Session
                 if (Dialect.Oracle) CheckChanging(plan);
                 c = Within(plan);
                 // What it reads must not change under it
-                if (plan.Writes || plan.First.Length > 0) c.Before = root.Freeze();
+                if (plan.Writes || plan.First.Length > 0 || Dialect.Firebird && plan.Calls && _writing) c.Before = root.Freeze();
                 else c.Before = seen;
                 if (plan.First.Length > 0)
                 {

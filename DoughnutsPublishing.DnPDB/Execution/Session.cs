@@ -553,7 +553,12 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 return new StatementResult(-1, [new Col("PLAN", SqlType.VarChar, false)], lines.GetEnumerator());
             }
         }
-        if (s.Writes || s.Temporary) return Write(s, values, types, deadline, cancel);
+        if (s is FbRunStatement run && _tx is { ReadOnly: true })
+        {
+            try { return RunPsql(run, Context(Own(Seen), null, values, deadline, cancel, types), values, types); }
+            catch (NeedsWriting) { throw Err.Make("25006", "The transaction is read only."); }
+        }
+        if (s.Writes || s.Temporary || s is FbRunStatement) return Write(s, values, types, deadline, cancel);
         var root = Seen;
         var ask = Dialect.Duck ? Asking(root, values, deadline, cancel) : null;
         if (s is CallRoutineStatement or DoStatement) return CallsWriter(s, root, types) ? Write(s, values, types, deadline, cancel) : CallPg(s, Own(root), values, types, deadline, cancel);
@@ -582,7 +587,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         if (Dialect.MySql) c.Fit = !IsStrict || s is ChangeStatement { Ignores: true } ? Fit.Nearest : Fit.Strict;
         if (_attached.Count > 0 && plan.Change != null) foreach (var t in plan.Change.Changed) NeedsWritable(t.Schema);
         // Functions change data while the statement reads it
-        if (plan.Writes || Dialect.Postgres && plan.First.Length > 0) before = c.Before = root.Freeze();
+        if (plan.Writes || Dialect.Postgres && plan.First.Length > 0 || Dialect.Firebird && plan.Calls) before = c.Before = root.Freeze();
         if (plan.First.Length > 0)
         {
             // In DuckDB, each change sees those before it
@@ -630,6 +635,11 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
             if (_temporary != null) root = root.With(_temporary.Fork(null));
             StatementResult result;
             if (s is QueryStatement or ChangeStatement) result = Changed(s, root, values, types, deadline, cancel, _tx?.Work ?? database.Committed);
+            else if (s is FbRunStatement block)
+            {
+                _shared.Clear();
+                result = RunPsql(block, Context(root, null, values, deadline, cancel, types), values, types);
+            }
             else if (s is CallRoutineStatement or DoStatement)
             {
                 if (_tx == null) _committing = root;

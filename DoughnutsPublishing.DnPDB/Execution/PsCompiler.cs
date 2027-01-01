@@ -68,6 +68,7 @@ internal sealed partial class PsCompiler
 
     public void Unit(PsUnitCode code)
     {
+        if (_root.Catalog.Dialect.Firebird) { UnitFb(code); return; }
         PsUnit unit;
         try { unit = code.Def.Parsed; }
         catch (DnpDbException ex) { code.Error = Wrapped(ex, 0); return; }

@@ -225,6 +225,93 @@ public class FirebirdTests
     }
 
     [TestMethod]
+    public void ProceduresAreCalledByTheirName()
+    {
+        using var db = Open();
+        Scalar(db, "CREATE PROCEDURE p (a INTEGER, b VARCHAR(10) = 'x') RETURNS (s INTEGER, t VARCHAR(20)) AS BEGIN s = a * 2; t = b || a; END");
+        using var c = db.CreateCommand();
+        (c.CommandText, c.CommandType) = ("p", CommandType.StoredProcedure);
+        c.Parameters.Add(new DnpDbParameter("a", 4));
+        var s = new DnpDbParameter("s", DbType.Int32) { Direction = ParameterDirection.Output };
+        var t = new DnpDbParameter("t", DbType.String) { Direction = ParameterDirection.Output };
+        c.Parameters.Add(s);
+        c.Parameters.Add(t);
+        c.ExecuteNonQuery();
+        Assert.AreEqual(8, s.Value);
+        Assert.AreEqual("x4", t.Value);
+        c.Parameters.Insert(1, new DnpDbParameter("b", "y"));
+        Assert.AreEqual(8, c.ExecuteScalar());
+        Assert.AreEqual("y4", t.Value);
+    }
+
+    [TestMethod]
+    public void SetTermSeparatesStatements()
+    {
+        using var db = Open();
+        Scalar(db, "CREATE TABLE t (id INTEGER); SET TERM ^ ; CREATE PROCEDURE p AS DECLARE i INTEGER = 0; BEGIN WHILE (i < 3) DO BEGIN i = i + 1; INSERT INTO t VALUES (:i); END END^ EXECUTE PROCEDURE p^ SET TERM ; ^ INSERT INTO t VALUES (9);");
+        Assert.AreEqual(4L, Scalar(db, "SELECT COUNT(*) FROM t"));
+        // Without it, a block still is one statement
+        Scalar(db, "EXECUTE BLOCK AS BEGIN DELETE FROM t WHERE id = 1; DELETE FROM t WHERE id = 2; END; INSERT INTO t VALUES (10)");
+        Assert.AreEqual(3L, Scalar(db, "SELECT COUNT(*) FROM t"));
+    }
+
+    [TestMethod]
+    public void BlocksTakeParametersAndSayWhereTheyFail()
+    {
+        using var db = Open();
+        using var c = db.CreateCommand();
+        c.CommandText = "EXECUTE BLOCK (a INTEGER = @a, b INTEGER = @b) RETURNS (r INTEGER) AS\nBEGIN\n  r = a / b;\n  SUSPEND;\nEND";
+        c.Parameters.Add(new DnpDbParameter("a", 12));
+        c.Parameters.Add(new DnpDbParameter("b", 4));
+        Assert.AreEqual(3, c.ExecuteScalar());
+        c.Parameters[1].Value = 0;
+        var ex = Assert.ThrowsExactly<DnpDbException>(() => c.ExecuteScalar());
+        Assert.AreEqual(335544321, ex.Number);
+        StringAssert.Contains(ex.Message, "At block line: 3, col: 3");
+    }
+
+    [TestMethod]
+    public void OnlyReadingNeedsNoRightToWrite()
+    {
+        using var db = Open();
+        Scalar(db, "CREATE TABLE t (id INTEGER)");
+        Scalar(db, "CREATE FUNCTION f RETURNS INTEGER AS BEGIN INSERT INTO t VALUES (1); RETURN ROW_COUNT; END");
+        using (var c = db.CreateCommand())
+        {
+            c.CommandText = "SET TRANSACTION READ ONLY";
+            c.ExecuteNonQuery();
+        }
+        Assert.AreEqual(5, Scalar(db, "EXECUTE BLOCK RETURNS (r INTEGER) AS BEGIN SELECT COUNT(*) + 5 FROM t INTO r; SUSPEND; END"));
+        Assert.AreEqual(335544361, Assert.ThrowsExactly<DnpDbException>(() => Scalar(db, "SELECT f() FROM RDB$DATABASE")).Number);
+        Scalar(db, "ROLLBACK");
+        Assert.AreEqual(1, Scalar(db, "SELECT f() FROM RDB$DATABASE"));
+        Assert.AreEqual(1L, Scalar(db, "SELECT COUNT(*) FROM t"));
+    }
+
+    [TestMethod]
+    public void FilesKeepPrograms()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"dnpdb-{Guid.NewGuid():N}.db");
+        try
+        {
+            using (var db = new DnpDbConnection($"File={file};Dialect=FIREBIRD"))
+            {
+                db.Open();
+                Scalar(db, "CREATE FUNCTION twice (n INTEGER) RETURNS INTEGER AS BEGIN RETURN n * 2; END");
+                Scalar(db, "CREATE PROCEDURE upto (n INTEGER) RETURNS (i INTEGER) AS BEGIN i = 0; WHILE (i < n) DO BEGIN i = i + 1; SUSPEND; END END");
+                Scalar(db, "CREATE VIEW v AS SELECT twice(i) AS t FROM upto(4)");
+            }
+            using (var db = new DnpDbConnection($"File={file}"))
+            {
+                db.Open();
+                Assert.AreEqual(20L, Scalar(db, "SELECT SUM(t) FROM v"));
+                Assert.AreEqual(335544351, Assert.ThrowsExactly<DnpDbException>(() => Scalar(db, "DROP FUNCTION twice")).Number);
+            }
+        }
+        finally { File.Delete(file); }
+    }
+
+    [TestMethod]
     public void TemporaryTablesBelongToTheirConnection()
     {
         using var db = Open();

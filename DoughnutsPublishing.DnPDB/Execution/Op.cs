@@ -552,6 +552,8 @@ internal sealed class Project : Op
     private readonly X[] _items;
     private readonly int _slot;
 
+    public Op Child => _child;
+
     public Project(Op child, X[] items, int slot)
     {
         (_child, _items, _slot) = (child, items, slot);

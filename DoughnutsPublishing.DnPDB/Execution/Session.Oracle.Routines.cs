@@ -331,6 +331,7 @@ internal sealed partial class Session
             return rows;
         });
         if (changes.Count == 0) return;
+        if (Dialect.Firebird) _shared.Add(changes);
         for (var a = _alone; a != null; a = a.Next)
         {
             if (a.Tx is { } tx)

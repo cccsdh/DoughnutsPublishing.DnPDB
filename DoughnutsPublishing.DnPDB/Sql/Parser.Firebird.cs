@@ -164,6 +164,7 @@ internal sealed partial class Parser
 
     private Expr? FirebirdPrimary(Token t)
     {
+        if (_fb != null && FbPrimary(t) is { } own) return own;
         switch (t.Text)
         {
             // In the check of a domain
@@ -260,6 +261,8 @@ internal sealed partial class Parser
                 while (Current.Kind == TokenKind.Word) Mode(ref level, ref only);
                 return new TransactionStatement(TxAction.Begin, null, level ?? IsolationLevel.Snapshot) { ReadOnly = only };
             }
+            case "SET" when IsAt(1, "TERM"): return FirebirdTerm();
+            case "EXECUTE": return FirebirdExecute();
             case "SET" when IsAt(1, "STATISTICS") && IsAt(2, "INDEX"):
                 _i += 3;
                 _writes = true;

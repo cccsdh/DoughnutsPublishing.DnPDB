@@ -11,10 +11,13 @@ internal sealed record UnitDef(string Schema, string Name, string Kind, string S
 
     /// <summary>The name in the catalog. Bodies and triggers do not get in the way of tables and programs.</summary>
     public static string Key(string kind, string name) => kind switch { "PACKAGE BODY" => "\0b:" + name, "TRIGGER" => "\0t:" + name, _ => name };
-    public string OwnKey => Key(Kind, Name);
+    public string OwnKey => IsFb ? FbKey(Kind, Name) : Key(Kind, Name);
+    /// <summary>In Firebird, a procedure cannot have the name of a table, but all others can.</summary>
+    public static string FbKey(string kind, string name) => kind switch { "FUNCTION" => "\0f:" + name, "PACKAGE" => "\0k:" + name, _ => Key(kind, name) };
+    public bool IsFb { get; init; }
 
     private PsUnit? _parsed;
-    public PsUnit Parsed => _parsed ??= Parser.ParseUnit(Sql);
+    public PsUnit Parsed => _parsed ??= IsFb ? Parser.ParseFbUnit(Sql) : Parser.ParseUnit(Sql);
 
     public bool Equals(UnitDef? other) => ReferenceEquals(this, other);
     public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);

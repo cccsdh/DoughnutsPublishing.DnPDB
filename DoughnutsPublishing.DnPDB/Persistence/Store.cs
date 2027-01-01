@@ -693,7 +693,7 @@ internal sealed class Store : IDisposable
         if (more) Many(w, [.. catalog.Procedures], p => { w.Write(p.Schema); w.Write(p.Name); w.Write(p.Sql); });
         if (my) Many(w, [.. catalog.Programs], p => WriteProgram(w, p));
         if (ora) Many(w, [.. catalog.Synonyms], y => { w.Write(y.Schema); w.Write(y.Name); w.Write(y.Target); w.Write(y.TargetName); });
-        if (ora) Many(w, [.. catalog.Units], u =>
+        if (ora || fire) Many(w, [.. catalog.Units], u =>
         {
             foreach (var x in new[] { u.Schema, u.Name, u.Kind, u.Sql }) w.Write(x);
             Text(w, u.On?.Schema);
@@ -799,11 +799,11 @@ internal sealed class Store : IDisposable
         foreach (var v in Many(r, () => new ViewDef(r.ReadString(), r.ReadString(), Many(r, r.ReadString), r.ReadString()) { Path = pg ? Text(r) : null, Triggers = pg ? ReadTriggers(r) : [], Check = ora || fire ? Text(r) : null, CheckName = ora ? Text(r) : null, Comment = ora ? Text(r) : null })) catalog = catalog.With(v.Schema, v.Name, v);
         if (more) foreach (var p in Many(r, () => new ProcedureDef(r.ReadString(), r.ReadString(), r.ReadString()))) catalog = catalog.With(p.Schema, p.Name, p);
         if (ora) foreach (var y in Many(r, () => new SynonymDef(r.ReadString(), r.ReadString(), r.ReadString(), r.ReadString()))) catalog = catalog.With(y.Schema, y.Name, y);
-        if (ora) foreach (var u in Many(r, () =>
+        if (ora || fire) foreach (var u in Many(r, () =>
         {
             var u = new UnitDef(r.ReadString(), r.ReadString(), r.ReadString(), r.ReadString());
             var (schema, name) = (Text(r), Text(r));
-            return u with { On = name == null ? null : (schema!, name), Disabled = r.ReadBoolean(), Number = r.ReadInt64() };
+            return u with { IsFb = fire, On = name == null ? null : (schema!, name), Disabled = r.ReadBoolean(), Number = r.ReadInt64() };
         })) catalog = catalog.With(u.Schema, u.OwnKey, u);
         if (my) foreach (var p in Many(r, () => ReadProgram(r))) catalog = catalog.With(p.Schema, ProgramDef.Key(p.Kind, p.Name), p);
         if (duck || fire) foreach (var d in Many(r, () => new DuckDef(r.ReadString(), r.ReadChar(), r.ReadString(), r.ReadString(), Text(r), r.ReadInt64()))) catalog = catalog.With(d.Schema, DuckDef.Key(d.Kind, d.Name), d);

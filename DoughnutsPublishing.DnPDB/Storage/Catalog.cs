@@ -141,9 +141,9 @@ internal sealed record ViewDef(string Schema, string Name, string[]? Columns, st
     public string? CheckName { get; init; }
     public string? Comment { get; init; }
     public TriggerDef[] Triggers { get; init; } = [];
-    // With its text, since a changed copy gets this too
-    private (string Sql, Query Query)? _query;
-    public Query Query(Dialect dialect) => _query is { } q && q.Sql == Sql ? q.Query : (_query = (Sql, Parser.ParseQuery(Sql, dialect))).Value.Query;
+    // With its text, since a changed copy gets this too. One object, so that other threads see all of it or nothing.
+    private Tuple<string, Query>? _query;
+    public Query Query(Dialect dialect) => _query is { } q && q.Item1 == Sql ? q.Item2 : (_query = Tuple.Create(Sql, Parser.ParseQuery(Sql, dialect))).Item2;
 }
 
 internal sealed record TriggerDef(string Name, TriggerTime Time, TriggerEvent Events, bool Row, string Schema, string Function)
@@ -177,12 +177,12 @@ internal sealed record ProgramDef(string Schema, string Name, char Kind, string 
     public static string Key(char kind, string name) => $"\0{kind}:{name}";
 
     // Whether running it can change data, also by what it calls
-    private (Catalog Catalog, bool Writes)? _writes;
+    private Tuple<Catalog, bool>? _writes;
     public bool Writes(Catalog catalog)
     {
-        if (_writes is { } known && known.Catalog == catalog) return known.Writes;
+        if (_writes is { } known && known.Item1 == catalog) return known.Item2;
         var writes = Any(this, catalog, []);
-        _writes = (catalog, writes);
+        _writes = Tuple.Create(catalog, writes);
         return writes;
 
         static bool Any(ProgramDef p, Catalog catalog, HashSet<ProgramDef> seen) =>

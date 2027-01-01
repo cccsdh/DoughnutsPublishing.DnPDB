@@ -137,16 +137,13 @@ internal sealed partial class Parser
 
     private (Expr? Where, List<SortItem>? Order, Expr? Skip, Expr? Limit) Which()
     {
-        var where = Try("WHERE") ? PsCurrentRow() ?? ParseExpr() : null;
+        var where = Try("WHERE") ? FbCurrentRow() ?? ParseExpr() : null;
         FirebirdPlan();
         var order = Try("ORDER", "BY") ? ParseSortList() : null;
         var (skip, limit) = Is("ROWS") ? FirebirdLimits() : default;
         if (Try("SKIP")) Expect("LOCKED");
         return (where, order, skip, limit);
     }
-
-    /// <summary>WHERE CURRENT OF a cursor, which only PSQL has.</summary>
-    private Expr? PsCurrentRow() => null;
 
     private ChangeStatement FirebirdMerge()
     {

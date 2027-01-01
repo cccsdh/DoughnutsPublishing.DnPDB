@@ -73,6 +73,7 @@ internal sealed partial class Binder
     {
         if (_dialect.MySql && AliasMy(e, scope) is { } named) return named;
         if (e.Json != null && !(e.Parts.Length == 3 && IsVariable(e.Parts[0])) && DottedOra(e, scope) is { } inside) return inside;
+        if (_dialect.Firebird && (scope.IsProgram || e.Parts[0].StartsWith(':'))) return OfProgramFb(e) ?? throw Err.Make("42703", $"Column unknown {string.Join('.', e.Parts).TrimStart(':')}", e.Pos);
         if (_dialect.Firebird && e.Name == "RDB$DB_KEY") return DbKeyFb(e, scope) ?? throw Err.Make("42703", "Column unknown RDB$DB_KEY", e.Pos);
         if (_dialect.Oracle && e.Name == "ROWID" && RowIdOra(e, scope) is { } id) return id;
         for (var s = scope; s != null; s = s.Parent)
@@ -113,6 +114,7 @@ internal sealed partial class Binder
         // i.f is also f(i)
         if (_dialect.Postgres && e.Parts.Length == 2 && root.Catalog.HasRoutines && WholeRow(e.Parts[0], scope) is { } whole && User(new FunctionExpr(e.Name.ToUpperInvariant(), []) { Called = new ObjectName(null, e.Name), Pos = e.Pos }, [whole]) is { Routine.Head.IsSet: false } call) return Value(call);
         if (_dialect.Postgres && e.Parts.Length > 1 && !InView(e.Parts[^2])) throw Err.Make("42P01", $"There is no {e.Parts[^2]} in FROM.", e.Pos);
+        if (_dialect.Firebird && e.Parts.Length == 2 && OfProgramFb(e) is { } field) return field;
         if (_dialect.Oracle && NameOra(e, scope) is { } own) return own;
         if (_dialect.Oracle && scope.IsProgram) throw Pls(201, $"identifier '{string.Join('.', e.Parts)}' must be declared", e.Pos);
         var known = new List<string>();
@@ -805,6 +807,7 @@ internal sealed partial class Binder
     {
         if (f.Name == "GROUPING") return GroupingOf(f, scope);
         if (_dialect.Oracle && CallOra(f, scope) is { } routine) return routine;
+        if (_dialect.Firebird && CallFb(f, scope) is { } called) return called;
         if (_dialect.Oracle && (PseudoOra(f, scope) ?? SpecialOra(f, scope)) is { } pseudo) return pseudo;
         if (f.Over != null) return Window(f, scope);
         if (WindowNames.Contains(f.Name)) throw Err.Make("42P20", $"{f.Name} needs OVER (...).", f.Pos);

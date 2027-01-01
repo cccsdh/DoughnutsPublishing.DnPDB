@@ -21,7 +21,7 @@ public sealed class DnpDbCommand : DbCommand
         get => _timeout ?? Connection?.DefaultTimeout ?? 30;
         set => _timeout = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
     }
-    /// <summary>Only databases with the dialect of SQL Server, PostgreSQL, MySQL or Oracle have procedures.</summary>
+    /// <summary>Only databases with the dialect of SQL Server, PostgreSQL, MySQL, Oracle or Firebird have procedures.</summary>
     public override CommandType CommandType
     {
         get;
@@ -50,7 +50,7 @@ public sealed class DnpDbCommand : DbCommand
     {
         if (string.IsNullOrWhiteSpace(CommandText)) throw new InvalidOperationException("The command has no text.");
         var session = (Connection ?? throw new InvalidOperationException("The command has no connection.")).Require();
-        if (!session.Dialect.TSql && !session.Dialect.Postgres && !session.Dialect.MySql && !session.Dialect.Oracle && (CommandType != CommandType.Text || Parameters.HasOutput)) throw new NotSupportedException("Only databases with the dialect of SQL Server, PostgreSQL, MySQL or Oracle have procedures and output parameters.");
+        if (!session.Dialect.TSql && !session.Dialect.Postgres && !session.Dialect.MySql && !session.Dialect.Oracle && !session.Dialect.Firebird && (CommandType != CommandType.Text || Parameters.HasOutput)) throw new NotSupportedException("Only databases with the dialect of SQL Server, PostgreSQL, MySQL or Oracle have procedures and output parameters.");
         var text = CommandType == CommandType.StoredProcedure ? Call(session.Dialect) : CommandText;
         try { return Database.ScriptFor(text, session.Strict, session.Dialect); }
         catch (DnpDbException ex)
@@ -69,6 +69,7 @@ public sealed class DnpDbCommand : DbCommand
         if (dialect.Postgres) return CallPg();
         if (dialect.MySql) return CallMy();
         if (dialect.Oracle) return CallOra(dialect);
+        if (dialect.Firebird) return CallFb(dialect);
         var name = Parser.TryName(CommandText.Trim(), dialect) ?? throw Err.Syntax($"'{CommandText}' is not the name of a procedure.", 0);
         var text = new System.Text.StringBuilder("EXEC ");
         var arguments = new List<string>();
@@ -122,6 +123,14 @@ public sealed class DnpDbCommand : DbCommand
             else arguments.Add($"{p.PlainName} => :{p.PlainName}");
         }
         return $"BEGIN {result}{name}{(arguments.Count == 0 ? "" : $"({string.Join(", ", arguments)})")}; END;";
+    }
+
+    // EXECUTE PROCEDURE p(@a, ?): the parameters that go in count by their place. Those that go out get the values of the row.
+    private string CallFb(Dialect dialect)
+    {
+        if (Parser.TryName(CommandText.Trim(), dialect) == null) throw Err.Syntax($"'{CommandText}' is not the name of a procedure.", 0);
+        var arguments = Parameters.Cast<DnpDbParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput).Select(p => p.PlainName.Length == 0 ? "?" : "@" + p.PlainName);
+        return $"EXECUTE PROCEDURE {CommandText.Trim()}({string.Join(", ", arguments)})";
     }
 
     private const string Unnamed = "PARAMETER_NO_";

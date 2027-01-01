@@ -158,6 +158,7 @@ internal sealed partial class Binder
         var scope = new Scope(outer, ctes) { Sources = [.. before.SelectMany(b => b.Sources)], Merged = [.. before.SelectMany(b => b.Merged)], Place = "FROM" };
         var args = f.Args.Select(a => Bind(a, scope)).ToArray();
         if (_dialect.Oracle && f.Name == "TABLE") return Unnested(f, args[0]);
+        if (_dialect.Firebird) return ProcedureFb(new ObjectName(((FunctionExpr)f.Call!).Path?[0], f.Name), [.. args], f.Alias, f.Columns, f.Pos) ?? throw Err.Make("42883", $"Procedure unknown {f.Name}", f.Pos);
         if (f.Json != null)
         {
             var at = NewSlot();

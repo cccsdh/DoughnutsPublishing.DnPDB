@@ -8,14 +8,17 @@ internal sealed partial class Parser
 
     private Statement? FirebirdDefinition()
     {
+        var first = _i;
         switch (Current.Text)
         {
             case "CREATE" or "RECREATE":
             {
                 var mode = _tokens[_i++].Text == "RECREATE" ? FbMode.Recreate : Try("OR") ? FbMode.CreateOrAlter : FbMode.Create;
                 if (mode == FbMode.CreateOrAlter) Expect("ALTER");
-                return Created(mode);
+                return Current.Kind == TokenKind.Word && Current.Text is "PROCEDURE" or "FUNCTION" or "TRIGGER" or "PACKAGE" ? FbCreate(mode, first) : Created(mode);
             }
+            case "ALTER" when Peek() is { Kind: TokenKind.Word, Text: "PROCEDURE" or "FUNCTION" or "PACKAGE" }: _i++; return FbCreate(FbMode.Alter, first);
+            case "ALTER" when IsAt(1, "TRIGGER"): _i++; _writes = true; return FbAlterTrigger();
             case "ALTER": _i++; return Altered();
             case "DROP": _i++; return Dropped();
             case "COMMENT": _i++; Expect("ON"); return Commented();
@@ -380,6 +383,10 @@ internal sealed partial class Parser
             case "TABLE" or "VIEW" or "INDEX" or "SEQUENCE" or "GENERATOR" or "DOMAIN" or "EXCEPTION" or "COLLATION":
                 _i++;
                 return new DropStatement(kind == "GENERATOR" ? "SEQUENCE" : kind, QualifiedName("a name"), false, false);
+            case "PROCEDURE" or "FUNCTION" or "TRIGGER" or "PACKAGE":
+                _i++;
+                if (kind == "PACKAGE" && Try("BODY")) kind += " BODY";
+                return new DropStatement(kind, QualifiedName("a name"), false, false);
             case "ROLE" or "USER" or "SHADOW" or "MAPPING" or "GLOBAL": return Nothing();
         }
         throw Unexpected("what to drop");

@@ -220,6 +220,7 @@ internal sealed partial class Parser
                 if (_dialect.TSql && t.Text.Length > 0 && t.Value.IsTrue) return new ParamExpr(TSqlVariable(t)) { Pos = t.Start };
                 if (t.Text.Length > 0 && t.Value.IsTrue) Extension("A parameter with @", t.Start);
                 if (_ps?.Rows != null && PsRow(t) is { } field) return field;
+                if (_fb != null) return _sql[t.Start] == ':' ? FbVariable(t) : throw Unexpected("an expression");
                 var index = t.Text.Length == 0 ? -1 : _parameters.FindIndex(p => string.Equals(p, t.Text, StringComparison.OrdinalIgnoreCase));
                 if (index < 0)
                 {
@@ -387,6 +388,12 @@ internal sealed partial class Parser
         // SYSIBM.LENGTH(x)
         if (_dialect.Db2Syntax && parts is ["SYSIBM" or "SYSFUN", _] && IsSymbol("(")) return ParseCall(Previous);
         if (_dialect.Oracle && PsPathCall(parts, first) is { } path) return path;
+        if (_dialect.Firebird && (parts.Count == 2 || first.Kind == TokenKind.Quoted) && TrySymbol("("))
+        {
+            List<Expr> given = IsSymbol(")") ? [] : Separated(ParseExpr);
+            ExpectSymbol(")");
+            return new FunctionExpr(parts[^1], given) { Path = parts.Count == 1 ? null : [.. parts], Pos = first.Start, Shown = parts[^1] };
+        }
         if ((_dialect.Db2Syntax || _dialect.Oracle) && parts.Count > 1 && Previous is { Kind: TokenKind.Word, Text: "NEXTVAL" or "CURRVAL" })
         {
             var sequence = new ObjectName(parts.Count > 2 ? parts[0] : null, parts[^2]);

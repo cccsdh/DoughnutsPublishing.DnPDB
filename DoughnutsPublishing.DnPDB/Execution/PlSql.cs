@@ -168,11 +168,13 @@ internal sealed class PsRun(Session session, Ctx? outer, SqlValue[] parameters, 
     public DnpDbException? Failed;
     /// <summary>How many blocks with handlers are around what runs.</summary>
     public int Guards;
+    /// <summary>In Firebird, how deep procedures call each other, and how many rows were changed.</summary>
+    public int Depth, Changed;
     /// <summary>The types of the parameters.</summary>
     public SqlType[] Types { get; init; } = [];
     private int _ticks;
 
-    public PsRun(Ctx c) : this(c.Session, c, [], c.Deadline, c.Cancel) { }
+    public PsRun(Ctx c) : this(c.Session, c, [], c.Deadline, c.Cancel) => Depth = c.Frame?.Run.Depth ?? 0;
 
     /// <summary>The run that an expression belongs to: that of its program, or a new one if it stands in a statement of SQL.</summary>
     public static PsRun Of(Ctx c) => c.Frame is { } f && ReferenceEquals(f.Ctx, c) ? f.Run : new PsRun(c);
@@ -194,11 +196,17 @@ internal sealed class PsFrame
     public object? Target;
     public SqlValue Returned;
     public List<SqlValue>? Piped;
+    /// <summary>In Firebird, the rows of SUSPEND, after how many of them it ends, and ROW_COUNT.</summary>
+    public List<SqlValue[]>? Rows;
+    public long Most = long.MaxValue;
+    public int Touched;
+    private readonly bool _isFirebird;
 
     public PsFrame(PsLevel level, PsFrame? outer, PsRun run)
     {
         (Outer, Run, Values) = (outer, run, level.Count == 0 ? [] : new SqlValue[level.Count]);
         var session = run.Session;
+        _isFirebird = session.Dialect.Firebird;
         Ctx = new Ctx
         {
             Root = run.Outer?.Root ?? session.Seen, Session = session, Params = run.Parameters, Rows = new SqlValue[]?[level.Binder.Slots], Cache = new object?[level.Binder.Caches], Now = DateTimeOffset.UtcNow,
@@ -209,7 +217,7 @@ internal sealed class PsFrame
     /// <summary>The same variables in another run.</summary>
     public PsFrame(PsFrame other, PsRun run)
     {
-        (Outer, Run, Values) = (other.Outer, run, other.Values);
+        (Outer, Run, Values, _isFirebird) = (other.Outer, run, other.Values, other._isFirebird);
         Ctx = new Ctx
         {
             Root = other.Ctx.Root, Session = run.Session, Params = run.Parameters, Rows = new SqlValue[]?[other.Ctx.Rows.Length], Cache = new object?[other.Ctx.Cache.Length], Now = DateTimeOffset.UtcNow,
@@ -222,6 +230,12 @@ internal sealed class PsFrame
     {
         if (x is XConst k) return k.Value;
         Fresh();
+        if (_isFirebird)
+        {
+            // What a subquery found before can be different now
+            if (x.HasSubquery) Array.Clear(Ctx.Cache);
+            return x.Eval(Ctx);
+        }
         try { return x.Eval(Ctx); }
         catch (DnpDbException ex) when (Ps.IsConversion(ex)) { throw Ps.InProgram(ex); }
     }
@@ -239,7 +253,8 @@ internal sealed class PsFrame
     private void Fresh()
     {
         Ctx.Root = Run.Outer?.Root ?? Run.Session.Seen;
-        Ctx.Now = DateTimeOffset.UtcNow;
+        // In Firebird, the time stands still for the whole statement
+        Ctx.Now = _isFirebird && Run.Outer is { } outer ? outer.Now : DateTimeOffset.UtcNow;
     }
 }
 
