@@ -104,17 +104,25 @@ internal sealed partial class Session
     }
 
     // Those that change nothing here, with the only values that are true
-    private static readonly Dictionary<string, string[]> Settled = new()
+    private static Dictionary<string, string[]> Settled => Settled_.All;
+    private static class Settled_
     {
-        ["NLS_LANGUAGE"] = ["AMERICAN", "ENGLISH"], ["NLS_TERRITORY"] = ["AMERICA"], ["NLS_DATE_LANGUAGE"] = ["AMERICAN", "ENGLISH"], ["NLS_CALENDAR"] = ["GREGORIAN"], ["NLS_NUMERIC_CHARACTERS"] = [".,", ". "],
-        ["NLS_SORT"] = ["BINARY"], ["NLS_COMP"] = ["BINARY"], ["NLS_CURRENCY"] = ["$"], ["NLS_ISO_CURRENCY"] = ["AMERICA"], ["NLS_NCHAR_CONV_EXCP"] = ["FALSE", "TRUE"]
-    };
+        public static readonly Dictionary<string, string[]> All = new()
+        {
+            ["NLS_LANGUAGE"] = ["AMERICAN", "ENGLISH"], ["NLS_TERRITORY"] = ["AMERICA"], ["NLS_DATE_LANGUAGE"] = ["AMERICAN", "ENGLISH"], ["NLS_CALENDAR"] = ["GREGORIAN"], ["NLS_NUMERIC_CHARACTERS"] = [".,", ". "],
+            ["NLS_SORT"] = ["BINARY"], ["NLS_COMP"] = ["BINARY"], ["NLS_CURRENCY"] = ["$"], ["NLS_ISO_CURRENCY"] = ["AMERICA"], ["NLS_NCHAR_CONV_EXCP"] = ["FALSE", "TRUE"]
+        };
+    }
     // Those that say nothing about results
-    private static readonly HashSet<string> Ignored =
-    [
-        "OPTIMIZER_MODE", "CURSOR_SHARING", "STATISTICS_LEVEL", "SQL_TRACE", "TRACEFILE_IDENTIFIER", "PLSQL_WARNINGS", "PLSQL_OPTIMIZE_LEVEL", "PLSQL_CODE_TYPE", "PLSQL_CCFLAGS", "DDL_LOCK_TIMEOUT", "WORKAREA_SIZE_POLICY",
-        "SORT_AREA_SIZE", "HASH_AREA_SIZE", "SKIP_UNUSABLE_INDEXES", "OPTIMIZER_INDEX_COST_ADJ", "RECYCLEBIN", "MAX_DUMP_FILE_SIZE", "TIMED_STATISTICS", "CONTAINER", "NLS_LENGTH_SEMANTICS"
-    ];
+    private static HashSet<string> Ignored => Ignored_.All;
+    private static class Ignored_
+    {
+        public static readonly HashSet<string> All =
+        [
+            "OPTIMIZER_MODE", "CURSOR_SHARING", "STATISTICS_LEVEL", "SQL_TRACE", "TRACEFILE_IDENTIFIER", "PLSQL_WARNINGS", "PLSQL_OPTIMIZE_LEVEL", "PLSQL_CODE_TYPE", "PLSQL_CCFLAGS", "DDL_LOCK_TIMEOUT", "WORKAREA_SIZE_POLICY",
+            "SORT_AREA_SIZE", "HASH_AREA_SIZE", "SKIP_UNUSABLE_INDEXES", "OPTIMIZER_INDEX_COST_ADJ", "RECYCLEBIN", "MAX_DUMP_FILE_SIZE", "TIMED_STATISTICS", "CONTAINER", "NLS_LENGTH_SEMANTICS"
+        ];
+    }
 
     private void SetOra((string Name, string Value)[] all)
     {

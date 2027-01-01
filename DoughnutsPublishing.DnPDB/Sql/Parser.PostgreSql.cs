@@ -5,12 +5,16 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 /// <summary>What PostgreSQL adds to types, expressions, queries and changes.</summary>
 internal sealed partial class Parser
 {
-    private static readonly HashSet<string> PostgresReserved = new(
-        ("ALL ANALYSE ANALYZE AND ANY ARRAY AS ASC ASYMMETRIC AUTHORIZATION BINARY BOTH CASE CAST CHECK COLLATE COLLATION COLUMN CONCURRENTLY CONSTRAINT CREATE CROSS " +
-         "CURRENT_CATALOG CURRENT_DATE CURRENT_ROLE CURRENT_SCHEMA CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER DEFAULT DEFERRABLE DESC DISTINCT DO ELSE END EXCEPT FALSE " +
-         "FETCH FOR FOREIGN FREEZE FROM FULL GRANT GROUP HAVING ILIKE IN INITIALLY INNER INTERSECT INTO IS ISNULL JOIN LATERAL LEADING LEFT LIKE LIMIT LOCALTIME LOCALTIMESTAMP " +
-         "NATURAL NOT NOTNULL NULL OFFSET ON ONLY OR ORDER OUTER OVERLAPS PLACING PRIMARY REFERENCES RETURNING RIGHT SELECT SESSION_USER SIMILAR SOME SYMMETRIC SYSTEM_USER TABLE " +
-         "TABLESAMPLE THEN TO TRAILING TRUE UNION UNIQUE USER USING VARIADIC VERBOSE WHEN WHERE WINDOW WITH").Split(' '));
+    private static HashSet<string> PostgresReserved => PostgresReserved_.All;
+    private static class PostgresReserved_
+    {
+        public static readonly HashSet<string> All = new(
+            ("ALL ANALYSE ANALYZE AND ANY ARRAY AS ASC ASYMMETRIC AUTHORIZATION BINARY BOTH CASE CAST CHECK COLLATE COLLATION COLUMN CONCURRENTLY CONSTRAINT CREATE CROSS " +
+             "CURRENT_CATALOG CURRENT_DATE CURRENT_ROLE CURRENT_SCHEMA CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER DEFAULT DEFERRABLE DESC DISTINCT DO ELSE END EXCEPT FALSE " +
+             "FETCH FOR FOREIGN FREEZE FROM FULL GRANT GROUP HAVING ILIKE IN INITIALLY INNER INTERSECT INTO IS ISNULL JOIN LATERAL LEADING LEFT LIKE LIMIT LOCALTIME LOCALTIMESTAMP " +
+             "NATURAL NOT NOTNULL NULL OFFSET ON ONLY OR ORDER OUTER OVERLAPS PLACING PRIMARY REFERENCES RETURNING RIGHT SELECT SESSION_USER SIMILAR SOME SYMMETRIC SYSTEM_USER TABLE " +
+             "TABLESAMPLE THEN TO TRAILING TRUE UNION UNIQUE USER USING VARIADIC VERBOSE WHEN WHERE WINDOW WITH").Split(' '));
+    }
 
     public static bool IsPostgresReserved(string word) => PostgresReserved.Contains(word.ToUpperInvariant());
 
@@ -189,10 +193,10 @@ internal sealed partial class Parser
     {
         var left = PgRange();
         // Comparisons cannot be chained
-        if (Current.Kind != TokenKind.Symbol || !Comparisons.TryGetValue(Current.Text, out var op)) return left;
+        if (Current.Kind != TokenKind.Symbol || !IsComparison(Current.Text, out var op)) return left;
         var position = _tokens[_i++].Start;
         var compared = PgAnyAll(left, XArith.Symbol(op), false, position) ?? new BinaryExpr(op, left, PgRange()) { Pos = position };
-        if (_dialect.Duck && Current.Kind == TokenKind.Symbol && Comparisons.ContainsKey(Current.Text)) throw Err.Syntax("Chained comparisons are not supported, use AND to combine comparisons", Current.Start);
+        if (_dialect.Duck && Current.Kind == TokenKind.Symbol && IsComparison(Current.Text, out _)) throw Err.Syntax("Chained comparisons are not supported, use AND to combine comparisons", Current.Start);
         return compared;
     }
 
@@ -204,7 +208,7 @@ internal sealed partial class Parser
         if (StartsQuery(1) || StartsNestedQuery())
         {
             var query = ParenthesizedQuery();
-            return Comparisons.TryGetValue(op, out var known) ? new QuantifiedExpr(left, known, all, query) { Pos = position } : new AnyArrayExpr(left, op, all, not, new ArrayQueryExpr(query) { Pos = position }) { Pos = position };
+            return IsComparison(op, out var known) ? new QuantifiedExpr(left, known, all, query) { Pos = position } : new AnyArrayExpr(left, op, all, not, new ArrayQueryExpr(query) { Pos = position }) { Pos = position };
         }
         ExpectSymbol("(");
         var inside = IsSymbol("(");
@@ -312,7 +316,7 @@ internal sealed partial class Parser
         static Expr Applied(string op, Expr l, Expr r, int position) => op switch
         {
             "||" => new BinaryExpr(BinOp.Concat, l, r) { Pos = position },
-            _ when Comparisons.TryGetValue(op, out var compare) => new BinaryExpr(compare, l, r) { Pos = position },
+            _ when IsComparison(op, out var compare) => new BinaryExpr(compare, l, r) { Pos = position },
             "+" or "-" or "*" or "/" => new BinaryExpr(op switch { "+" => BinOp.Add, "-" => BinOp.Sub, "*" => BinOp.Mul, _ => BinOp.Div }, l, r) { Pos = position },
             _ => new FunctionExpr(op, [l, r]) { Pos = position }
         };

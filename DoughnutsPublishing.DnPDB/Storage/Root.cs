@@ -57,16 +57,14 @@ internal sealed class TableData
             id = row[Def.RowIdColumn].Bits;
             if (Rows.TryGet(id, out _)) throw Duplicate(Def.PrimaryKey!, row);
         }
-        else id = row[^1].IsNull ? NextRowId++ : row[^1].Bits;
+        else id = row[^1].IsNull ? NextRowId : row[^1].Bits;
+        var numbered = Def.RowIdColumn < 0 && row[^1].IsNull;
         row[^1] = SqlValue.Int(id);
+        // Nothing changes before all is checked
         for (var i = 0; i < Indexes.Length; i++)
-        {
-            if (Indexes[i] is not { } tree) continue;
-            var index = Def.Indexes[i];
-            var key = KeyOf(index, row);
-            if (index.Unique && !index.Deferrable && !Escapes(index, key)) CheckUnique(tree, i, key, row);
-            tree.Set(key, id);
-        }
+            if (Indexes[i] is { } tree && Def.Indexes[i] is { Unique: true, Deferrable: false } index && KeyOf(index, row) is var key && !Escapes(index, key)) CheckUnique(tree, i, key, row);
+        if (numbered) NextRowId++;
+        for (var i = 0; i < Indexes.Length; i++) Indexes[i]?.Set(KeyOf(Def.Indexes[i], row), id);
         Rows.Set(id, row);
     }
 
@@ -130,6 +128,18 @@ internal sealed class TableData
         var c = tree.Seek(key[..^1]);
         while (c.Next() && StartsWith(c.Key, key, key.Length - 1))
             if (filter == null || Rows.TryGet(c.Value, out var other) && filter(other)) throw Duplicate(Def.Indexes[i], row);
+    }
+
+    /// <summary>Whether a new version of a row leaves all indexes as they are.</summary>
+    public bool KeepsKeys(SqlValue[] old, SqlValue[] row)
+    {
+        if (Def.RowIdColumn >= 0 && old[^1].Bits != row[Def.RowIdColumn].Bits) return false;
+        foreach (var index in Def.Indexes)
+        {
+            if (index.Filter != null) return false;
+            foreach (var c in index.Columns) if (!SqlValue.Same(old[c], row[c])) return false;
+        }
+        return true;
     }
 
     public void Delete(SqlValue[] row)
@@ -256,6 +266,30 @@ internal sealed class Root
     public List<(int Table, SqlValue[] Row, bool Deleted)>? Log { get; }
     /// <summary>Whether a table was emptied without logging its rows.</summary>
     public bool Truncated;
+    // ---- A version that nobody looks at can become the next one in place, which saves copying a path through every tree
+
+    private const int Free = 0, Kept = 1, Gone = 2;
+    private int _state;
+    private Root? _before;
+
+    /// <summary>Keeps this version as it is, for a reader or a savepoint. False if it has just become the next one.</summary>
+    public bool Hold() => Volatile.Read(ref _state) == Kept || Interlocked.CompareExchange(ref _state, Kept, Free) != Gone;
+
+    /// <summary>Says which version this one was made from, for <see cref="Continue"/>.</summary>
+    public void Follow(Root? before) => _before = before;
+
+    /// <summary>Goes on with the nodes of the version before, if nobody holds it. Only for a change that either fails before it writes anything or not at all.</summary>
+    public void Continue()
+    {
+        if (_before == null || Interlocked.CompareExchange(ref _before._state, Gone, Free) != Free) { _before = null; return; }
+        _token = _before._token;
+        Continues = true;
+    }
+    public bool Continues { get; private set; }
+
+    /// <summary>The change failed before it wrote anything, so the version before is still good.</summary>
+    public void GiveBack() { if (Continues && _before != null) Volatile.Write(ref _before._state, Free); }
+
     /// <summary>The temporary tables of the session that looks at this version. Their ids are below zero.</summary>
     public Root? Temporary { get; set; }
     // While temporary tables are defined, the database whose types and functions they can use
@@ -284,6 +318,7 @@ internal sealed class Root
     /// <summary>The version as it is now. This one goes on changing.</summary>
     public Root Freeze()
     {
+        if (!Continues) _before = null;
         // Whoever has no token of its own copies before it writes
         _token = new();
         return new(Catalog, (TableData?[])_tables.Clone(), Log) { Truncated = Truncated, Temporary = Temporary?.Freeze() };

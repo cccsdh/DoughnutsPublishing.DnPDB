@@ -10,6 +10,8 @@ public sealed class DnpDbCommand : DbCommand
 {
     private int? _timeout;
     private volatile CancellationTokenSource? _running;
+    private sealed record Parsed(string Text, bool Strict, Dialect Dialect, Script Script);
+    private Parsed? _parsed;
 
     public DnpDbCommand() { }
     public DnpDbCommand(string commandText, DnpDbConnection? connection = null) { CommandText = commandText; Connection = connection; }
@@ -52,7 +54,13 @@ public sealed class DnpDbCommand : DbCommand
         var session = (Connection ?? throw new InvalidOperationException("The command has no connection.")).Require();
         if (!session.Dialect.TSql && !session.Dialect.Postgres && !session.Dialect.MySql && !session.Dialect.Oracle && !session.Dialect.Firebird && (CommandType != CommandType.Text || Parameters.HasOutput)) throw new NotSupportedException("Only databases with the dialect of SQL Server, PostgreSQL, MySQL or Oracle have procedures and output parameters.");
         var text = CommandType == CommandType.StoredProcedure ? Call(session.Dialect) : CommandText;
-        try { return Database.ScriptFor(text, session.Strict, session.Dialect); }
+        if (_parsed is { } last && ReferenceEquals(last.Text, text) && last.Strict == session.Strict && ReferenceEquals(last.Dialect, session.Dialect)) return last.Script;
+        try
+        {
+            var script = Database.ScriptFor(text, session.Strict, session.Dialect);
+            _parsed = new Parsed(text, session.Strict, session.Dialect, script);
+            return script;
+        }
         catch (DnpDbException ex)
         {
             // There, any error ends the transaction
@@ -195,10 +203,10 @@ public sealed class DnpDbCommand : DbCommand
             if (k < 0 && script.Dialect.MySql) { types[i] = SqlType.Null with { Variant = Variant.Variable }; continue; }
             if (k < 0 && script.Dialect.TSql) throw Err.Make("42P02", $"The variable @{name} is not declared, and there is no parameter with this name.");
             if (k < 0 || k >= Parameters.Count) throw Err.Make("07001", name == null ? $"Parameter {i + 1} has no value." : $"Parameter {name} has no value.") is var missing && script.Dialect.Oracle ? OracleErrors.Translated(missing) : missing;
-            var p = (DnpDbParameter)Parameters[k];
+            var p = Parameters.At(k);
             (values[i], types[i]) = Clr.From(p.Direction is ParameterDirection.Output or ParameterDirection.ReturnValue ? null : p.Value, p.Declared);
         }
-        var source = _running = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        var source = _running = cancel.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(cancel) : new CancellationTokenSource();
         return new DnpDbDataReader(this, Connection!, script, values, types, behavior, CommandTimeout, source, cancel);
     }
 
