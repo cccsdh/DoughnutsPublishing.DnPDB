@@ -149,6 +149,7 @@ internal sealed partial class Binder
     private From OfFunction(FunctionTable f, Scope? outer, Cte_? ctes, List<From> before)
     {
         if (_dialect.Postgres) return OfFunctionPg(f, outer, ctes, before);
+        if (_dialect.Duck) return OfFunctionDuck(f, outer, ctes, before);
         var scope = new Scope(outer, ctes) { Sources = [.. before.SelectMany(b => b.Sources)], Merged = [.. before.SelectMany(b => b.Merged)], Place = "FROM" };
         var args = f.Args.Select(a => Bind(a, scope)).ToArray();
         if (_dialect.Oracle && f.Name == "TABLE") return Unnested(f, args[0]);

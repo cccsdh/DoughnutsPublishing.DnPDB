@@ -63,7 +63,7 @@ public class SqlScriptTests
 
     internal static string Run(DnpDbConnection db, string sql, string expected = "")
     {
-        var said = new List<string>();
+        var (said, duck) = (new List<string>(), db.ConnectionString.Contains("DUCKDB", StringComparison.OrdinalIgnoreCase));
         void Hear(object? _, DnpDbInfoMessageEventArgs e) => said.Add("! " + e.Message);
         db.InfoMessage += Hear;
         try
@@ -74,7 +74,7 @@ public class SqlScriptTests
             var rows = new List<string>();
             do
             {
-                while (r.Read()) rows.Add(string.Join(" | ", Enumerable.Range(0, r.FieldCount).Select(i => Text(r, i))));
+                while (r.Read()) rows.Add(string.Join(" | ", Enumerable.Range(0, r.FieldCount).Select(i => duck ? DuckText(r, i) : Text(r, i))));
             }
             while (r.NextResult());
             // What was said comes last, if the script shows it
@@ -91,12 +91,18 @@ public class SqlScriptTests
     internal static string Text(DnpDbDataReader r, int i) =>
         r.GetDataTypeName(i) == "INTERVAL" && r.GetFieldType(i) == typeof(TimeSpan) && !r.IsDBNull(i) && r.GetFieldValue<DnpDbInterval>(i) is var v ? $"{v.Months}m {v.Days}d {v.Time:c}" : Text(r.GetValue(i));
 
+    // As DuckDB's provider for .NET has the values: DateTime in UTC for a time with a zone, and TimeSpan for an interval
+    private static string DuckText(DnpDbDataReader r, int i) =>
+        Text(r.GetValue(i)) + (r.GetDataTypeName(i) is "TIMESTAMPTZ" or "TIMESTAMP WITH TIME ZONE" && !r.IsDBNull(i) ? "+00:00" : "");
+
     private static string Text(object? value) => value switch
     {
         null or DBNull => "NULL",
         bool b => b ? "TRUE" : "FALSE",
         byte[] b => "X'" + Convert.ToHexString(b) + "'",
         Array a => "{" + string.Join(",", a.Cast<object?>().Select(Text)) + "}",
+        System.Collections.IDictionary d => "{" + string.Join(",", d.Keys.Cast<object>().Select(k => $"{Text(k)}={Text(d[k])}")) + "}",
+        System.Collections.IList l => "{" + string.Join(",", l.Cast<object?>().Select(Text)) + "}",
         DateOnly d => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
         TimeOnly t => t.ToString("HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture),
         DateTime d => d.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture),

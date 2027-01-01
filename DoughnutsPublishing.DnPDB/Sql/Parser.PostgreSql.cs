@@ -292,6 +292,20 @@ internal sealed partial class Parser
         {
             position = Current.Start;
             if (PgOperator() is not { } op) return left;
+            if (_dialect.Duck && op == "->")
+            {
+                // What follows the arrow is all of an expression, unless the next thing is another arrow
+                var (at, known) = (_i, _parameters.Count);
+                var right = PgAdditive();
+                if (!IsSymbol("->") && !IsSymbol("->>"))
+                {
+                    _i = at;
+                    _parameters.RemoveRange(known, _parameters.Count - known);
+                    right = ParseExpr();
+                }
+                left = new FunctionExpr(op, [left, right]) { Pos = position };
+                continue;
+            }
             left = PgAnyAll(left, op, false, position) ?? Applied(op, left, PgAdditive(), position);
         }
 
@@ -387,13 +401,17 @@ internal sealed partial class Parser
                 _i++;
                 var from = IsSymbol(":") ? null : ParseExpr();
                 var slice = TrySymbol(":");
-                var to = slice && !IsSymbol("]") ? ParseExpr() : null;
+                // A dash stands for an open end: [:-:2]
+                var open = _dialect.Duck && slice && IsSymbol("-") && (IsSymbolAt(1, ":") || IsSymbolAt(1, "]")) && TrySymbol("-");
+                var to = slice && !open && !IsSymbol("]") && !IsSymbol(":") ? ParseExpr() : null;
+                var step = _dialect.Duck && slice && TrySymbol(":") ? ParseExpr() : null;
                 ExpectSymbol("]");
                 // The arguments of a trigger count from 0
                 if (_routine is { IsTrigger: true } && e is ColumnExpr { Parts: ["tg_argv"] } && from != null) from = new BinaryExpr(BinOp.Add, from, new LiteralExpr(SqlValue.Int(1), SqlType.Integer)) { Pos = position };
-                e = new IndexExpr(e, from, to, slice) { Pos = position };
+                e = new IndexExpr(e, from, to, slice) { Pos = position, Step = step };
                 continue;
             }
+            if (_dialect.Duck && IsSymbol(".") && Peek().Kind is TokenKind.Word or TokenKind.Quoted) { _i++; e = DuckMember(e, position); continue; }
             // (t).name, and (f(x)).name
             if (first is { Kind: TokenKind.Symbol, Text: "(" } && TrySymbol("."))
             {
@@ -570,12 +588,12 @@ internal sealed partial class Parser
         {
             case "EXTRACT":
             {
-                if (Current.Kind is not (TokenKind.Word or TokenKind.String)) throw Unexpected("a field");
-                var field = _tokens[_i++].Text.ToLowerInvariant();
+                if (Current.Kind is not (TokenKind.Word or TokenKind.String) && !(_dialect.Duck && Current.Kind == TokenKind.Quoted)) throw Unexpected("a field");
+                var field = _dialect.Duck ? DuckField(_tokens[_i++]) : _tokens[_i++].Text.ToLowerInvariant();
                 Expect("FROM");
                 var from = ParseExpr();
                 field = field switch { "iso_day_of_week" => "isodow", "day_of_week" => "dow", "day_of_year" => "doy", _ => field };
-                if (from is CastExpr { Type: { Code: SqlTypeCode.Interval, Scale: 7 } }) field = "epoch";
+                if (!_dialect.Duck && from is CastExpr { Type: { Code: SqlTypeCode.Interval, Scale: 7 } }) field = "epoch";
                 call = new FunctionExpr("EXTRACT", [new LiteralExpr(SqlValue.Str(field), SqlType.Clob), from]) { Pos = position };
                 break;
             }
@@ -644,7 +662,7 @@ internal sealed partial class Parser
                 var args = new List<Expr>();
                 List<string?>? names = null;
                 List<SortItem>? order = null;
-                var variadic = false;
+                var (variadic, ignore) = (false, false);
                 if (!(_dialect.Duck && IsAt(1, "COLUMNS") && IsSymbolAt(2, "(")) && TrySymbol("*")) star = true;
                 else if (!IsSymbol(")"))
                 {
@@ -661,9 +679,11 @@ internal sealed partial class Parser
                         args.Add(ParseExpr());
                     } while (TrySymbol(","));
                     if (Try("ORDER", "BY")) order = ParseSortList();
+                    if (_dialect.Duck && (Is("IGNORE") || Is("RESPECT")) && IsAt(1, "NULLS")) { ignore = Is("IGNORE"); _i += 2; }
                 }
                 if (name == "NEXTVAL" || name == "SETVAL") _writes = true;
-                call = new FunctionExpr(name == "LISTAGG" ? "STRING_AGG" : name, args) { Pos = position, Star = star, Distinct = distinct, WithinGroup = order, Called = called, Names = names, Variadic = variadic };
+                if (_dialect.Duck && name == "DATE" && args is [var day]) { ExpectSymbol(")"); return new CastExpr(day, SqlType.Date) { Pos = position }; }
+                call = new FunctionExpr(name == "LISTAGG" ? "STRING_AGG" : name, args) { Pos = position, Star = star, Distinct = distinct, WithinGroup = order, Called = called, Names = names, Variadic = variadic, IgnoreNulls = ignore };
                 break;
             }
         }

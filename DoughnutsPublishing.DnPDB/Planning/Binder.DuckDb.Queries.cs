@@ -64,7 +64,12 @@ internal sealed partial class Binder
     {
         if (scope.Sources.Count == 0) throw Err.Make("42601", "Binder Error: * expression without FROM clause!", star.Pos);
         var sources = star.Qualifier is { } q ? scope.Sources.FindAll(f => Same(f.Alias, q[^1]) && (q.Length == 1 || root.Catalog.SameSchema(f.Schema, q[^2]))) : scope.Sources;
-        if (sources.Count == 0) throw Err.Make("42P01", $"Binder Error: Referenced table \"{star.Qualifier![^1]}\" not found!", star.Pos);
+        if (sources.Count == 0)
+        {
+            // The fields of a column
+            if (new ColumnExpr(star.Qualifier!) { Pos = star.Pos } is var whole && Known(whole) is { Type: var t } && DuckDbText.IsStruct(t)) return star.Qualifier!.Length == 1 ? Chosen(t.Fields!, whole) : throw Err.Syntax("Parser Error: Did not expect more than one column in front of a star expression", star.Pos);
+            throw Err.Make("42P01", $"Binder Error: Referenced table \"{star.Qualifier![^1]}\" not found!", star.Pos);
+        }
         var result = new List<Starred>();
         var (left, seen) = (new HashSet<object>(), new HashSet<string>(_dialect.Names));
         foreach (var f in sources)
@@ -92,6 +97,11 @@ internal sealed partial class Binder
         foreach (var e in star.Change?.Exclude ?? []) if (!left.Contains(e)) throw Err.Make("42703", $"Binder Error: Column \"{string.Join('.', e)}\" in EXCLUDE list not found in FROM clause", star.Pos);
         foreach (var r in star.Change?.Replace ?? []) if (!left.Contains(r.Name)) throw Err.Make("42703", $"Binder Error: Column \"{r.Name}\" in REPLACE list not found in FROM clause", star.Pos);
         return result;
+
+        X? Known(ColumnExpr e) { try { return ColumnOf(e, new Scope(null, null) { Sources = scope.Sources, Merged = scope.Merged }); } catch (DnpDbException) { return null; } }
+
+        List<Starred> Chosen(Col[] fields, ColumnExpr of) => [.. fields.Where(c => star.Change?.Exclude.Exists(e => Same(e[^1], c.Name)) != true).Select(c =>
+            new Starred(star.Change?.Rename.Find(r => Same(r.From, c.Name)).To ?? c.Name, star.Change?.Replace.Find(r => Same(r.Name, c.Name)) is { E: { } other } ? other : new FieldExpr(of, c.Name) { Pos = star.Pos }))];
     }
 
     private string Full(Source f, string column) => (f.Table == null ? "" : DuckDbWriter.Name(root.Catalog.Called ?? "memory") + "." + DuckDbWriter.Name(f.Table.Schema) + ".") + (f.Alias == null ? "" : DuckDbWriter.Name(f.Alias) + ".") + DuckDbWriter.Name(column);
@@ -168,6 +178,7 @@ internal sealed partial class Binder
             else if (Spelled(item.E!, scope) is { } several)
                 foreach (var (e, column, match) in several)
                     items.Add(new SelectItem(e, column == null ? item.Alias : item.Alias == null ? column.Name : Regex.Replace(item.Alias, @"\\(\d)", m => m.Value == @"\0" ? column.Name : match?.Groups[m.Value[1] - '0'].Value ?? ""), false, null, item.Pos));
+            else if (SpreadDuck(item, scope) is { } fields) items.AddRange(fields);
             else items.Add(item);
         }
         if (items.Count == 0) throw Err.Make("42601", "Binder Error: SELECT list is empty after resolving * expressions!", s.Items[0].Pos);

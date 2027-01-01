@@ -48,6 +48,8 @@ internal sealed partial class Parser
         {
             if (TrySymbol("["))
             {
+                if (!IsSymbol("]") && !(Current.Kind == TokenKind.Number && IsSymbolAt(1, "]")))
+                    throw Err.Syntax("Parser Error: Subscript/slice cannot be applied directly after a cast operator (e.g. x::TYPE[1:3] is not allowed). Wrap the cast in parentheses: (x::TYPE)[1:3]", position);
                 var size = IsSymbol("]") ? -1 : Size();
                 ExpectSymbol("]");
                 type = SqlType.ArrayOf(type) with { Length = size };
@@ -121,9 +123,48 @@ internal sealed partial class Parser
             case "UUID" or "GUID": return SqlType.Uuid;
             case "JSON": return SqlType.Json;
             case "DECFLOAT": return SqlType.Double;
+            case "VARIANT": return DuckDbText.Dynamic;
+            case "NULL": return SqlType.Null;
+            case "MAP" when TrySymbol("("):
+            {
+                var key = ParseType();
+                ExpectSymbol(",");
+                var value = ParseType();
+                ExpectSymbol(")");
+                return DuckDbText.MapOf(key, value);
+            }
+            case "TUPLE" when TrySymbol("("):
+            {
+                var types = Separated(ParseType);
+                ExpectSymbol(")");
+                return DuckDbText.TupleOf(types);
+            }
+            case "STRUCT" or "ROW" when TrySymbol("("):
+            {
+                var named = !(IsSymbolAt(1, ",") || IsSymbolAt(1, ")") || IsSymbolAt(1, "(") || IsSymbolAt(1, "["));
+                var fields = Separated(() => new Col(named ? Name("the name of a field") : "", ParseType()));
+                ExpectSymbol(")");
+                return named ? DuckDbText.StructOf(Once(fields, "struct")) : DuckDbText.TupleOf(fields.Select(f => f.Type));
+            }
+            case "UNION" when TrySymbol("("):
+            {
+                var members = Separated(() => new Col(Name("the name of a member"), ParseType()));
+                ExpectSymbol(")");
+                return DuckDbText.UnionOf(Once(members, "union"));
+            }
+            case "ENUM" when IsSymbol("(") && Peek().Kind == TokenKind.String:
+            {
+                _i++;
+                var labels = Separated(() => Current.Kind == TokenKind.String ? _tokens[_i++].Text : throw DuckUnexpected());
+                ExpectSymbol(")");
+                return DuckDbText.EnumOf(labels);
+            }
             case "GEOMETRY" or "BIGNUM" or "VARINT": throw Err.Unsupported("The type " + name, position);
             default: return null;
         }
+
+        List<Col> Once(List<Col> fields, string what) => fields.GroupBy(f => f.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1) is { } twice
+            ? throw Err.Make("42701", $"Parser Error: Duplicate {what} entry name \"{twice.Key}\"", position) : fields;
 
         void Skip() { if (TrySymbol("(")) { Size(); ExpectSymbol(")"); } }
 
@@ -155,11 +196,26 @@ internal sealed partial class Parser
                 return new LiteralExpr(t.Value, SqlType.Blob) { Pos = t.Start, Text = $"X'{t.Text}'" };
             case TokenKind.Symbol when t.Text == "[":
                 _i++;
-                return new ArrayExpr(DuckItems()) { Pos = t.Start };
+                return DuckList(t.Start);
             case TokenKind.Symbol when t.Text == "*" && IsAt(1, "COLUMNS") && IsSymbolAt(2, "("):
                 _i++;
                 return DuckColumns(true);
-            case TokenKind.Symbol when t.Text == "{": throw Err.Unsupported("STRUCT", t.Start);
+            case TokenKind.Symbol when t.Text == "{":
+            {
+                _i++;
+                var (names, values) = (new List<string?>(), new List<Expr>());
+                while (!IsSymbol("}"))
+                {
+                    if (Current.Kind is not (TokenKind.Word or TokenKind.Quoted or TokenKind.String)) throw DuckUnexpected();
+                    var key = _tokens[_i++];
+                    names.Add(key.Kind == TokenKind.String ? key.Text : NameOf(key));
+                    ExpectSymbol(":");
+                    values.Add(ParseExpr());
+                    if (!TrySymbol(",")) break;
+                }
+                ExpectSymbol("}");
+                return new FunctionExpr("STRUCT_PACK", values) { Pos = t.Start, Names = names, Called = new ObjectName(null, "struct_pack") };
+            }
             case TokenKind.Word: break;
             default: return null;
         }
@@ -168,6 +224,20 @@ internal sealed partial class Parser
             case "ARRAY" when IsSymbolAt(1, "["):
                 _i += 2;
                 return new ArrayExpr(DuckItems()) { Pos = t.Start, Spelled = true };
+            case "MAP" when IsSymbolAt(1, "{"):
+            {
+                _i += 2;
+                var (keys, values) = (new List<Expr>(), new List<Expr>());
+                while (!IsSymbol("}"))
+                {
+                    keys.Add(ParseExpr());
+                    ExpectSymbol(":");
+                    values.Add(ParseExpr());
+                    if (!TrySymbol(",")) break;
+                }
+                ExpectSymbol("}");
+                return new FunctionExpr("MAP", [new ArrayExpr(keys) { Pos = t.Start }, new ArrayExpr(values) { Pos = t.Start }]) { Pos = t.Start, Called = new ObjectName(null, "map") };
+            }
             case "TRY_CAST" when IsSymbolAt(1, "("):
             {
                 _i += 2;
@@ -227,6 +297,37 @@ internal sealed partial class Parser
         return unit;
     }
 
+    // value.name, and value.function(...)
+    private Expr DuckMember(Expr e, int position)
+    {
+        var name = NameOf(_tokens[_i++]);
+        if (!IsSymbol("(")) return e is ColumnExpr { Parts: [var table] } ? new ColumnExpr([table, name]) { Pos = position } : new FieldExpr(e, name) { Pos = position };
+        var called = new ObjectName(null, name);
+        if (IsSymbolAt(1, ")")) { _i += 2; return new FunctionExpr(name.ToUpperInvariant(), [e]) { Pos = position, Called = called }; }
+        return PgCall(called, position) is FunctionExpr f ? f with { Args = [e, .. f.Args], Names = f.Names == null ? null : [null, .. f.Names] } : throw DuckUnexpected();
+    }
+
+    // [1, 2], or [x + 1 FOR x IN list IF x > 2]
+    private Expr DuckList(int position)
+    {
+        var start = _i;
+        if (IsSymbol("]")) return new ArrayExpr(DuckItems()) { Pos = position };
+        var first = ParseExpr();
+        if (!Try("FOR")) { _i = start; return new ArrayExpr(DuckItems()) { Pos = position }; }
+        var names = Separated(() => Name("the name of a parameter"));
+        Expect("IN");
+        var list = ParseExpr();
+        var condition = Try("IF") ? ParseExpr() : null;
+        ExpectSymbol("]");
+        if (condition == null) return Call("list_apply", list, Each(names, first));
+        var both = new FunctionExpr("STRUCT_PACK", [condition, first]) { Pos = position, Names = ["filter", "result"], Called = new ObjectName(null, "struct_pack") };
+        return Call("list_apply", Call("list_filter", Call("list_apply", list, Each(names, both)), Part("filter")), Part("result"));
+
+        FunctionExpr Call(string name, params Expr[] args) => new(name.ToUpperInvariant(), [.. args]) { Pos = position, Called = new ObjectName(null, name) };
+        LambdaExpr Each(List<string> of, Expr body) => new(of, body) { Pos = position };
+        LambdaExpr Part(string name) => Each(["elem"], Call("struct_extract", new ColumnExpr(["elem"]) { Pos = position }, new LiteralExpr(SqlValue.Str(name), SqlType.Unknown) { Pos = position }));
+    }
+
     private List<Expr> DuckItems()
     {
         var items = new List<Expr>();
@@ -245,6 +346,14 @@ internal sealed partial class Parser
         : how == "SIMILAR" ? not ? new NotExpr(new FunctionExpr("REGEXP_FULL_MATCH", [left, pattern]) { Pos = position }) { Pos = position } : new FunctionExpr("REGEXP_FULL_MATCH", [left, pattern]) { Pos = position }
         : how == "GLOB" ? not ? new NotExpr(new FunctionExpr("~~~", [left, pattern]) { Pos = position }) { Pos = position } : new FunctionExpr("~~~", [left, pattern]) { Pos = position }
         : new FunctionExpr((not ? "!" : "") + (how == "ILIKE" ? "~~*" : "~~"), [left, pattern]) { Pos = position };
+
+    // The words of EXTRACT are written in capitals, and any other name as it came
+    private string DuckField(Token t) => t.Kind != TokenKind.Word ? t.Text : t.Text switch
+    {
+        "YEAR" or "YEARS" => "YEAR", "MONTH" or "MONTHS" => "MONTH", "DAY" or "DAYS" => "DAY", "HOUR" or "HOURS" => "HOUR", "MINUTE" or "MINUTES" => "MINUTE", "SECOND" or "SECONDS" => "SECOND",
+        "MILLISECOND" or "MILLISECONDS" => "MILLISECOND", "MICROSECOND" or "MICROSECONDS" => "MICROSECOND", "WEEK" or "WEEKS" => "WEEK", "QUARTER" or "QUARTERS" => "QUARTER", "DECADE" or "DECADES" => "DECADE",
+        "CENTURY" or "CENTURIES" => "CENTURY", "MILLENNIUM" or "MILLENNIA" => "MILLENNIUM", _ => _sql[t.Start..t.End]
+    };
 
     // ---- Statements
 

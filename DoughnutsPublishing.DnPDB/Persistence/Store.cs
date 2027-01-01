@@ -842,7 +842,11 @@ internal sealed class Store : IDisposable
         w.Write((byte)t.Scale);
         w.Write(t.IsInterval ? (byte)t.From : (byte)t.Variant);
         w.Write((byte)t.To);
-        if (t.Code == SqlTypeCode.Array) WriteType(w, t.Element!);
+        if (t.Code == SqlTypeCode.Array)
+        {
+            if (DuckDbText.IsNested(t)) Many(w, t.Fields!, f => { w.Write(f.Name); WriteType(w, f.Type); });
+            else WriteType(w, t.Element!);
+        }
         if (t.Code != SqlTypeCode.Enum) return;
         w.Write(t.Enum != null);
         if (t.Enum is { } e) WriteEnum(w, e);
@@ -852,7 +856,12 @@ internal sealed class Store : IDisposable
     {
         var t = new SqlType((SqlTypeCode)r.ReadByte(), r.ReadInt32(), r.ReadByte());
         byte from = r.ReadByte(), to = r.ReadByte();
-        if (t.Code == SqlTypeCode.Array) return t with { Element = ReadType(r) };
+        if (t.Code == SqlTypeCode.Array)
+        {
+            if (!DuckDbText.IsNested(t with { Variant = (Variant)from })) return t with { Element = ReadType(r) };
+            var nested = new SqlType(SqlTypeCode.Array) { Variant = (Variant)from, Fields = Many(r, () => new Col(r.ReadString(), ReadType(r))) };
+            return DuckDbText.WithFields(nested, nested.Fields.Select(f => f.Type));
+        }
         if (t.Code == SqlTypeCode.Enum) return t with { Variant = (Variant)from, Enum = r.ReadBoolean() ? ReadEnum(r) : null };
         return t.IsInterval ? t with { From = (IntervalField)from, To = (IntervalField)to } : from == 0 ? t : t with { Variant = (Variant)from, Scale = from == (byte)Variant.Number ? (sbyte)t.Scale : t.Scale };
     }

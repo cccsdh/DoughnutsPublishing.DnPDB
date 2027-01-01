@@ -37,7 +37,7 @@ internal static class DuckDbWriter
 
     /// <summary>A type behind AS in CAST, which has a blank after the comma.</summary>
     public static string Type(SqlType t) => t.Wanted is { } w ? (w.Name.Schema == null ? "" : Name(w.Name.Schema) + ".") + Name(w.Name.Name) : t.Element is { } e && t.Code == SqlTypeCode.Array && t.Variant == Variant.None ? Type(e) + "[" + (t.Length < 0 ? "" : t.Length) + "]"
-        : t.Code == SqlTypeCode.Json ? "\"JSON\"" : t.Code == SqlTypeCode.TimestampTz ? "TIMESTAMPTZ" : DuckDbText.IsDecimal(t) && t.Length >= 0 ? $"DECIMAL({t.Length}, {t.Scale})" : DuckDbText.NameOf(t);
+        : t.Code == SqlTypeCode.Json ? t.Variant == Variant.Dynamic ? "VARIANT" : "\"JSON\"" : t.Code == SqlTypeCode.TimestampTz ? "TIMESTAMPTZ" : DuckDbText.IsDecimal(t) && t.Length >= 0 ? $"DECIMAL({t.Length}, {t.Scale})" : DuckDbText.NameOf(t);
 
     private static string List(IEnumerable<Expr> items) => string.Join(", ", items.Select(Write));
 
@@ -49,7 +49,7 @@ internal static class DuckDbWriter
             case ParamExpr p: return p.Name != null ? "$" + p.Name : $"${p.Index + 1}";
             case ColumnExpr { Star: true } c: return string.Join('.', c.Parts.Select(p => Name(p))) + ".*";
             case ColumnExpr c: return string.Join('.', c.Parts.Select(p => Name(p)));
-            case FieldExpr f: return $"{Write(f.E)}.{Name(f.Name)}";
+            case FieldExpr f: return f.E is ColumnExpr ? $"{Write(f.E)}.{Name(f.Name)}" : $"({Write(f.E)}).{Name(f.Name)}";
             case NegateExpr n: return $"(-({Write(n.E)}))";
             case NotExpr n: return $"(NOT {Write(n.E)})";
             case BinaryExpr { Op: BinOp.And or BinOp.Or } b: return $"({string.Join(b.Op == BinOp.And ? " AND " : " OR ", Flat(b, b.Op).Select(Write))})";
@@ -64,7 +64,8 @@ internal static class DuckDbWriter
             case QuantifiedExpr { All: true } q: return $"(NOT ({Write(q.E)} {Symbol(Opposite(q.Op))} ANY({Write(q.Query)})))";
             case QuantifiedExpr q: return $"({Write(q.E)} {Symbol(q.Op)} ANY({Write(q.Query)}))";
             case AnyArrayExpr { In: true } a: return Not(a.All, $"contains({Write(a.Array)}, {Write(a.E)})");
-            case AnyArrayExpr a: return $"({Write(a.E)} {(a.Op == "<>" ? "!=" : a.Op)} {(a.All ? "ALL" : "ANY")}(SELECT unnest({Write(a.Array)})))";
+            case AnyArrayExpr { All: true } a: return $"(NOT ({Write(a.E)} {a.Op switch { "=" => "!=", "<>" => "=", "<" => ">=", "<=" => ">", ">" => "<=", _ => "<" }} ANY(SELECT unnest({Write(a.Array)}))))";
+            case AnyArrayExpr a: return $"({Write(a.E)} {(a.Op == "<>" ? "!=" : a.Op)} ANY(SELECT unnest({Write(a.Array)})))";
             case ExistsExpr x: return $"EXISTS({Write(x.Query)})";
             case SubqueryExpr s: return $"({Write(s.Query)})";
             case RowExpr r: return $"\"row\"({List(r.Items)})";
@@ -75,8 +76,8 @@ internal static class DuckDbWriter
             case ConvertExpr c: return $"TRY_CAST({Write(c.E)} AS {Type(c.Type)})";
             case AtZoneExpr z: return z.Zone == null ? $"timezone({Write(z.E)})" : $"timezone({Write(z.Zone)}, {Write(z.E)})";
             case ArrayExpr a: return a.Spelled ? $"(ARRAY[{List(a.Items)}])" : $"list_value({List(a.Items)})";
-            case ArrayQueryExpr a: return $"ARRAY({Write(a.Query)})";
-            case IndexExpr i: return $"{Write(i.E)}[{(i.From == null ? "" : Write(i.From))}{(i.Slice ? ":" : "")}{(i.To == null ? "" : Write(i.To))}]";
+            case ArrayQueryExpr a: return $"(SELECT CASE  WHEN ((array_agg(#1) IS NULL)) THEN (list_value()) ELSE array_agg(#1) END FROM ({Write(a.Query)}))";
+            case IndexExpr i: return $"{Write(i.E)}[{(i.From == null ? "" : Write(i.From))}{(i.Slice ? ":" : "")}{(i.To != null ? Write(i.To) : i.Step != null ? "-" : "")}{(i.Step == null ? "" : ":" + Write(i.Step))}]";
             case NextValueExpr n: return $"nextval({Text(n.Sequence.ToString())})";
             case DefaultExpr: return "DEFAULT";
             case FunctionExpr f: return Function(f);
@@ -134,8 +135,10 @@ internal static class DuckDbWriter
         {
             case "not_like_escape" or "not_ilike_escape": return $"(NOT {name[4..]}({List(f.Args)}))";
             case "coalesce" or "ifnull": return $"COALESCE({List(f.Args)})";
-            case "extract": return $"date_part({Write(f.Args[0]).ToUpperInvariant()}, {Write(f.Args[1])})";
-            case "count" when f.Star: name = "count_star"; break;
+            case "extract": return $"date_part({Write(f.Args[0])}, {Write(f.Args[1])})";
+            case "count" when f.Star || f.Args.Count == 0: name = "count_star"; break;
+            case "percentile_cont" or "percentile_disc" when f.WithinGroup != null: return Function(f with { Name = name.Replace("percentile", "quantile").ToUpperInvariant(), Called = null });
+            case "try": return $"TRY({List(f.Args)})";
             case "grouping": return $"GROUPING({List(f.Args)})";
         }
         var shown = f.Called is { } called ? (called.Schema == null ? "" : Name(called.Schema) + ".") + Name(name == "count_star" ? name : called.Name.ToLowerInvariant()) : Name(name);

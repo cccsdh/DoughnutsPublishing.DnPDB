@@ -164,7 +164,7 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
     public override string GetName(int ordinal) => At(ordinal).Name;
     public override string GetDataTypeName(int ordinal) => NameOf(At(ordinal).Type);
     private string NameOf(SqlType t) => _script.Dialect.MySql ? MySqlText.NameOf(t) : _script.Dialect.Oracle ? OracleText.NameOf(t) : _script.Dialect.Duck ? DuckDbText.NameOf(t) : t.ToString();
-    public override Type GetFieldType(int ordinal) => Clr.TypeOf(At(ordinal).Type);
+    public override Type GetFieldType(int ordinal) => _script.Dialect.Duck ? Clr.TypeOfDuck(At(ordinal).Type) : Clr.TypeOf(At(ordinal).Type);
 
     public override int GetOrdinal(string name)
     {
@@ -191,7 +191,7 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
     }
 
     public override bool IsDBNull(int ordinal) => Value(ordinal).IsNull;
-    public override object GetValue(int ordinal) => Clr.ToObject(Value(ordinal), Cols[ordinal].Type);
+    public override object GetValue(int ordinal) => _script.Dialect.Duck ? Clr.ToObjectDuck(Value(ordinal), Cols[ordinal].Type) : Clr.ToObject(Value(ordinal), Cols[ordinal].Type);
     public override int GetValues(object[] values)
     {
         var n = Math.Min(values.Length, FieldCount);
@@ -251,12 +251,12 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
 
     private sealed class Column : DbColumn
     {
-        public Column(Col c, int ordinal, string type)
+        public Column(Col c, int ordinal, string type, Type clr)
         {
             ColumnName = c.Name;
             ColumnOrdinal = ordinal;
             AllowDBNull = c.Nullable;
-            DataType = Clr.TypeOf(c.Type);
+            DataType = clr;
             DataTypeName = type;
             ColumnSize = (c.Type.IsString || c.Type.IsBinary) && c.Type.Length >= 0 ? c.Type.Length : null;
             NumericPrecision = c.Type.IsDecimal ? c.Type.Length >= 0 ? c.Type.Length : SqlType.MaxPrecision : null;
@@ -265,7 +265,7 @@ public sealed class DnpDbDataReader : DbDataReader, IDbColumnSchemaGenerator
         }
     }
 
-    public ReadOnlyCollection<DbColumn> GetColumnSchema() => new([.. Cols.Select((c, i) => (DbColumn)new Column(c, i, NameOf(c.Type)))]);
+    public ReadOnlyCollection<DbColumn> GetColumnSchema() => new([.. Cols.Select((c, i) => (DbColumn)new Column(c, i, NameOf(c.Type), GetFieldType(i)))]);
 
     public override DataTable GetSchemaTable()
     {

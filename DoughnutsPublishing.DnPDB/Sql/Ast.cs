@@ -80,7 +80,12 @@ internal sealed record ArrayExpr(List<Expr> Items) : Expr
 /// <summary>ARRAY(SELECT ...).</summary>
 internal sealed record ArrayQueryExpr(Query Query) : Expr;
 /// <summary>a[n], and a[from:to] with Slice, where either side can be missing.</summary>
-internal sealed record IndexExpr(Expr E, Expr? From, Expr? To, bool Slice) : Expr { public override IEnumerable<Expr> Kids => [E, .. From == null ? [] : new[] { From }, .. To == null ? [] : new[] { To }]; }
+internal sealed record IndexExpr(Expr E, Expr? From, Expr? To, bool Slice) : Expr
+{
+    /// <summary>In DuckDB, how far it is from one element of a slice to the next.</summary>
+    public Expr? Step { get; init; }
+    public override IEnumerable<Expr> Kids => [E, .. From == null ? [] : new[] { From }, .. To == null ? [] : new[] { To }, .. Step == null ? [] : new[] { Step }];
+}
 /// <summary>value op ANY (array), or ALL.</summary>
 internal sealed record AnyArrayExpr(Expr E, string Op, bool All, bool Not, Expr Array) : Expr
 {

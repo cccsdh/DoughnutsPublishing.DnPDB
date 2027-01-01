@@ -29,6 +29,7 @@ internal static class Clr
         SqlTypeCode.IntervalYM => typeof(int), // months
         SqlTypeCode.Uuid => typeof(Guid),
         SqlTypeCode.Interval => typeof(TimeSpan),
+        SqlTypeCode.Array when t.Element == null => TypeOfDuck(t),
         SqlTypeCode.Array => TypeOf(t.Element!).MakeArrayType(),
         _ => typeof(object)
     };
@@ -58,10 +59,90 @@ internal static class Clr
         Kind.IntervalDT => new TimeSpan(v.Bits),
         Kind.IntervalYM => (int)v.Bits,
         Kind.Interval => Span(v),
+        Kind.Array when t.Element == null => ToObjectDuck(v, t),
         // With NULL in it, the elements must allow it
         Kind.Array => Items(TypeOf(t.Element!) is { IsValueType: true } e && Array.Exists(v.AsArray, i => i.IsNull) ? typeof(Nullable<>).MakeGenericType(e) : TypeOf(t.Element!), v, t),
         _ => v.AsGuid
     };
+
+    // ---- As DuckDB's provider for .NET has them
+
+    public static Type TypeOfDuck(SqlType t) => t.Code switch
+    {
+        SqlTypeCode.Numeric when t.Variant == Variant.Hugeint => typeof(Int128),
+        SqlTypeCode.Numeric when t.Variant == Variant.Uhugeint => typeof(UInt128),
+        SqlTypeCode.TimestampTz => typeof(DateTime),
+        SqlTypeCode.Array => t.Variant switch
+        {
+            Variant.Struct or Variant.Tuple => typeof(Dictionary<string, object?>), Variant.Union => typeof(object),
+            Variant.Map => typeof(Dictionary<,>).MakeGenericType(TypeOfDuck(t.Fields![0].Type), TypeOfDuck(t.Fields[1].Type)), _ => typeof(List<>).MakeGenericType(TypeOfDuck(t.Element!))
+        },
+        _ => TypeOf(t)
+    };
+
+    /// <summary>Whole numbers of 128 bits, lists, and dictionaries for structs and maps.</summary>
+    public static object ToObjectDuck(in SqlValue v, SqlType t)
+    {
+        if (v.IsNull) return DBNull.Value;
+        switch (t.Code)
+        {
+            case SqlTypeCode.Numeric when t.Variant == Variant.Hugeint: return (Int128)v.AsDecimal;
+            case SqlTypeCode.Numeric when t.Variant == Variant.Uhugeint: return (UInt128)v.AsDecimal;
+            case SqlTypeCode.TimestampTz: return new DateTime(v.Bits, DateTimeKind.Utc);
+            case SqlTypeCode.Array: break;
+            default: return ToObject(v, t);
+        }
+        var items = v.AsArray;
+        switch (t.Variant)
+        {
+            case Variant.Struct or Variant.Tuple:
+            {
+                var fields = new Dictionary<string, object?>();
+                for (var i = 0; i < items.Length; i++) fields[t.Variant == Variant.Tuple ? i.ToString(CultureInfo.InvariantCulture) : t.Fields![i].Name] = Inner(items[i], t.Fields![i].Type);
+                return fields;
+            }
+            case Variant.Map:
+            {
+                var value = Inside(t.Fields![1].Type, Array.Exists(items, e => e.AsArray[1].IsNull));
+                var map = (System.Collections.IDictionary)Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(TypeOfDuck(t.Fields[0].Type), value))!;
+                foreach (var e in items) map.Add(Inner(e.AsArray[0], t.Fields[0].Type)!, Inner(e.AsArray[1], t.Fields[1].Type));
+                return map;
+            }
+            case Variant.Union: return ToObjectDuck(items[1], t.Fields![items[0].Bits].Type);
+            default:
+            {
+                var list = (System.Collections.IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(Inside(t.Element!, Array.Exists(items, i => i.IsNull))))!;
+                foreach (var i in items) list.Add(Inner(i, t.Element!));
+                return list;
+            }
+        }
+
+        static object? Inner(in SqlValue x, SqlType type) => x.IsNull ? null : ToObjectDuck(x, type);
+        static Type Inside(SqlType type, bool nulls) => TypeOfDuck(type) is { IsValueType: true } plain && nulls ? typeof(Nullable<>).MakeGenericType(plain) : TypeOfDuck(type);
+    }
+
+    // A struct as a dictionary or as an object with properties of the same names, and a map as a dictionary
+    private static object? Nested(Type type, in SqlValue v, SqlType t)
+    {
+        var items = v.AsArray;
+        if (DuckDbText.IsUnion(t)) return To(type, items[1], t.Fields![items[0].Bits].Type);
+        if (type.IsGenericType && type.GenericTypeArguments is [var key, var value] && type.IsAssignableFrom(typeof(Dictionary<,>).MakeGenericType(key, value)))
+        {
+            var map = (System.Collections.IDictionary)Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(key, value))!;
+            if (DuckDbText.IsMap(t)) foreach (var e in items) map.Add(To(key, e.AsArray[0], t.Fields![0].Type), Or(value, e.AsArray[1], t.Fields![1].Type));
+            else if (key == typeof(string)) for (var i = 0; i < items.Length; i++) map.Add(t.Fields![i].Name, Or(value, items[i], t.Fields[i].Type));
+            else return null;
+            return map;
+        }
+        if (!DuckDbText.IsStruct(t) || type.IsPrimitive || type == typeof(string) || type.IsValueType == false && type.GetConstructor(Type.EmptyTypes) == null) return null;
+        var o = Activator.CreateInstance(type)!;
+        for (var i = 0; i < items.Length; i++)
+            if (type.GetProperty(t.Fields![i].Name, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.IgnoreCase) is { CanWrite: true } p) p.SetValue(o, Or(p.PropertyType, items[i], t.Fields[i].Type));
+        return o;
+
+        static object? Or(Type type, in SqlValue x, SqlType of) => !x.IsNull ? type == typeof(object) ? ToObjectDuck(x, of) : To(type, x, of)
+            : type.IsValueType && Nullable.GetUnderlyingType(type) == null ? throw new InvalidCastException($"The value has a NULL. Read it with {type.Name}?.") : null;
+    }
 
     private static TimeSpan Span(in SqlValue v) => v.IntervalMonths == 0 ? new TimeSpan(v.IntervalDays * TimeSpan.TicksPerDay + v.Bits)
         : throw new InvalidCastException("An interval with months is no TimeSpan. Read it as a DnpDbInterval.");
@@ -90,6 +171,9 @@ internal static class Clr
         switch (v.Kind)
         {
             case Kind.Boolean when code == TypeCode.Boolean: return v.IsTrue;
+            case Kind.Integer or Kind.Decimal when type == typeof(Int128): return (Int128)v.AsDecimal;
+            case Kind.Integer or Kind.Decimal when type == typeof(UInt128): return (UInt128)v.AsDecimal;
+            case Kind.Integer or Kind.Decimal when type == typeof(System.Numerics.BigInteger): return new System.Numerics.BigInteger(v.AsDecimal);
             case Kind.Integer or Kind.Decimal or Kind.Double when code is >= TypeCode.SByte and <= TypeCode.Decimal:
                 if (code == TypeCode.Decimal) return v.AsDecimal;
                 if (code == TypeCode.Double) return v.AsDouble;
@@ -138,6 +222,9 @@ internal static class Clr
             case Kind.Interval:
                 if (type == typeof(TimeSpan)) return Span(v);
                 if (type == typeof(DnpDbInterval)) return new DnpDbInterval(v.IntervalMonths, v.IntervalDays, new TimeSpan(v.Bits));
+                break;
+            case Kind.Array when t.Element == null:
+                if (Nested(type, v, t) is { } nested) return nested;
                 break;
             case Kind.Array:
                 if (type == typeof(Array)) return ToObject(v, t);

@@ -3,12 +3,6 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 /// <summary>How DuckDB gives types to values, and what its operators do.</summary>
 internal sealed partial class Binder
 {
-    private static readonly HashSet<string> DuckAggregates =
-    [
-        "COUNT", "SUM", "AVG", "MEAN", "MIN", "MAX", "BOOL_AND", "BOOL_OR", "ANY_VALUE", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP", "COVAR_POP", "COVAR_SAMP", "CORR",
-        "STRING_AGG", "LISTAGG", "GROUP_CONCAT", "EVERY"
-    ];
-
     // ---- Types
 
     private static XConst LiteralDuck(LiteralExpr l) => l.Value is { Kind: Kind.Integer, Bits: >= int.MinValue and <= int.MaxValue } v && l.Type.Code == SqlTypeCode.Integer ? new XConst(v, DuckDbText.Literal(v.Bits)) : new XConst(l.Value, l.Type);
@@ -53,17 +47,20 @@ internal sealed partial class Binder
         if (DuckDbText.IsUnknown(to) || DuckDbText.IsLiteral(to)) return PlainDuck(x);
         if (DuckDbText.IsText(from) && DuckDbText.IsText(to) || from.Code == to.Code && from.Variant == to.Variant && from.IsInteger || DuckDbText.IsLiteral(from) && to == SqlType.Integer)
             return x switch { XConst k => new XConst(k.Value, to), XCol c => new XCol(c.Slot, c.Ordinal, to, c.Name), _ => new XUnary("::" + DuckDbText.NameOf(to), to, x, v => v) };
+        if (!tries && DuckDbText.NotNested(from, to) is { } why) throw why;
         if (!DuckDbText.CanCast(from, to)) return tries ? new XConst(SqlValue.Null, to) : new XCall("::" + DuckDbText.NameOf(to), to, [x], (_, _) => throw DuckDbText.NoCast(from, to));
         from = DuckDbText.Plain(from);
         if (x is XConst { Value: var value } && !NeedsZone(DuckDbText.IsText(from) ? SqlType.VarChar : from, to))
         {
-            try { return new XConst(DuckDbText.Cast(value, from, to, null), to); }
+            try { return new XConst(DuckDbText.Cast(value, from, to, null, tries), to); }
             catch (DnpDbException) { if (tries) return new XConst(SqlValue.Null, to); }
         }
+        var source = x is XCol { Name: { } named } && from.Code != SqlTypeCode.Array ? named : null;
         return new XCall((tries ? "TRY ::" : "::") + DuckDbText.NameOf(to), to, [x], (c, v) =>
         {
-            try { return DuckDbText.Cast(v[0], from, to, c.Zone); }
+            try { return DuckDbText.Cast(v[0], from, to, c.Zone, tries); }
             catch (DnpDbException) when (tries) { return SqlValue.Null; }
+            catch (DnpDbException ex) when (source != null && ex.Message.StartsWith("Conversion Error: ")) { throw Err.Make(ex.SqlState!, $"{ex.Message} when casting from source column {source}"); }
         });
     }
 
@@ -71,6 +68,7 @@ internal sealed partial class Binder
     public SqlType KnownDuck(SqlType t)
     {
         if (t.Element is { } e && t.Code == SqlTypeCode.Array) return KnownDuck(e) is var known && ReferenceEquals(known, e) ? t : SqlType.ArrayOf(known) with { Length = t.Length };
+        if (t.Fields is { } fields && DuckDbText.IsNested(t)) return DuckDbText.IsWanted(t) ? DuckDbText.WithFields(t, fields.Select(f => KnownDuck(f.Type))) : t;
         if (t.Wanted is not { } w) return t;
         foreach (var s in w.Name.Schema != null ? [w.Name.Schema] : PathDuck)
             if (root.Catalog.FindType(s, w.Name.Name) is EnumDef d) return new SqlType(SqlTypeCode.Enum) { Enum = d };
@@ -94,13 +92,14 @@ internal sealed partial class Binder
             throw Err.Make("42804", $"Binder Error: Cannot compare values of type {DuckName(a)} and {DuckName(b)} in IN/ANY/ALL clause - an explicit cast is required", position);
     }
 
-    private X TruthDuck(X x) => ToDuck(x, SqlType.Boolean);
+    public X TruthDuck(X x) => ToDuck(x, SqlType.Boolean);
 
-    private X[] UnifyDuck(X[] xs, int position, string where, out SqlType type)
+    public X[] UnifyDuck(X[] xs, int position, string where, out SqlType type)
     {
         type = SqlType.Null;
         foreach (var x in xs)
-            type = DuckDbText.Common(type, x.Type) ?? throw Err.Make("42804", $"Binder Error: Cannot mix values of type {DuckName(type)} and {DuckName(x.Type)} in {where} - an explicit cast is required", position);
+            type = DuckDbText.Common(type, x.Type) ?? throw (where == "list" ? Err.Make("42804", $"Binder Error: Cannot deduce template type 'T' in function: 'list_value({string.Join(", ", xs.Select(_ => "T"))}) -> T[]'", position)
+                : Err.Make("42804", $"Binder Error: Cannot mix values of type {DuckName(type)} and {DuckName(x.Type)} in {where} - an explicit cast is required", position));
         type = DuckDbText.Plain(type);
         var t = type;
         return Array.ConvertAll(xs, x => t.IsNull ? x : ToDuck(x, t));
@@ -116,6 +115,24 @@ internal sealed partial class Binder
     }
 
     // ---- Comparisons
+
+    // A string and something else have no order that both would agree on, unless the string is one that was written
+    private static bool Apart(SqlType a, SqlType b) => Text(a) && Else(b) || Text(b) && Else(a);
+    private static bool Text(SqlType t) => DuckDbText.IsText(t) && !DuckDbText.IsUnknown(t);
+    private static bool Else(SqlType t) => !t.IsNull && !DuckDbText.IsText(t) && t.Code is not (SqlTypeCode.Enum or SqlTypeCode.Json);
+
+    private void OrderedDuck(SqlType a, SqlType b, int position)
+    {
+        if (Apart(a, b)) throw Err.Make("42804", $"Binder Error: Cannot compare values of type {DuckName(a)} and type {DuckName(b)} - an explicit cast is required", position);
+    }
+
+    private void BetweenDuck(SqlType a, SqlType low, SqlType high, int position)
+    {
+        if (Apart(a, low)) throw Mixed(a, low);
+        if (Apart(a, high)) throw Mixed(a, high);
+
+        DnpDbException Mixed(SqlType x, SqlType y) => Err.Make("42804", $"Binder Error: Cannot mix values of type {DuckName(x)} and {DuckName(y)} in BETWEEN clause - an explicit cast is required", position);
+    }
 
     private (X, X) MatchDuck(X l, X r, int position)
     {
@@ -259,12 +276,12 @@ internal sealed partial class Binder
         if (a.Element is { } x && b.Element is { } y || a.Code == SqlTypeCode.Array && b.IsNull || b.Code == SqlTypeCode.Array && a.IsNull)
         {
             var type = DuckDbText.Common(a, b) is { } c ? DuckDbText.Plain(c) with { Length = -1 } : throw Mixed();
-            return FoldedDuck(new XCall("||", type, [ToDuck(l, type), ToDuck(r, type)], (_, v) => v[0].IsNull ? v[1] : v[1].IsNull ? v[0] : SqlValue.Array([.. v[0].AsArray, .. v[1].AsArray]), strict: false));
+            return FoldedDuck(new XCall("||", type, [ToDuck(l, type), ToDuck(r, type)], (_, v) => SqlValue.Array([.. v[0].AsArray, .. v[1].AsArray])));
         }
         if (a.Code == SqlTypeCode.Array || b.Code == SqlTypeCode.Array) throw Mixed();
         if (a.IsNull || b.IsNull) return new XConst(SqlValue.Null, SqlType.Null);
         if (a.IsBinary && b.IsBinary) return FoldedDuck(new XCall("||", SqlType.Blob, [l, r], (_, v) => SqlValue.Bytes([.. v[0].AsBytes, .. v[1].AsBytes])));
-        if (a.Variant == Variant.BitString && b.Variant == Variant.BitString) return FoldedDuck(new XCall("||", DuckDbText.Bit, [l, r], (_, v) => SqlValue.Str(v[0].AsString + v[1].AsString)));
+        if (a.Variant == Variant.BitString && b.Variant == Variant.BitString) return FoldedDuck(new XCall("||", SqlType.VarChar, [l, r], (_, v) => SqlValue.Str(v[0].AsString + v[1].AsString)));
         return FoldedDuck(new XCall("||", SqlType.VarChar, [ToDuck(l, SqlType.VarChar), ToDuck(r, SqlType.VarChar)], (_, v) => SqlValue.Str(v[0].AsString + v[1].AsString)));
 
         DnpDbException Mixed() => Err.Make("42804", $"Binder Error: Cannot concatenate types {DuckDbText.NameOf(a)} and {DuckDbText.NameOf(b)} - an explicit cast is required", position);
@@ -298,7 +315,8 @@ internal sealed partial class Binder
         var whole = Bind(e.E, scope);
         var type = DuckDbText.Plain(whole.Type);
         if (type.IsNull) return new XConst(SqlValue.Null, SqlType.Null);
-        var list = type.Code == SqlTypeCode.Array;
+        if (InsideDuck(whole, e, scope) is { } inside) return inside;
+        var list = DuckDbText.IsList(type);
         if (!list && !type.IsString) throw Err.Make("42804", $"Binder Error: Cannot extract field or element from a value of type {DuckDbText.NameOf(type)}", e.Pos);
         X from = Place(e.From) ?? new XConst(SqlValue.Int(1), SqlType.BigInt), to = Place(e.To) ?? new XConst(SqlValue.Int(long.MaxValue), SqlType.BigInt);
         if (!e.Slice)
@@ -309,8 +327,10 @@ internal sealed partial class Binder
                 if (n < 0) n += count + 1;
                 return n < 1 || n > count ? list ? SqlValue.Null : SqlValue.Str("") : list ? v[0].AsArray[n - 1] : SqlValue.Str(v[0].AsString[(int)(n - 1)].ToString());
             }));
-        return FoldedDuck(new XCall("[:]", list ? type with { Length = -1 } : type, [whole, from, to], (_, v) =>
+        var step = Place(e.Step) ?? new XConst(SqlValue.Int(1), SqlType.BigInt);
+        return FoldedDuck(new XCall("[:]", list ? type with { Length = -1 } : type, [whole, from, to, step], (_, v) =>
         {
+            if (v[3].Bits != 1) return DuckDbFunctions.Slice(v[0], e.From == null ? null : v[1].Bits, e.To == null ? null : v[2].Bits, v[3].Bits);
             var count = list ? v[0].AsArray.Length : v[0].AsString.Length;
             long low = v[1].Bits, high = v[2].Bits;
             if (low < 0) low += count + 1;
@@ -326,10 +346,11 @@ internal sealed partial class Binder
     private X AnyListDuck(AnyArrayExpr e, Scope scope)
     {
         X x = Bind(e.E, scope), list = Bind(e.Array, scope);
-        if (list.Type.IsNull) return new XConst(SqlValue.Null, SqlType.Boolean);
+        if (list.Type.IsNull) return new XConst(SqlValue.Bool(e.All), SqlType.Boolean);
         if (list.Type.Element is not { } element) throw Err.Make("42809", $"Binder Error: Cannot use {DuckDbText.NameOf(list.Type)} as a list", e.Pos);
         var slot = NewSlot();
         var op = Array.Find(Compares, c => c.Symbol == e.Op) is { Symbol: not null } known ? known.Op : throw Err.Syntax($"syntax error at or near \"{e.Op}\"", e.Pos);
+        AlikeDuck(x.Type, DuckDbText.Plain(element), e.Pos);
         var (l, r) = MatchDuck(x, new XCol(slot, 0, element, "element"), e.Pos);
         return new XAnyElement(list, new XCmp(op, l, r), slot, e.All);
     }
@@ -353,7 +374,7 @@ internal sealed partial class Binder
             if (s.Aliases?.Exists(a => string.Equals(a.Alias, e.Name, StringComparison.OrdinalIgnoreCase)) == true) return Err.Make("42703", $"Binder Error: Column \"{e.Name}\" referenced that exists in the SELECT clause - but this column cannot be referenced before it is defined", e.Pos);
         for (var s = scope; s != null; s = s.Parent)
         {
-            any |= s.Sources.Count > 0;
+            any |= s.Sources.Count > 0 && !s.IsLambda;
             if (e.Parts.Length == 1 && s.Sources is [{ Alias: { } changed }, { Alias: "excluded" }]) return Err.Make("42703", $"Binder Error: Table \"{changed}\" does not have a column named \"{e.Name}\"", e.Pos);
             if (e.Parts.Length == 2 && s.Sources.Exists(f => string.Equals(f.Alias, e.Parts[^2], StringComparison.OrdinalIgnoreCase))) return Err.Make("42703", $"Binder Error: Table \"{e.Parts[^2]}\" does not have a column named \"{e.Name}\"", e.Pos);
         }
@@ -385,80 +406,4 @@ internal sealed partial class Binder
     }
 
     public static TimeZoneInfo ZoneDuck(string name) => PostgreSqlDates.Zone(name) ?? throw Err.Make("22023", $"Not implemented Error: Unknown TimeZone '{name}'!");
-
-    // ---- Aggregates
-
-    private AggCall AggregateDuck(FunctionExpr f, Scope scope)
-    {
-        var args = f.Args.Select(a => PlainDuck(Bind(a, scope))).ToArray();
-        var unknown = f.Args.Select(a => Bind(a, scope).Type).ToArray();
-        var order = (f.WithinGroup ?? []).Select(o => Key(o, PlainDuck(Bind(o.E, scope)))).ToArray();
-        SqlType type;
-        Func<Accumulator>? own = null;
-        var name = f.Name switch { "BOOL_AND" => "EVERY", "BOOL_OR" => "ANY", "STDDEV" => "STDDEV_SAMP", "VARIANCE" => "VAR_SAMP", "MEAN" => "AVG", "LISTAGG" or "GROUP_CONCAT" => "STRING_AGG", _ => f.Name };
-        var called = (f.Called?.Name ?? f.Name).ToLowerInvariant();
-        var one = args.Length > 0 ? args[0].Type : SqlType.Null;
-        switch (name)
-        {
-            case "COUNT":
-                if (!f.Star && args.Length != 1) { if (args.Length > 1) throw No(); return new AggCall("COUNT", [new XConst(SqlValue.Int(1), SqlType.Integer)], SqlType.BigInt) { Filter = f.Filter == null ? null : Truth(f.Filter, scope) }; }
-                type = SqlType.BigInt;
-                break;
-            case "SUM":
-                Need(1);
-                if (one.Code == SqlTypeCode.Boolean) args[0] = ToDuck(args[0], one = SqlType.Integer);
-                if (!one.IsNumber && !one.IsNull) throw No();
-                type = one.IsFloat ? SqlType.Double : DuckDbText.IsDecimal(one) ? DuckDbText.Decimal(38, one.Scale) : one.Variant == Variant.Uhugeint ? SqlType.Double : one.IsNull ? SqlType.Double : DuckDbText.Hugeint;
-                if (type.IsDecimal) own = () => new DuckSum(type);
-                break;
-            case "AVG":
-                Need(1);
-                if (one.Code == SqlTypeCode.Interval) { type = SqlType.Interval; own = () => new PgIntervals(true); break; }
-                if (one.Code is SqlTypeCode.Date or SqlTypeCode.Timestamp or SqlTypeCode.TimestampTz or SqlTypeCode.Time)
-                {
-                    if (one.Code == SqlTypeCode.Date) args[0] = ToDuck(args[0], one = DuckDbText.Timestamp);
-                    type = one;
-                    own = () => new DuckMeanTime(one);
-                    break;
-                }
-                if (one.Code == SqlTypeCode.Boolean) args[0] = ToDuck(args[0], one = SqlType.Integer);
-                if (!one.IsNumber && !one.IsNull) throw No();
-                type = SqlType.Double;
-                own = () => new DuckAverage();
-                break;
-            case "MIN" or "MAX" or "ANY_VALUE":
-                Need(1);
-                type = one;
-                break;
-            case "EVERY" or "ANY":
-                Need(1);
-                if (one.Code is not (SqlTypeCode.Boolean or SqlTypeCode.Null)) throw No();
-                type = SqlType.Boolean;
-                break;
-            case "STDDEV_POP" or "STDDEV_SAMP" or "VAR_POP" or "VAR_SAMP":
-                Need(1);
-                if (!one.IsNumber && !one.IsNull) throw No();
-                type = SqlType.Double;
-                own = () => new DuckMoments(name);
-                break;
-            case "COVAR_POP" or "COVAR_SAMP" or "CORR":
-                Need(2);
-                if (Array.Exists(args, a => !a.Type.IsNumber && !a.Type.IsNull)) throw No();
-                type = SqlType.Double;
-                own = () => new PgMoments(name);
-                break;
-            case "STRING_AGG":
-                if (args.Length is not (1 or 2)) throw No();
-                args[0] = ToDuck(args[0], SqlType.VarChar);
-                args = [args[0], args.Length == 2 ? ToDuck(args[1], SqlType.VarChar) : new XConst(SqlValue.Str(","), SqlType.VarChar)];
-                type = SqlType.VarChar;
-                own = () => new DuckJoined();
-                break;
-            default: throw Err.Unsupported(f.Name, f.Pos);
-        }
-        return new AggCall(name, args, type) { Distinct = f.Distinct && name is not ("MIN" or "MAX"), Filter = f.Filter == null ? null : Truth(f.Filter, scope), Order = order, Own = own };
-
-        void Need(int n) { if (args.Length != n || f.Star) throw No(); if (Array.Exists(unknown, DuckDbText.IsUnknown) && name is not ("MIN" or "MAX" or "ANY_VALUE")) throw NoBest(called, unknown, f.Pos); }
-        DnpDbException No() => NoMatch(called, unknown, f.Pos);
-    }
 }

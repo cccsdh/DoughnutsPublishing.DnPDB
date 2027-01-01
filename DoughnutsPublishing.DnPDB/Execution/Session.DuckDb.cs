@@ -6,8 +6,13 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 /// <summary>What a session of DuckDB has besides: transactions that an error ends, and settings.</summary>
 internal sealed partial class Session
 {
-    private StatementResult ExecuteDuck(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
+    /// <summary>The text that runs, for current_query().</summary>
+    public string Query { get; private set; } = "";
+
+    private StatementResult ExecuteDuck(Script script, int index, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
+        var s = script.Statements[index];
+        Query = script.Text;
         try
         {
             if (Doomed && s is not TransactionStatement { Action: TxAction.Commit or TxAction.Rollback or TxAction.RollbackTo }) throw Err.Make("25P02", "TransactionContext Error: Current transaction is aborted (please ROLLBACK)");

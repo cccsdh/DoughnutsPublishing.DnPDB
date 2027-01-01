@@ -68,6 +68,8 @@ internal sealed class Scope(Scope? parent, Cte_? ctes)
     public List<SelectItem>? Aliases;
     public int AliasLimit;
     public bool AliasesFirst;
+    /// <summary>In DuckDB, whether its columns are the parameters of a lambda.</summary>
+    public bool IsLambda { get; init; }
 
     public SlotSet Slots
     {
@@ -205,7 +207,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     private SortKey Key(SortItem item, X x)
     {
-        if (x.Type.Code == SqlTypeCode.Json && x.Type.Variant != Variant.Jsonb && !_dialect.Oracle) throw Err.Make("42883", "JSON values have no order.", item.E.Pos);
+        if (x.Type.Code == SqlTypeCode.Json && x.Type.Variant != Variant.Jsonb && !_dialect.Oracle && !_dialect.Duck) throw Err.Make("42883", "JSON values have no order.", item.E.Pos);
         if ((_dialect.MySql || _dialect.Oracle) && x.Type.Code == SqlTypeCode.Json) x = MySqlJson.Comparable(this, x);
         if (_dialect.Duck) return KeyDuck(item, x);
         // In ISO databases, NULL counts as the smallest value
@@ -392,11 +394,13 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         // Grouping
         var grouped = s.GroupBy != null || s.Having != null || s.Items.Exists(i => i.E != null && Aggregates(i.E, scope)) || sortable.Exists(o => Aggregates(o.E, scope)) || s.Qualify != null && Aggregates(s.Qualify, scope);
         bool[][] sets = [[]];
+        var early = 0;
         if (grouped)
         {
             var g = new Grouping { KeySlot = NewSlot(), Slot = NewSlot(), Simple = s.GroupBy is not { Count: > 1 }, Whole = s.GroupBy == null };
             var texts = new List<string>();
             scope.Place = "GROUP BY";
+            scope.AllowsSets = _dialect.Duck;
             var members = (s.GroupBy ?? [[]]).ConvertAll(set => set.ConvertAll(e =>
             {
                 if (_dialect.Postgres || _dialect.Duck) e = Selected(e, s, scope);
@@ -416,6 +420,9 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (g.Keys.Count > 63) throw Err.Make("54000", "GROUP BY takes at most 63 columns.");
             sets = [.. members.Select(m => g.Keys.Select((_, i) => m.Contains(i)).ToArray())];
             g.OneSet = sets.Length == 1;
+            scope.AllowsSets = false;
+            // Lists that are keys come apart before the groups are made
+            if ((early = scope.Sets.Count) > 0) op = new Repeat(op, [.. scope.Sets.Select(x => (x.Slot, x.Args, x.Rows))]);
             scope.Group = g;
         }
         scope.Place = null;
@@ -465,7 +472,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         }
         if (scope.Windows.Count > 0) op = new WindowOp(op, [.. scope.Windows], scope.WindowSlot);
         if (qualify.Count > 0) op = new Filter(op, qualify);
-        if (scope.Sets.Count > 0) op = new Repeat(op, [.. scope.Sets.Select(x => (x.Slot, x.Args, x.Rows))]);
+        if (scope.Sets.Count > early) op = new Repeat(op, [.. scope.Sets.Skip(early).Select(x => (x.Slot, x.Args, x.Rows))]);
         var limit = q == null ? null : Limits(q, outer, ctes);
         if (_dialect.Duck && (s.Distinct || s.DistinctOn != null)) op = DistinctDuck(op, s, items, cols, keys, limit, slot, scope);
         else if (s.DistinctOn is { } first)

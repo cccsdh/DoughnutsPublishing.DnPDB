@@ -30,6 +30,10 @@ internal static partial class DuckDbFunctions
         Strings();
         Dates();
         Others();
+        Lists();
+        Texts();
+        MoreDates();
+        Jsons();
     }
 
     public static bool Has(string name) => All.ContainsKey(name);
@@ -117,7 +121,7 @@ internal static partial class DuckDbFunctions
             for (var i = 0; i < types.Length && sum >= 0; i++)
             {
                 var p = x.At(i);
-                var one = p.Pseudo switch { Pseudo.Any or Pseudo.Element => 0, Pseudo.List => types[i].Code == SqlTypeCode.Array || types[i].IsNull ? 0 : DuckDbText.IsUnknown(types[i]) ? 20 : -1, _ => Cost(types[i], p.Type) };
+                var one = p.Pseudo switch { Pseudo.Any or Pseudo.Element => 0, Pseudo.List => DuckDbText.IsList(types[i]) || types[i].IsNull ? 0 : DuckDbText.IsUnknown(types[i]) ? 20 : -1, _ => Cost(types[i], p.Type) };
                 sum = one < 0 ? -1 : sum + one;
             }
             if (sum < 0 || sum > cost) continue;
@@ -172,6 +176,7 @@ internal static partial class DuckDbFunctions
 
     private static X? Special(Binder b, FunctionExpr f, string name, X[] a)
     {
+        if ((Nested(b, f, name, a) ?? Json(b, f, name, a) ?? Date(b, f, name, a) ?? More(b, f, name, a)) is { } other) return other;
         string Text() => DuckDbWriter.Write(f);
         switch (f.Name)
         {
@@ -197,6 +202,8 @@ internal static partial class DuckDbFunctions
             case "GREATEST" or "LEAST":
             {
                 if (a.Length == 0) throw NoMatch(name, [], f.Pos);
+                for (var i = 1; i < a.Length; i++)
+                    if (DuckDbText.Common(a[0].Type, a[i].Type) == null) throw Err.Make("42804", $"Binder Error: Cannot combine types of {DuckDbText.NameOf(a[0].Type, true)} and {DuckDbText.NameOf(a[i].Type, true)} - an explicit cast is required", f.Pos);
                 var all = Together(b, a, f.Pos, name, out var type);
                 var sign = f.Name == "GREATEST" ? 1 : -1;
                 return Binder.FoldedDuck(new XCall(f.Name, type, all, (_, v) =>
@@ -206,13 +213,25 @@ internal static partial class DuckDbFunctions
                     return best;
                 }, strict: false));
             }
+            case "SETSEED" when a.Length == 1: return new XConst(SqlValue.Null, SqlType.Null);
+            case "CONCAT" when Array.Exists(a, x => x.Type.Code == SqlTypeCode.Array):
+                if (!Array.TrueForAll(a, x => DuckDbText.IsList(x.Type) || x.Type.IsNull))
+                    throw Err.Make("42804", $"Binder Error: Cannot concatenate types {string.Join(", ", a[..^1].Select(x => DuckDbText.NameOf(DuckDbText.Plain(x.Type))))} and {DuckDbText.NameOf(DuckDbText.Plain(a[^1].Type))} - an explicit cast is required", f.Pos);
+                return Bind(b, f with { Name = "LIST_CONCAT" }, a);
             case "TYPEOF" when a.Length == 1: return new XConst(SqlValue.Str(DuckDbText.NameOf(DuckDbText.Plain(a[0].Type))), SqlType.VarChar);
             case "ABS" or "@" when a is [{ Type: { IsNumber: true } n }]:
             {
                 n = DuckDbText.Plain(n);
                 return Binder.FoldedDuck(new XCall("ABS", n, a, (_, v) => n.IsFloat ? SqlValue.DblHigh(Math.Abs(v[0].AsDouble)) : Of(Math.Abs(v[0].AsDecimal), n, $"Overflow on abs({v[0].AsDecimal})")));
             }
-            case "ROUND" or "FLOOR" or "CEIL" or "CEILING" or "TRUNC" or "ROUND_EVEN" when a.Length is 1 or 2 && a[0].Type.IsNumber: return Rounded(b, f, name, a);
+            case "ROUND" or "FLOOR" or "CEIL" or "CEILING" or "TRUNC" or "ROUND_EVEN" when a.Length is 1 or 2 && a[0].Type.IsNumber: return a.Length == 2 && a[1].Type.IsNull ? new XConst(SqlValue.Null, SqlType.Null) : Rounded(b, f, name, a);
+            case "ROUND" or "FLOOR" or "CEIL" or "CEILING" or "TRUNC" or "ROUND_EVEN":
+            {
+                var down = f.Name is "FLOOR" or "CEIL" or "CEILING";
+                if (a.Length == 1 && DuckDbText.IsUnknown(a[0].Type) && f.Name != "ROUND_EVEN") throw Best();
+                if (a.Length == 0 || a.Length > (down ? 1 : 2) || !a[0].Type.IsNull || a.Length == 1 && f.Name == "ROUND_EVEN") throw NoMatch(name, Array.ConvertAll(a, x => x.Type), f.Pos);
+                return new XConst(SqlValue.Null, down ? SqlType.Double : SqlType.BigInt);
+            }
             case "CURRENT_SETTING" when a is [XConst { Value: { IsNull: false } setting }]:
             {
                 var key = setting.AsString.ToLowerInvariant();
@@ -267,6 +286,7 @@ internal static partial class DuckDbFunctions
                 var r = v[1].Bits > 0 ? Math.Round(d * factor, how) / factor : Math.Round(d / factor, how) * factor;
                 return SqlValue.DblHigh(double.IsFinite(r) ? type.Code == SqlTypeCode.Real ? (float)r : r : d);
             }));
+        if (!DuckDbText.IsDecimal(type) && f.Name is "FLOOR" or "CEIL" or "CEILING") return b.ToDuck(a[0], SqlType.Double);
         if (!DuckDbText.IsDecimal(type))
             return Binder.FoldedDuck(new XCall(f.Name, type, a, (_, v) =>
             {
@@ -347,7 +367,7 @@ internal static partial class DuckDbFunctions
         Add("strlen(varchar) bigint", v => SqlValue.Int(Encoding.UTF8.GetByteCount(v[0].AsString)));
         Add("octet_length(blob) bigint", v => SqlValue.Int(v[0].AsBytes.Length));
         Add("lower lcase(varchar) varchar", v => SqlValue.Str(v[0].AsString.ToLowerInvariant()));
-        Add("upper ucase(varchar) varchar", v => SqlValue.Str(v[0].AsString.ToUpperInvariant()));
+        Add("upper ucase(varchar) varchar", v => SqlValue.Str(v[0].AsString.ToUpperInvariant().Replace('ß', 'ẞ')));
         Trim("trim", s => s.Trim(' '), (s, c) => s.Trim(c));
         Trim("ltrim", s => s.TrimStart(' '), (s, c) => s.TrimStart(c));
         Trim("rtrim", s => s.TrimEnd(' '), (s, c) => s.TrimEnd(c));
@@ -409,7 +429,7 @@ internal static partial class DuckDbFunctions
             }
             else sb.Append(System.Text.RegularExpressions.Regex.Escape(c.ToString()));
         }
-        return sb.Append("$(?!\\n)").ToString();
+        return sb.Append('$').ToString();
     }
 
     // ---- Dates
@@ -419,6 +439,7 @@ internal static partial class DuckDbFunctions
         Add("now get_current_timestamp transaction_timestamp current_timestamp() timestamptz", (c, _, _) => Now(c), true, true);
         Add("current_timestamp(integer) timestamptz", (c, _, _) => Now(c), true, true);
         Add("current_localtimestamp localtimestamp() timestamp", (c, _, _) => SqlValue.Timestamp(PostgreSqlText.Local(Now(c), c.Zone)), true, true);
+        Add("current_query() varchar", (c, _, _) => SqlValue.Str(c.Session.Query), true, true);
         Add("current_date today() date", (c, _, _) => SqlValue.Date(DateOnly.FromDateTime(new DateTime(PostgreSqlText.Local(Now(c), c.Zone)))), true, true);
         Add("current_localtime localtime current_time get_current_time() time", (c, _, _) => SqlValue.Time(PostgreSqlText.Local(Now(c), c.Zone) % TimeSpan.TicksPerDay), true, true);
         Unit("to_millennia", n => SqlValue.Interval(Months(n, 12000), 0, 0)); Unit("to_centuries", n => SqlValue.Interval(Months(n, 1200), 0, 0)); Unit("to_decades", n => SqlValue.Interval(Months(n, 120), 0, 0));
@@ -440,7 +461,10 @@ internal static partial class DuckDbFunctions
 
     private static void Others()
     {
-        Add("version() varchar", _ => SqlValue.Str("v2.0.1"));
+        Add("txid_current() ubigint", (c, _, _) => SqlValue.Int(c.Session.GetHashCode() & 0xFFFFF | 1), true, true);
+        Add("current_schemas(boolean) varchar[]", (c, v, _) => Strings(v[0].IsTrue ? [c.Session.Schema, "main", "main", "pg_catalog"] : [c.Session.Schema]), true, true);
+        Add("in_search_path(varchar,varchar) boolean", (c, v, _) => SqlValue.Bool(v[1].AsString is "main" or "pg_catalog" || v[1].AsString == c.Session.Schema), true, true);
+                Add("version() varchar", _ => SqlValue.Str("v2.0.1"));
         Add("current_user session_user user current_role() varchar", _ => SqlValue.Str("duckdb"));
         Add("current_schema() varchar", (c, _, _) => SqlValue.Str(c.Session.Schema), true, true);
         Add("current_database current_catalog() varchar", (c, _, _) => SqlValue.Str(c.Session.Database.InFile ? Path.GetFileNameWithoutExtension(c.Session.Database.Name) : "memory"), true, true);

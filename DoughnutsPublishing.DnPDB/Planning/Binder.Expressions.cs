@@ -95,7 +95,7 @@ internal sealed partial class Binder
             }
             if (found == null)
             {
-                if (_dialect.Duck && AliasDuck(e, s) is { } value) return value;
+                if (_dialect.Duck && (AliasDuck(e, s) ?? FieldsDuck(e, s)) is { } value) return value;
                 continue;
             }
             if (_dialect.MySql) return LocalMy(s.Group is not { Below: false } ? found : (found is XLocal local ? local.Raw : found) is XCol k ? GroupedMy(k, s, e.Pos) : throw Err.Unsupported("A merged column with GROUP BY", e.Pos));
@@ -208,6 +208,7 @@ internal sealed partial class Binder
             }
             case BetweenExpr b:
             {
+                if (_dialect.Duck) BetweenDuck(Bind(b.E, scope).Type, Bind(b.Low, scope).Type, Bind(b.High, scope).Type, b.Pos);
                 X low = Comparison(BinOp.Ge, b.E, b.Low, scope, b.Pos), high = Comparison(BinOp.Le, b.E, b.High, scope, b.Pos);
                 X x = new XLogic(true, low, high);
                 if (b.Symmetric) x = new XLogic(false, x, new XLogic(true, Comparison(BinOp.Ge, b.E, b.High, scope, b.Pos), Comparison(BinOp.Le, b.E, b.Low, scope, b.Pos)));
@@ -265,6 +266,8 @@ internal sealed partial class Binder
                 var q = Single(s.Query, scope, s.Pos);
                 return new XSubquery(SubqueryUse.Scalar, q.Op, q.Slot, NewCache(), [], default, q.Cols[0].Type);
             }
+            case FieldExpr f when _dialect.Duck: return FieldDuck(Bind(f.E, scope), f.Name, f.Pos);
+            case RowExpr r when _dialect.Duck: return TupleDuck(r, scope);
             case FieldExpr f when !_dialect.Oracle: return Field(Bind(f.E, scope), f.Name, "in parentheses", f.Pos);
             case RowExpr r when _dialect.Postgres: return RowOf(r, scope);
             case RowExpr r: throw Err.Make("42601", "A row can only be compared with another row.", r.Pos);
@@ -571,13 +574,14 @@ internal sealed partial class Binder
     public X Compare(BinOp op, X l, X r, int position)
     {
         if (_dialect.Oracle && SameSets(op, l, r) is { } sets) return sets;
+        if (_dialect.Duck && op is not (BinOp.Eq or BinOp.Ne)) OrderedDuck(l.Type, r.Type, position);
         (l, r) = Match(l, r, position);
         return new XCmp(op, l, r);
     }
 
     private X Comparison(BinOp op, Expr l, Expr r, Scope scope, int position)
     {
-        if (l is not RowExpr && r is not RowExpr) return Compare(op, Bind(l, scope), Bind(r, scope), position);
+        if (l is not RowExpr && r is not RowExpr || _dialect.Duck && !(l is RowExpr && r is RowExpr)) return Compare(op, Bind(l, scope), Bind(r, scope), position);
         if (l is not RowExpr a || r is not RowExpr b || a.Items.Count != b.Items.Count) throw Err.Make("42601", "Rows can only be compared with rows of the same length.", position);
         var pairs = a.Items.Zip(b.Items, (x, y) => (L: Bind(x, scope), R: Bind(y, scope))).ToList();
         if (op == BinOp.Eq) return pairs.Select(p => Compare(BinOp.Eq, p.L, p.R, position)).Aggregate((x, y) => new XLogic(true, x, y));
@@ -787,6 +791,7 @@ internal sealed partial class Binder
         if (f.Over != null) return Window(f, scope);
         if (WindowNames.Contains(f.Name)) throw Err.Make("42P20", $"{f.Name} needs OVER (...).", f.Pos);
         if (_dialect.Postgres && PostgreSqlRows.Is(f.Name)) return SetOf(f, scope);
+        if (_dialect.Duck && NestedDuck(f, scope) is { } nested) return nested;
         if (!IsAggregate(f.Name))
         {
             if (_dialect.Postgres) return FunctionPg(f, [.. f.Args.Select(a => f.Name is "COALESCE" ? Perhaps(() => Bind(a, scope)) : Bind(a, scope))]);

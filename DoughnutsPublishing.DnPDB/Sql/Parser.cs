@@ -775,7 +775,7 @@ internal sealed partial class Parser
             ExpectSymbol(")");
             return inner;
         }
-        if (_dialect.Postgres && PgTableFunction() is { } rows) return rows;
+        if (LikePg && PgTableFunction() is { } rows) return rows;
         if (lateral && !apply) throw Unexpected("'('");
         if (_dialect.MySql && Is("JSON_TABLE") && IsSymbolAt(1, "(")) return MyJsonTable();
         if (_dialect.Oracle && Is("JSON_TABLE") && IsSymbolAt(1, "(")) return OracleJsonTable();

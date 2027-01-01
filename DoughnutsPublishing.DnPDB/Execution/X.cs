@@ -31,7 +31,7 @@ internal sealed class XConst : X
     public readonly SqlValue Value;
     public XConst(SqlValue value, SqlType type) { Value = value; Type = type; }
     public override SqlValue Eval(Ctx c) => Value;
-    public override string ToString() => Value.Kind == Kind.String ? $"'{Value.AsString}'" : Value.Kind is Kind.Null or Kind.Boolean or Kind.Integer or Kind.Decimal ? Value.ToString() : $"{Type} '{Value}'";
+    public override string ToString() => Value.Kind == Kind.Array ? $"{Type}[{string.Join(", ", Value.AsArray.Select(v => new XConst(v, Type.Element ?? Type)))}]" : Value.Kind == Kind.String ? $"'{Value.AsString}'" : Value.Kind is Kind.Null or Kind.Boolean or Kind.Integer or Kind.Decimal ? Value.ToString() : $"{Type} '{Value}'";
 }
 
 internal sealed class XParam : X

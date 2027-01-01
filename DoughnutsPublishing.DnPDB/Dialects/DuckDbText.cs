@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 namespace DoughnutsPublishing.DnPDB.Engine;
 
 /// <summary>How DuckDB names types, writes values as text, reads them, and converts between types.</summary>
-internal static class DuckDbText
+internal static partial class DuckDbText
 {
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
@@ -26,7 +26,7 @@ internal static class DuckDbText
     public static bool IsLiteral(SqlType t) => t.Variant == Variant.WholeLiteral;
     public static SqlType Literal(long value) => SqlType.Integer with { Variant = Variant.WholeLiteral, Length = (int)value };
     /// <summary>The type that is left when nothing gives a literal another one.</summary>
-    public static SqlType Plain(SqlType t) => IsUnknown(t) ? SqlType.VarChar : IsLiteral(t) ? SqlType.Integer : t.Element is { } e && Plain(e) is var p && p != e ? t with { Element = p } : t;
+    public static SqlType Plain(SqlType t) => IsUnknown(t) ? SqlType.VarChar : IsLiteral(t) ? SqlType.Integer : t.Element is { } e && Plain(e) is var p && p != e ? t with { Element = p } : t.Fields is { } f && Array.Exists(f, x => Plain(x.Type) != x.Type) ? WithFields(t, f.Select(x => Plain(x.Type))) : t;
 
     public static bool IsText(SqlType t) => t.IsString && t.Variant != Variant.BitString;
     /// <summary>Whole numbers, of any size.</summary>
@@ -38,6 +38,10 @@ internal static class DuckDbText
     private static SqlType Signed(int size) => size switch { 8 => SqlType.TinyInt, 16 => SqlType.SmallInt, 32 => SqlType.Integer, 64 => SqlType.BigInt, _ => Hugeint };
 
     private static readonly decimal Most = decimal.MaxValue;
+    /// <summary>The greatest whole number of a type.</summary>
+    public static SqlValue Largest(SqlType t) => t.IsInteger ? SqlValue.Int((long)Range(t).High) : SqlValue.Dec(Range(t).High);
+    /// <summary>An enum that is written where it is used, known by its labels.</summary>
+    public static SqlType EnumOf(List<string> labels) => new(SqlTypeCode.Enum) { Enum = new EnumDef("", string.Join('\0', labels), [.. labels.Select((l, i) => (l, (i + 1) * EnumDef.Step))]) };
     private static (decimal Low, decimal High) Range(SqlType t) => (Size(t), IsUnsigned(t)) switch
     {
         (8, true) => (0, byte.MaxValue), (16, true) => (0, ushort.MaxValue), (32, true) => (0, uint.MaxValue), (64, true) => (0, ulong.MaxValue), (_, true) => (0, Most),
@@ -76,6 +80,8 @@ internal static class DuckDbText
         SqlTypeCode.Timestamp => t.Scale switch { 0 => "TIMESTAMP_S", <= 3 => "TIMESTAMP_MS", <= 6 => "TIMESTAMP", _ => "TIMESTAMP_NS" },
         SqlTypeCode.TimestampTz => "TIMESTAMP WITH TIME ZONE",
         SqlTypeCode.IntervalYM or SqlTypeCode.IntervalDT or SqlTypeCode.Interval => "INTERVAL",
+        SqlTypeCode.Json when t.Variant == Variant.Dynamic => "VARIANT",
+        SqlTypeCode.Array when IsNested(t) => NestedName(t),
         SqlTypeCode.Array => $"{NameOf(t.Element ?? SqlType.Null)}[{(t.Length < 0 ? "" : t.Length.ToString(Inv))}]",
         SqlTypeCode.Enum => $"ENUM({string.Join(", ", t.Enum!.Values.Select(v => $"'{v.Label.Replace("'", "''")}'"))})",
         _ => t.Code.ToString().ToUpperInvariant()
@@ -115,7 +121,7 @@ internal static class DuckDbText
                 var minutes = (int)((local - v.Bits) / TimeSpan.TicksPerMinute);
                 return new DateTime(local).ToString("yyyy-MM-dd ", Inv) + Clock(local % TimeSpan.TicksPerDay) + $"{(minutes < 0 ? '-' : '+')}{Math.Abs(minutes) / 60:00}{(minutes % 60 == 0 ? "" : $":{Math.Abs(minutes) % 60:00}")}";
             case Kind.Interval: return Interval(v);
-            case Kind.Array: return "[" + string.Join(", ", v.AsArray.Select(x => Write(x, type.Element ?? SqlType.VarChar, zone))) + "]";
+            case Kind.Array: return WriteNested(v, type, zone);
             default: return Convert.ToText(v, type);
         }
     }
@@ -210,11 +216,11 @@ internal static class DuckDbText
             }
             case SqlTypeCode.Binary or SqlTypeCode.VarBinary or SqlTypeCode.Blob: return SqlValue.Bytes(Bytes(s));
             case SqlTypeCode.Uuid: return Guid.TryParse(s.Trim().Trim('{', '}').Replace("-", ""), out var guid) ? SqlValue.Uuid(guid) : throw Bad(s, to);
-            case SqlTypeCode.Json: return SqlValue.Json(Json(s));
+            case SqlTypeCode.Json: return SqlValue.Json(to.Variant == Variant.Dynamic ? Quote(s) : Json(s));
             case SqlTypeCode.Interval: return PostgreSqlDates.ReadInterval(s, SqlType.Interval) ?? throw Bad(s, to);
             case SqlTypeCode.Date or SqlTypeCode.Time or SqlTypeCode.Timestamp or SqlTypeCode.TimestampTz: return DuckDbDates.Read(s, to, zone);
             case SqlTypeCode.Enum when to.Enum is { } e: return e.Find(s) ?? throw Bad(s, to);
-            case SqlTypeCode.Array: return Sized(SqlValue.Array([.. Items(s, to).Select(x => x == null ? SqlValue.Null : Read(x, to.Element!, zone))]), to);
+            case SqlTypeCode.Array: return ReadNested(s, to, zone);
         }
         if (!to.IsNumber) throw NoCast(SqlType.VarChar, to);
         var number = Joined(s.Trim());
@@ -234,11 +240,7 @@ internal static class DuckDbText
 
     public static string Json(string s)
     {
-        try { using (System.Text.Json.JsonDocument.Parse(s)) return s; }
-        catch (System.Text.Json.JsonException ex)
-        {
-            throw Err.Make("22032", $"Conversion Error: Malformed JSON at byte {ex.BytePositionInLine ?? 0} of input: {(s.Trim().Length == 0 ? "input length is 0" : ex.BytePositionInLine >= s.Length || ex.Message.Contains("reached end of data") || ex.Message.Contains("end of data") ? "unexpected end of data" : "unexpected character")}.  Input: \"{s}\"");
-        }
+        return DuckDbJson.Fault(s) is { } why ? throw Err.Make("22032", "Conversion Error: " + why) : s;
     }
 
     private static byte[] Bytes(string s)
@@ -256,43 +258,6 @@ internal static class DuckDbText
             else throw Err.Make("22018", $"Conversion Error: Invalid byte encountered in STRING -> BLOB conversion of string \"{s}\". All non-ascii characters must be escaped with hex codes (e.g. \\xAA)");
         }
         return [.. bytes];
-    }
-
-    // [1, NULL, 'a b', [2]]: the text of each item, or null for NULL
-    private static List<string?> Items(string s, SqlType to)
-    {
-        var text = s.Trim();
-        if (text.Length < 2 || text[0] != '[' || text[^1] != ']') throw Err.Make("22018", $"Conversion Error: Type VARCHAR with value '{s}' can't be cast to the destination type {NameOf(to)}");
-        var items = new List<string?>();
-        var (sb, depth, quote, quoted, any) = (new StringBuilder(), 0, '\0', false, false);
-        for (var i = 1; i < text.Length - 1; i++)
-        {
-            var c = text[i];
-            any |= !char.IsWhiteSpace(c);
-            if (quote != '\0')
-            {
-                if (c == '\\' && i + 1 < text.Length - 1) { if (depth > 0) sb.Append(c); sb.Append(text[++i]); continue; }
-                if (c == quote) { quote = '\0'; if (depth > 0) sb.Append(c); continue; }
-                sb.Append(c);
-                continue;
-            }
-            if (c is '\'' or '"' && (depth > 0 || sb.ToString().Trim().Length == 0)) { quote = c; if (depth > 0) sb.Append(c); else { sb.Clear(); quoted = true; } continue; }
-            if (c is '[' or '{' or '(') depth++;
-            if (c is ']' or '}' or ')') depth--;
-            if (c == ',' && depth == 0) { End(); continue; }
-            if (quoted && char.IsWhiteSpace(c)) continue;
-            sb.Append(c);
-        }
-        if (any) End();
-        return items;
-
-        void End()
-        {
-            var item = quoted ? sb.ToString() : sb.ToString().Trim();
-            items.Add(!quoted && item.Equals("NULL", StringComparison.OrdinalIgnoreCase) ? null : item);
-            sb.Clear();
-            quoted = false;
-        }
     }
 
     // ---- Conversions
@@ -318,6 +283,7 @@ internal static class DuckDbText
         if (a.IsNull || b.IsNull || IsText(a) || IsText(b) || a.Code == SqlTypeCode.Json || b.Code == SqlTypeCode.Json) return true;
         if (a.Variant == Variant.BitString || b.Variant == Variant.BitString) return a.Variant == b.Variant || a.IsNumber || b.IsNumber || a.IsBinary || b.IsBinary;
         if (a.IsNumber && b.IsNumber || a.Code == SqlTypeCode.Boolean && b.IsNumber || a.IsNumber && b.Code == SqlTypeCode.Boolean) return true;
+        if (IsNested(a) || IsNested(b)) return CanNest(a, b);
         if (a.Element is { } x && b.Element is { } y) return CanCast(x, y);
         if (a.IsBinary && b.IsBinary || PostgreSqlText.IsInterval(a) && PostgreSqlText.IsInterval(b) || a.Code == b.Code) return true;
         return (a.Code, b.Code) is (SqlTypeCode.Date, SqlTypeCode.Timestamp or SqlTypeCode.TimestampTz) or (SqlTypeCode.Timestamp, SqlTypeCode.Date or SqlTypeCode.Time or SqlTypeCode.TimestampTz)
@@ -327,17 +293,29 @@ internal static class DuckDbText
     // The text of a JSON value, without quotes
     private static string? Inner(string json)
     {
-        using var d = System.Text.Json.JsonDocument.Parse(json);
-        return d.RootElement.ValueKind switch { System.Text.Json.JsonValueKind.Null => null, System.Text.Json.JsonValueKind.String => d.RootElement.GetString(), _ => d.RootElement.GetRawText() };
+        using var d = DuckDbJson.Open(json);
+        return d.RootElement.ValueKind switch { System.Text.Json.JsonValueKind.Null => null, System.Text.Json.JsonValueKind.String => d.RootElement.GetString(), _ => DuckDbJson.Raw(d.RootElement) };
     }
 
     /// <summary>Converts as CAST does.</summary>
-    public static SqlValue Cast(in SqlValue v, SqlType from, SqlType to, TimeZoneInfo? zone)
+    public static SqlValue Cast(in SqlValue v, SqlType from, SqlType to, TimeZoneInfo? zone, bool tries = false)
     {
         if (v.IsNull || to.IsNull) return v;
+        if (IsUnion(to)) return CastNested(v, from, to, zone);
         if (v.Kind == Kind.String && from.Variant != Variant.BitString) return Read(v.AsString, to, zone);
-        if (to.IsString && to.Variant != Variant.BitString) return SqlValue.Str(Write(v, from, zone));
-        if (v.Kind == Kind.Json && to.Code != SqlTypeCode.Json) return Inner(v.AsString) is { } inner ? Read(inner, to, zone) : SqlValue.Null;
+        if (to.IsString && to.Variant != Variant.BitString) return from.Variant == Variant.Dynamic ? Inner(v.AsString) is { } plain ? SqlValue.Str(plain) : SqlValue.Null : SqlValue.Str(Write(v, from, zone));
+        if (v.Kind == Kind.Json && to.Code == SqlTypeCode.Array)
+        {
+            using var d = DuckDbJson.Open(v.AsString);
+            try { return FromJson(d.RootElement, to, zone, !tries, !tries); }
+            catch (DnpDbException ex) when (ex.Message.StartsWith("Invalid Input Error: ")) { throw Err.Make("22018", "Conversion Error: " + ex.Message["Invalid Input Error: ".Length..]); }
+        }
+        if (v.Kind == Kind.Json && to.Code != SqlTypeCode.Json)
+        {
+            if (Inner(v.AsString) is not { } inner) return SqlValue.Null;
+            try { return Read(inner, to, zone); }
+            catch (DnpDbException) when (to.IsNumber) { throw Err.Make("22018", "Conversion Error: Failed to cast value to numerical: " + v.AsString); }
+        }
         switch (to.Code)
         {
             case SqlTypeCode.Boolean:
@@ -395,6 +373,7 @@ internal static class DuckDbText
                 break;
             case SqlTypeCode.Enum when v.Kind == Kind.Enum: return Read(v.AsString, to, zone);
             case SqlTypeCode.Json: return v.Kind == Kind.Json ? v : SqlValue.Json(ToJson(v, from, zone));
+            case SqlTypeCode.Array when IsNested(to) || IsNested(from): return CastNested(v, from, to, zone);
             case SqlTypeCode.Array when v.Kind == Kind.Array:
                 return Sized(SqlValue.Array(Array.ConvertAll(v.AsArray, x => Cast(x, from.Element!, to.Element!, zone))), to);
         }
@@ -408,12 +387,23 @@ internal static class DuckDbText
     public static string ToJson(in SqlValue v, SqlType type, TimeZoneInfo? zone) => v.Kind switch
     {
         Kind.Null => "null",
+        Kind.Decimal when IsDecimal(type) => JsonNumber(v.AsDouble),
         Kind.Boolean or Kind.Integer or Kind.Decimal => Write(v, type, zone),
-        Kind.Double => double.IsFinite(v.AsDouble) ? Write(v, type, zone) : $"\"{Write(v, type, zone)}\"",
+        Kind.Double => double.IsFinite(v.AsDouble) ? type.Code == SqlTypeCode.Real ? JsonNumber(double.Parse(((float)v.AsDouble).ToString("R", Inv), Inv)) : JsonNumber(v.AsDouble) : $"\"{Write(v, type, zone)}\"",
         Kind.Json => v.AsString,
-        Kind.Array => "[" + string.Join(",", v.AsArray.Select(x => ToJson(x, type.Element!, zone))) + "]",
+        Kind.Array => NestedJson(v, type, zone),
         _ => Quote(Write(v, type, zone))
     };
+
+    // Without an exponent from 1e-6 to 1e21
+    private static string JsonNumber(double d)
+    {
+        if (d == 0) return double.IsNegative(d) ? "-0.0" : "0.0";
+        if (Math.Abs(d) is >= 1e-6 and < 1e21) return d.ToString("0.0" + new string('#', 30), Inv) is var s && double.Parse(s, Inv) == d ? s : ((decimal)d).ToString("0.0###########################", Inv);
+        var text = d.ToString("R", Inv);
+        var at = text.IndexOf('E');
+        return at < 0 ? text : $"{text[..at]}e{int.Parse(text[(at + 1)..], Inv)}";
+    }
 
     public static string Quote(string s) => System.Text.Json.JsonSerializer.Serialize(s, Relaxed);
     private static readonly System.Text.Json.JsonSerializerOptions Relaxed = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -468,6 +458,7 @@ internal static class DuckDbText
         if (PostgreSqlText.IsInterval(a) && PostgreSqlText.IsInterval(b)) return SqlType.Interval;
         if (a.IsDateTime && b.IsDateTime && a.Code != SqlTypeCode.Time && b.Code != SqlTypeCode.Time)
             return a.Code == SqlTypeCode.TimestampTz || b.Code == SqlTypeCode.TimestampTz ? TimestampTz : a.Code == SqlTypeCode.Date ? b : b.Code == SqlTypeCode.Date ? a : a.Scale >= b.Scale ? a : b;
+        if (IsNested(a) || IsNested(b)) return CommonNested(a, b);
         if (a.Element is { } x && b.Element is { } y) return Common(x, y) is { } e ? SqlType.ArrayOf(e) with { Length = a.Length == b.Length ? a.Length : -1 } : null;
         return a.Code == b.Code && a.Variant == b.Variant ? a : null;
     }
@@ -486,21 +477,11 @@ internal static class DuckDbText
 
     // ---- Regular expressions
 
-    private static readonly ConcurrentDictionary<(string, RegexOptions), Regex> Known = new();
-
-    public static Regex Expression(string pattern, string? flags = null)
-    {
-        var options = RegexOptions.CultureInvariant;
-        foreach (var f in flags ?? "")
-            options |= f switch { 'i' => RegexOptions.IgnoreCase, 's' => RegexOptions.Singleline, 'm' or 'n' or 'p' => RegexOptions.Multiline, 'c' or 'g' or 'l' => 0, _ => throw Err.Make("2201S", $"Invalid Input Error: Unrecognized Regex option {f}") };
-        if (Known.Count > 500) Known.Clear();
-        try { return Known.GetOrAdd((flags?.Contains('l') == true ? Regex.Escape(pattern) : pattern, options), k => new Regex(k.Item1, k.Item2, TimeSpan.FromSeconds(5))); }
-        catch (ArgumentException ex) { throw Err.Make("2201B", $"Invalid Input Error: {ex.Message}"); }
-    }
+    public static Regex Expression(string pattern, string? flags = null) => DuckDbRegex.Of(pattern, flags);
 
     // ---- Errors
 
-    private static readonly string[] Categories = ["Binder", "Catalog", "Parser", "Conversion", "Constraint", "Out of Range", "Invalid Input", "TransactionContext", "Not implemented", "IO", "Dependency", "INTERNAL", "Permission", "Syntax", "Interrupt", "Invalid"];
+    private static readonly string[] Categories = ["Binder", "Catalog", "Parser", "Conversion", "Constraint", "Out of Range", "Invalid Input", "TransactionContext", "Not implemented", "IO", "Dependency", "INTERNAL", "Permission", "Syntax", "Interrupt", "Invalid", "Parameter Not Allowed"];
 
     /// <summary>The error with DuckDB's category in front, which is all that it has in place of a state.</summary>
     public static DnpDbException Translated(DnpDbException ex)

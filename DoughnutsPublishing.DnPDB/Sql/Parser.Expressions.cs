@@ -515,11 +515,13 @@ internal sealed partial class Parser
         if (Is("FILTER") && IsSymbolAt(1, "("))
         {
             _i += 2;
-            Expect("WHERE");
+            if (!_dialect.Duck) Expect("WHERE");
+            else Try("WHERE");
             call = call with { Filter = ParseExpr() };
             ExpectSymbol(")");
         }
-        if (Is("RESPECT") && IsAt(1, "NULLS")) _i += 2;
+        if (_dialect.Duck) { }
+        else if (Is("RESPECT") && IsAt(1, "NULLS")) _i += 2;
         else if (Is("IGNORE") && IsAt(1, "NULLS")) { _i += 2; call = call with { IgnoreNulls = true }; }
         if (Try("OVER")) call = call with { Over = IsSymbol("(") ? ParseWindow() : new WindowSpec(Name("a window"), null, null, FrameUnit.Range, null, null, FrameExclusion.NoOthers) };
         return call;
