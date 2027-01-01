@@ -148,6 +148,7 @@ internal sealed partial class Parser
         }
         var name = Name("a column name");
         Expr? at = null;
+        if (IsSymbol(".") && _dialect.Duck) throw Err.Syntax("Parser Error: Qualified column names in UPDATE .. SET not supported", position);
         if (IsSymbol(".")) throw Err.Make("42703", $"Only the name of a column stands left of =, and no column {name} has parts.", position);
         if (TrySymbol("[")) { at = ParseExpr(); ExpectSymbol("]"); }
         ExpectSymbol("=");

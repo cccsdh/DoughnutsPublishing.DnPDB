@@ -23,6 +23,7 @@ internal sealed class JoinRel(JoinKind kind, Rel l, Rel r, List<X> on) : Rel
     public Rel L => l;
     public Rel R => r;
     public List<X> On => on;
+    public bool Asof { get; init; }
     public override SlotSet Slots { get; } = l.Slots | r.Slots;
     public override SlotSet Free { get; } = (l.Free | r.Free | on.Aggregate(SlotSet.Empty, (s, x) => s | x.Slots)) - (l.Slots | r.Slots);
 }
@@ -37,6 +38,7 @@ internal sealed partial class Binder
     {
         if (rel is LeafRel leaf) return leaf.Table != null ? Access(leaf.Slot, leaf.Table, conditions, available) : Restrict(leaf.Op!, conditions, available);
         var join = (JoinRel)rel;
+        if (join.Asof || join.Kind >= JoinKind.Semi) return Matched(join, conditions, available);
         switch (join.Kind)
         {
             case JoinKind.Inner:
@@ -64,7 +66,7 @@ internal sealed partial class Binder
 
         static void Flatten(Rel rel, List<Rel> parts, List<X> conditions)
         {
-            if (rel is JoinRel { Kind: JoinKind.Inner } j)
+            if (rel is JoinRel { Kind: JoinKind.Inner, Asof: false } j)
             {
                 Flatten(j.L, parts, conditions);
                 Flatten(j.R, parts, conditions);

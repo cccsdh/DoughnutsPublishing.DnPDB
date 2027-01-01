@@ -701,6 +701,7 @@ internal sealed record Limit(X? Offset, X? Fetch, bool Percent, bool Ties)
     public long OfPercent(Ctx c, int rows)
     {
         var p = Fetch!.Eval(c);
+        if (c.Session.Dialect.Duck) return p.IsNull ? rows : p.AsDouble is >= 0 and <= 100 ? (long)(p.AsDouble * rows / 100) : throw Err.Make("2201W", "Out of Range Error: Limit percent out of range, should be between 0% and 100%");
         if (p.IsNull || p.AsDecimal < 0) throw Err.Make("2201W", "The percentage for FETCH cannot be NULL or negative.");
         return (long)Math.Ceiling(p.AsDecimal * rows / 100);
     }

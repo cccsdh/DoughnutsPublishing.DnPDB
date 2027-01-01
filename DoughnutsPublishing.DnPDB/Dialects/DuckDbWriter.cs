@@ -80,6 +80,12 @@ internal static class DuckDbWriter
             case NextValueExpr n: return $"nextval({Text(n.Sequence.ToString())})";
             case DefaultExpr: return "DEFAULT";
             case FunctionExpr f: return Function(f);
+            case BoundExpr { Text: { } text }: return text;
+            case AllExpr: return "ALL";
+            case LambdaExpr l: return $"(lambda {string.Join(", ", l.Params.Select(p => Name(p)))}: {Write(l.Body)})";
+            case ColumnsExpr { Star: { } star } c when c.Like == null: return $"{(c.Unpack ? "*" : "")}COLUMNS({Star(star)})";
+            case ColumnsExpr { Like: { } like } c: return $"COLUMNS(list_filter({Star(c.Star!)}, (lambda __lambda_col: {Not(c.Not, Write(new FunctionExpr(like, [new ColumnExpr(["__lambda_col"]), c.Pattern!])))})))";
+            case ColumnsExpr c: return $"{(c.Unpack ? "*" : "")}COLUMNS({Write(c.Pattern!)})";
             default: return e.GetType().Name;
         }
 
@@ -130,6 +136,7 @@ internal static class DuckDbWriter
             case "coalesce" or "ifnull": return $"COALESCE({List(f.Args)})";
             case "extract": return $"date_part({Write(f.Args[0]).ToUpperInvariant()}, {Write(f.Args[1])})";
             case "count" when f.Star: name = "count_star"; break;
+            case "grouping": return $"GROUPING({List(f.Args)})";
         }
         var shown = f.Called is { } called ? (called.Schema == null ? "" : Name(called.Schema) + ".") + Name(name == "count_star" ? name : called.Name.ToLowerInvariant()) : Name(name);
         var inside = (f.Distinct ? "DISTINCT " : "") + string.Join(", ", f.Args.Select((a, i) => (f.Names?[i] is { } given ? Name(given) + " := " : "") + Write(a)));
@@ -176,7 +183,7 @@ internal static class DuckDbWriter
     private static string Body(QueryBody b) => b switch
     {
         NestedBody n => Write(n.Query),
-        SetBody s => $"({Body(s.L)}) {s.Kind.ToString().ToUpperInvariant()}{(s.All ? " ALL" : "")} ({Body(s.R)})",
+        SetBody s => $"({Body(s.L)}) {s.Kind.ToString().ToUpperInvariant()}{(s.All ? " ALL" : "")}{(s.ByName ? " BY NAME" : "")} ({Body(s.R)})",
         ValuesBody v => $"VALUES {string.Join(", ", v.Rows.Select(r => $"({List(r)})"))}",
         SelectBody s => Select(s),
         _ => b.GetType().Name
@@ -185,24 +192,52 @@ internal static class DuckDbWriter
     private static string Select(SelectBody s)
     {
         var text = "SELECT " + (s.DistinctOn is { } on ? $"DISTINCT ON ({List(on)}) " : s.Distinct ? "DISTINCT " : "")
-            + string.Join(", ", s.Items.Select(i => i.Star ? i.Qualifier == null ? "*" : string.Join('.', i.Qualifier.Select(q => Name(q))) + ".*" : Write(i.E!) + (i.Alias == null ? "" : " AS " + Name(i.Alias))));
+            + string.Join(", ", s.Items.Select(i => i.Star ? Star(i) : Write(i.E!) + (i.Alias == null ? "" : " AS " + Name(i.Alias))));
         if (s.From.Count > 0) text += " FROM " + string.Join(" , ", s.From.Select(Table));
         if (s.Where != null) text += " WHERE " + Write(s.Where);
-        if (s.GroupBy is { } sets) text += " GROUP BY " + (sets.Count == 1 ? List(sets[0]) : $"GROUPING SETS ({string.Join(", ", sets.Select(x => x.Count == 1 ? Write(x[0]) : $"({List(x)})"))})");
+        if (s.GroupBy is [[AllExpr]]) text += " GROUP BY ALL";
+        else if (s.GroupBy is { } sets) text += " GROUP BY " + (sets.Count == 1 ? List(sets[0]) : $"GROUPING SETS ({string.Join(", ", sets.Select(x => x.Count == 1 ? Write(x[0]) : $"({List(x)})"))})");
         if (s.Having != null) text += " HAVING " + Write(s.Having);
+        if (s.Qualify != null) text += " QUALIFY " + Write(s.Qualify);
+        if (s.Sample != null) text += " USING SAMPLE " + Sample(s.Sample);
         return text;
+    }
+
+    private static string Star(SelectItem i)
+    {
+        var text = i.Qualifier == null ? "*" : string.Join('.', i.Qualifier.Select(q => Name(q))) + ".*";
+        if (i.Change is not { } c) return text;
+        if (c.Exclude.Count > 0) text += $" EXCLUDE ({string.Join(", ", c.Exclude.Select(e => string.Join('.', e.Select(p => Name(p)))))})";
+        if (c.Replace.Count > 0) text += $" REPLACE ({string.Join(", ", c.Replace.Select(r => $"{Write(r.E)} AS {Name(r.Name)}"))})";
+        if (c.Rename.Count > 0) text += $" RENAME ({string.Join(", ", c.Rename.Select(r => $"{Name(r.From)} AS {Name(r.To)}"))})";
+        return text;
+    }
+
+    private static string Sample(SampleClause s) => $"{(s.Method ?? (s.Percent ? "system" : "reservoir")).ToLowerInvariant()}({s.Size.ToString(CultureInfo.InvariantCulture)}{(s.Percent ? "%" : " ROWS")}){(s.Seed == null ? "" : $" REPEATABLE ({s.Seed})")}";
+
+    // FOR yr IN (2000, 2010)
+    private static string Keys(PivotKey k)
+    {
+        var keys = k.Keys.Count == 1 ? Write(k.Keys[0]) : $"({List(k.Keys)})";
+        return k.In == null ? keys : $"{keys} IN ({string.Join(", ", k.In.Select(v => (v.Values.Count == 1 ? Write(v.Values[0]) : $"({List(v.Values)})") + (v.Alias == null ? "" : " AS " + Name(v.Alias))))})";
     }
 
     private static string Table(TableRef t)
     {
         switch (t)
         {
-            case NamedTable n: return (n.Name.Schema == null ? "" : Name(n.Name.Schema) + ".") + Name(n.Name.Name) + As(n.Alias, n.Columns);
+            case NamedTable n: return (n.Name.Database == null ? "" : Name(n.Name.Database) + ".") + (n.Name.Schema == null ? "" : Name(n.Name.Schema) + ".") + Name(n.Name.Name) + As(n.Alias, n.Columns);
             case DerivedTable d: return $"({Write(d.Query)}){As(d.Alias, d.Columns)}";
             case FunctionTable { Call: { } call } f: return Write(call) + As(f.Alias, f.Columns);
             case JoinTable j:
-                var how = j.Kind switch { JoinKind.Left => "LEFT JOIN", JoinKind.Right => "RIGHT JOIN", JoinKind.Full => "FULL JOIN", _ => j.On == null && j.Using == null && !j.Natural ? "," : "INNER JOIN" };
-                return $"{Table(j.L)} {(j.Natural ? "NATURAL " : "")}{how} {Table(j.R)}{(j.On != null ? $" ON ({Write(j.On)})" : j.Using != null ? $" USING ({string.Join(", ", j.Using.Select(c => Name(c)))})" : "")}";
+                var how = j.Kind switch { JoinKind.Left => "LEFT JOIN", JoinKind.Right => "RIGHT JOIN", JoinKind.Full => "FULL JOIN", JoinKind.Semi => "SEMI JOIN", JoinKind.Anti => "ANTI JOIN", JoinKind.Positional => "POSITIONAL JOIN", _ when j.Asof => "INNER JOIN", _ => j.On == null && j.Using == null && !j.Natural ? "," : "INNER JOIN" };
+                return $"{Table(j.L)} {(j.Natural ? "NATURAL " : "")}{(j.Asof ? "ASOF " : "")}{how} {Table(j.R)}{(j.On != null ? $" ON ({Write(j.On)})" : j.Using != null ? $" USING ({string.Join(", ", j.Using.Select(c => Name(c)))})" : "")}";
+            case SampledTable s: return $"{Table(s.Source)} TABLESAMPLE {Sample(s.Sample)}";
+            case DuckPivot p:
+                return $"{Table(p.Source)} PIVOT ({string.Join(", ", (p.Using.Count > 0 ? p.Using : [(new FunctionExpr("COUNT", []) { Star = true }, null)]).Select(c => Write(c.E) + (c.Alias == null ? "" : " AS " + Name(c.Alias))))} FOR {string.Join(' ', p.On.Select(Keys))}{(p.GroupBy == null ? "" : " GROUP BY " + List(p.GroupBy))}){As(p.Alias, p.Columns)}";
+            case DuckUnpivot u:
+                var values = string.Join(", ", u.Values.Select(v => Name(v)));
+                return $"{Table(u.Source)} UNPIVOT {(u.Nulls ? "INCLUDE NULLS " : "")}({(u.Values.Count == 1 ? values : $"({values})")} FOR {Name(u.Name)} IN ({string.Join(", ", u.On.Select(o => (o.Items.Count == 1 ? Write(o.Items[0]) : $"({List(o.Items)})") + (o.Alias == null ? "" : " AS " + Text(o.Alias))))})){As(u.Alias, u.Columns)}";
             default: return t.GetType().Name;
         }
 

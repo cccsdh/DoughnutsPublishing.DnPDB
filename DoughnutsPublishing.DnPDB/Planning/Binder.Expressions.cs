@@ -14,7 +14,7 @@ internal sealed partial class Binder
     private bool HasAggregate(Expr e) => e is FunctionExpr { Over: null } f && (IsAggregate(f.Name) || f.Name == "GROUPING") || e.Kids.Any(HasAggregate);
 
     private bool Aggregates(Expr e, Scope scope) =>
-        e is FunctionExpr { Over: null } f && (f.Name == "GROUPING" || IsAggregate(f.Name) && Owner(f, scope) == scope) || e.Kids.Any(k => Aggregates(k, scope));
+        e is FunctionExpr { Over: null } f && (f.Name == "GROUPING" || IsAggregate(f.Name) && Owner(f, scope) == scope) || _dialect.Duck && scope.Aliases != null && e is ColumnExpr c && AliasOf(c, scope, x => Aggregates(x, scope)) || e.Kids.Any(k => Aggregates(k, scope));
 
     /// <summary>The query an aggregate belongs to: the innermost one that has a column in its arguments, or else the one it stands in.</summary>
     private Scope Owner(FunctionExpr f, Scope scope)
@@ -84,8 +84,8 @@ internal sealed partial class Binder
             }
             foreach (var source in s.Sources)
             {
-                if (e.Parts.Length > 1 && !Same(source.Alias, e.Parts[^2]) || e.Parts.Length > 2 && !root.Catalog.SameSchema(source.Schema, e.Parts[^3])) continue;
-                if (e.Parts.Length == 1 && source.Hidden.Contains(e.Name)) continue;
+                if (e.Parts.Length > 1 && !Same(source.Alias, e.Parts[^2]) || e.Parts.Length > 2 && !root.Catalog.SameSchema(source.Schema, e.Parts[^3]) || e.Parts.Length > 3 && !Same(root.Catalog.Called, e.Parts[^4])) continue;
+                if (e.Parts.Length == 1 && (_dialect.Duck ? IsMerged(source, e.Name) : source.Hidden.Contains(e.Name))) continue;
                 for (var i = 0; i < source.Cols.Length; i++)
                 {
                     if (!Same(source.Cols[i].Name, e.Name)) continue;
@@ -93,9 +93,16 @@ internal sealed partial class Binder
                     found = source.Column(i);
                 }
             }
-            if (found == null) continue;
+            if (found == null)
+            {
+                if (_dialect.Duck && AliasDuck(e, s) is { } value) return value;
+                continue;
+            }
             if (_dialect.MySql) return LocalMy(s.Group is not { Below: false } ? found : (found is XLocal local ? local.Raw : found) is XCol k ? GroupedMy(k, s, e.Pos) : throw Err.Unsupported("A merged column with GROUP BY", e.Pos));
             if (s.Group is not { Below: false }) return found;
+            // In HAVING, the name of a value counts before a column that is no key
+            if (s.AliasesFirst && found is XCol plain && !s.Group.Keys.Exists(k => k.ToString() == plain.ToString()) && AliasDuck(e, s) is { } first) return first;
+            if (_dialect.Duck && found is not XCol) return StandingDuck(new BoundExpr(found) { Text = e.Name, Pos = e.Pos }, s);
             return found is XCol c ? Grouped(c, s, e.Pos, e.Name) : throw Err.Unsupported("A merged column with GROUP BY", e.Pos);
         }
         if (_dialect.Duck) return WordDuck(e, scope) ?? throw NoColumnDuck(e, scope);
@@ -144,7 +151,7 @@ internal sealed partial class Binder
         {
             case LiteralExpr l when _dialect.Duck: return LiteralDuck(l);
             case LiteralExpr l: return new XConst(l.Value, l.Type);
-            case BoundExpr b: return b.X;
+            case BoundExpr b: return _dialect.Duck ? StandingDuck(b, scope) : b.X;
             case AssignExpr a:
             {
                 var x = Bind(a.E, scope);
@@ -808,7 +815,7 @@ internal sealed partial class Binder
     {
         if (scope.Group is not { Below: false } g) throw Err.Make("42803", "GROUPING needs GROUP BY.", f.Pos);
         var bits = f.Args.Select(a => Bind(a, scope) is XCol c && c.Slot == g.KeySlot ? c.Ordinal : throw Err.Make("42803", "GROUPING takes columns of GROUP BY.", f.Pos)).ToArray();
-        return new XCall($"GROUPING {string.Join(' ', bits)}", SqlType.Integer, [new XCol(g.Slot, 0, SqlType.BigInt, "sets")], (_, v) =>
+        return new XCall($"GROUPING {string.Join(' ', bits)}", _dialect.Duck ? SqlType.BigInt : SqlType.Integer, [new XCol(g.Slot, 0, SqlType.BigInt, "sets")], (_, v) =>
         {
             long n = 0;
             foreach (var b in bits) n = n << 1 | (v[0].Bits >> b & 1);
@@ -888,6 +895,7 @@ internal sealed partial class Binder
 
     private X Window(FunctionExpr f, Scope scope)
     {
+        if (_dialect.Duck && scope.Place != null) throw Err.Make("42P20", $"Binder Error: {scope.Place} clause cannot contain window functions!", f.Pos);
         if (scope.Windows == null || scope.Place != null) throw Err.Make("42P20", $"Window functions can only be used in SELECT and ORDER BY, not in {scope.Place ?? "this place"}.", f.Pos);
         var spec = Resolve(f.Over!, scope, f.Pos);
         // Arguments are bound above the grouping, but cannot contain window functions

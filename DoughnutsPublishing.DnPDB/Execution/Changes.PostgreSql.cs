@@ -34,6 +34,8 @@ internal sealed class UpsertPlan(TableDef table, Op source, int slot, int[] colu
                 continue;
             }
             if (set == null) continue;
+            // In DuckDB, the first of several new rows with the same key counts
+            if (c.Session.Dialect.Duck && touched.Contains(other[^1].Bits)) continue;
             (c.Rows[existing], c.Rows[proposed]) = View == null ? (other, row) : (OutputPlan.Through(c, View, other), OutputPlan.Through(c, View, row));
             if (where != null && !where.Eval(c).IsTrue) continue;
             if (touched.Contains(other[^1].Bits)) throw Err.Make("21000", "ON CONFLICT DO UPDATE would change a row twice. No two of the new rows may have the same key.");

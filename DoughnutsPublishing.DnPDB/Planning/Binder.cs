@@ -64,6 +64,10 @@ internal sealed class Scope(Scope? parent, Cte_? ctes)
     public OracleRows? Oracle { get; init; }
     /// <summary>Why aggregates are not allowed here, such as "WHERE".</summary>
     public string? Place;
+    /// <summary>In DuckDB, the selected values whose names can be used, and how many of them may be already.</summary>
+    public List<SelectItem>? Aliases;
+    public int AliasLimit;
+    public bool AliasesFirst;
 
     public SlotSet Slots
     {
@@ -99,6 +103,9 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     public bool AnyOfGroup { get; init; }
     /// <summary>In DuckDB, the settings for ORDER BY: \u0003 for NULL first, and \u0004 for DESC.</summary>
     public string Sorting { get; init; } = "";
+    /// <summary>In DuckDB, runs a query, because PIVOT needs to know what is in the data. The plan is good for one time then.</summary>
+    public Func<Binder, Bound_, List<SqlValue[]>>? Ask { get; init; }
+    public bool Asked { get; private set; }
     public int Slots => _slots;
     public int Caches => _caches;
     /// <summary>The sizes that join orders were chosen for.</summary>
@@ -121,6 +128,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     public bool UsesTemporary { get; private set; }
 
     public T? Find<T>(ObjectName name) where T : class =>
+        name.Database != null && !Same(name.Database, root.Catalog.Called) ? null :
         _dialect.Oracle ? FindOra(name) as T : _dialect.Postgres ? FindPg(name) as T : _dialect.MySql && root.Temporary != null && (name.Schema == null || root.Catalog.SameSchema(name.Schema, _dialect.DefaultSchema)) && Temporary(name.Name) is T own ? own : _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
         (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? (_dialect.MySql || _dialect.Oracle ? null : root.Catalog.Find(_dialect.DefaultSchema, name.Name))) as T;
 
@@ -133,7 +141,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     public static DnpDbException NoTable(Catalog catalog, ObjectName name, int position = -1)
     {
-        if (catalog.Dialect.Duck) return Err.Make("42P01", name.Schema != null && catalog.Schema(name.Schema) == null ? $"Catalog Error: Table with name \"{name}\" does not exist because schema \"{name.Schema}\" does not exist." : $"Catalog Error: Table with name {name.Name} does not exist!", position);
+        if (catalog.Dialect.Duck && name.Database != null && !catalog.Dialect.Same(name.Database, catalog.Called)) return Err.Make("42P01", $"Catalog Error: Table with name \"{name.Database}.{name}\" does not exist because schema \"{name.Database}.{name.Schema}\" does not exist.", position);
+        if (catalog.Dialect.Duck) return Err.Make("42P01", name.Schema != null && catalog.Schema(name.Schema) == null && !catalog.Dialect.Same(name.Schema, catalog.Called) ? $"Catalog Error: Table with name \"{name}\" does not exist because schema \"{name.Schema}\" does not exist." : $"Catalog Error: Table with name {name.Name} does not exist!", position);
         if (catalog.Dialect.TSql && name.Name is ['@', ..]) return Err.Make("42P02", $"The table variable {name.Name} is not declared.", position).As(1087);
         var similar = catalog.Tables.Select(t => t.Name).Concat(catalog.Views.Select(v => v.Name)).FirstOrDefault(n => string.Equals(n, name.Name, StringComparison.OrdinalIgnoreCase));
         var hint = similar != null && similar != name.Name ? $" There is one named \"{similar}\"; quote the name to keep its case." : "";
@@ -160,8 +169,9 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         if (_dialect.Duck && !_keepsUnknown)
         {
             _keepsUnknown = true;
+            _depth++;
             try { return SettledDuck(Query(q, outer, ctes)); }
-            finally { _keepsUnknown = false; }
+            finally { _keepsUnknown = false; _depth--; }
         }
         _keepsUnknown = false;
         foreach (var w in q.With ?? []) ctes = With(w, q.Recursive, outer, ctes);
@@ -169,6 +179,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         if (q.Body is SelectBody select) return Select(select, q, outer, ctes);
         var b = q.Body is NestedBody nested ? Query(nested.Query, outer, ctes) : Body(q.Body, outer, ctes);
         if (q.OrderBy == null && q.Offset == null && q.Fetch == null) return b;
+        if (_dialect.Duck && q.OrderBy is [{ E: AllExpr } every]) q = q with { OrderBy = AllDuck(every, b.Cols.Length) };
 
         var scope = new Scope(outer, ctes) { Sources = [new Source(null, null, b.Slot, b.Cols)], Place = "ORDER BY" };
         var keys = q.OrderBy?.ConvertAll(o => Key(o, Ordinal(o.E, b.Cols.Length) is { } n ? scope.Sources[0].Column(n) : Bind(o.E, scope)));
@@ -187,7 +198,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             var x = Bind(e, scope);
             if (_dialect.Postgres) return AssignedPg(x, SqlType.BigInt) is { } n && !x.Type.IsString | PostgreSqlText.IsUnknown(x.Type) ? n : throw Err.Make("42804", "OFFSET and LIMIT take a number.", e.Pos);
             if (_dialect.MySql) return NumberMy(x);
-            if (_dialect.Duck) return ToDuck(x, SqlType.BigInt);
+            if (_dialect.Duck) return ToDuck(x, q.FetchPercent && ReferenceEquals(e, q.Fetch) ? SqlType.Double : SqlType.BigInt);
             return x.Type.IsNumber || x.Type.IsNull ? x : throw Err.Make("42804", "OFFSET and FETCH take a number.", e.Pos);
         }
     }
@@ -246,6 +257,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             case ValuesBody v: return Values(v.Rows, outer, ctes, null);
             case SetBody set:
                 var (l, r) = (Body(set.L, outer, ctes), Body(set.R, outer, ctes));
+                if (set.ByName) (l, r) = (ByNameDuck(l, r.Cols, true), ByNameDuck(r, l.Cols, false));
                 if (l.Cols.Length != r.Cols.Length) throw Err.Make("42826", _dialect.Duck ? "Binder Error: Set operations can only apply to expressions with the same number of result columns" : $"{set.Kind.ToString().ToUpperInvariant()} needs the same number of columns on both sides, not {l.Cols.Length} and {r.Cols.Length}.");
                 var cols = l.Cols.Zip(r.Cols, (a, b) => new Col(a.Name, (_dialect.Duck ? EitherDuck(a.Type, b.Type) : Common(a.Type, b.Type))
                     ?? throw Err.Make("42804", $"Column {a.Name} is {a.Type} on one side of {set.Kind.ToString().ToUpperInvariant()} and {b.Type} on the other."), a.Nullable || b.Nullable)).ToArray();
@@ -291,12 +303,14 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     private Cte_ With(Cte w, bool recursive, Scope? outer, Cte_? ctes)
     {
+        // DuckDB ignores more names than there are columns
+        List<string>? Names(int count) => _dialect.Duck && w.Columns?.Count > count ? w.Columns[..count] : w.Columns;
         if (w.Change != null) return WithChange(w, outer, ctes);
         if (recursive && w.Query is { With: null, OrderBy: null, Offset: null, Fetch: null, Body: SetBody { Kind: SetKind.Union } union } && Mentions(union, w.Name))
         {
             var seed = Body(union.L, outer, ctes);
             // Later rounds may have longer values than the first
-            var cols = Rename(seed.Cols, w.Columns, w.Name).Select(c => c with { Nullable = true, Type = c.Type.IsString ? SqlType.VarChar : c.Type.IsDecimal ? SqlType.Numeric : c.Type }).ToArray();
+            var cols = Rename(seed.Cols, Names(seed.Cols.Length), w.Name).Select(c => c with { Nullable = true, Type = c.Type.IsString ? SqlType.VarChar : c.Type.IsDecimal ? SqlType.Numeric : c.Type }).ToArray();
             int cache = NewCache(), marker = NewSlot(), slot = NewSlot();
             var step = Body(union.R, outer, new Cte_(w.Name, null, cols, cache, marker, ctes));
             if (step.Cols.Length != cols.Length) throw Err.Make("42826", $"Both parts of the recursive query {w.Name} need the same number of columns.");
@@ -306,7 +320,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             return new Cte_(w.Name, op, cols, NewCache(), -1, ctes);
         }
         var b = Query(w.Query, outer, ctes);
-        return new Cte_(w.Name, b.Op, Rename(b.Cols, w.Columns, w.Name), NewCache(), -1, ctes);
+        return new Cte_(w.Name, b.Op, Rename(b.Cols, Names(b.Cols.Length), w.Name), NewCache(), -1, ctes);
     }
 
     private bool Mentions(QueryBody body, string name)
@@ -333,8 +347,9 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         bool InExpr(Expr e) => e switch { SubqueryExpr s => InQuery(s.Query), ExistsExpr x => InQuery(x.Query), InQueryExpr i => InQuery(i.Query), _ => false } || e.Kids.Any(InExpr);
     }
 
-    private static Col[] Rename(Col[] cols, IReadOnlyList<string>? names, string table)
+    private Col[] Rename(Col[] cols, IReadOnlyList<string>? names, string table)
     {
+        if (_dialect.Duck) return RenameDuck(cols, names, table);
         if (names == null) return cols;
         if (names.Count != cols.Length) throw Err.Make("42811", $"{table} has {cols.Length} column(s), but {names.Count} name(s) are given.");
         return [.. cols.Select((c, i) => c with { Name = names[i] })];
@@ -355,7 +370,9 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         {
             Sources = [.. from.SelectMany(f => f.Sources)], Merged = [.. from.SelectMany(f => f.Merged)], NamedWindows = s.Windows, Place = "WHERE", Oracle = _dialect.Oracle ? new OracleRows() : null
         };
-        CheckNames(scope.Sources);
+        if (!_dialect.Duck) CheckNames(scope.Sources);
+        var sortable = q?.OrderBy ?? [];
+        if (_dialect.Duck) (s, sortable) = PreparedDuck(s, sortable, scope);
         if (s.Connect != null) Connect(scope, s.Connect, outer, ctes);
         var where = new List<X>();
         if (s.Where != null && !_dialect.Oracle) Split(Condition(s.Where, scope, "WHERE"), where);
@@ -368,12 +385,12 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             s = s with { Having = null };
         }
         var outside = outer?.Slots ?? SlotSet.Empty;
-        var op = _dialect.Oracle ? RowsOra(s, from, scope, outside) : from.Count == 0 ? null : Plan(from.Select(f => f.Rel).Aggregate((a, b) => new JoinRel(JoinKind.Inner, a, b, [])), where, outside);
+        var op = _dialect.Oracle ? RowsOra(s, from, scope, outside) : from.Count == 0 ? null : Plan(from.Select(f => f.Rel).Aggregate((a, b) => new JoinRel(JoinKind.Inner, a, b, [])), s.Sample == null ? where : [], outside);
+        if (s.Sample != null && op != null) { op = new Sample(op, s.Sample); if (where.Count > 0) op = new Filter(op, where); }
         if (op == null) op = where.Count == 0 ? new OneRow() : new Filter(new OneRow(), where);
 
         // Grouping
-        var sortable = q?.OrderBy ?? [];
-        var grouped = s.GroupBy != null || s.Having != null || s.Items.Exists(i => i.E != null && Aggregates(i.E, scope)) || sortable.Exists(o => Aggregates(o.E, scope));
+        var grouped = s.GroupBy != null || s.Having != null || s.Items.Exists(i => i.E != null && Aggregates(i.E, scope)) || sortable.Exists(o => Aggregates(o.E, scope)) || s.Qualify != null && Aggregates(s.Qualify, scope);
         bool[][] sets = [[]];
         if (grouped)
         {
@@ -403,7 +420,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         }
         scope.Place = null;
         var having = new List<X>();
-        if (s.Having != null) { scope.Place = "HAVING"; if (_dialect.MySql) scope.Named = s.Items; Split(Condition(s.Having, scope, null), having); scope.Place = null; scope.Named = null; }
+        if (s.Having != null) { scope.Place = "HAVING"; if (_dialect.MySql) scope.Named = s.Items; scope.AliasesFirst = _dialect.Duck; Split(Condition(s.Having, scope, null), having); scope.AliasesFirst = false; scope.Place = null; scope.Named = null; }
 
         // Items and sort keys; these may add aggregates and window functions
         scope.Windows = [];
@@ -422,7 +439,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 if (Ordinal(o.E, items.Count) is { } n) x = items[n];
                 else if (o.E is ColumnExpr { Parts: [var name] } && Array.FindAll(cols, c => Same(c.Name, name)) is { Length: 1 }) x = items[Array.FindIndex(cols, c => Same(c.Name, name))];
                 else x = Bind(o.E, scope);
-                if (!s.Distinct) return Key(o, x);
+                if (!s.Distinct || _dialect.Duck) return Key(o, x);
                 var text = x.ToString();
                 var at = items.FindIndex(i => i.ToString() == text);
                 if (at < 0) throw Err.Make("42P10", "With DISTINCT, ORDER BY can only use what is selected.", o.E.Pos);
@@ -431,6 +448,12 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         }
 
         scope.Named = null;
+        var qualify = new List<X>();
+        if (s.Qualify != null)
+        {
+            Split(Condition(s.Qualify, scope, null), qualify);
+            if (scope.Windows.Count == 0) throw Err.Make("42P20", "Binder Error: at least one window function must appear in the SELECT column or QUALIFY clause", s.Qualify.Pos);
+        }
         if (scope.Oracle != null) op = Numbered(op, scope.Oracle, outside);
         if (scope.Group is { } group)
         {
@@ -441,9 +464,11 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (having.Count > 0) op = new Filter(op, having);
         }
         if (scope.Windows.Count > 0) op = new WindowOp(op, [.. scope.Windows], scope.WindowSlot);
+        if (qualify.Count > 0) op = new Filter(op, qualify);
         if (scope.Sets.Count > 0) op = new Repeat(op, [.. scope.Sets.Select(x => (x.Slot, x.Args, x.Rows))]);
         var limit = q == null ? null : Limits(q, outer, ctes);
-        if (s.DistinctOn is { } first)
+        if (_dialect.Duck && (s.Distinct || s.DistinctOn != null)) op = DistinctDuck(op, s, items, cols, keys, limit, slot, scope);
+        else if (s.DistinctOn is { } first)
         {
             var on = first.ConvertAll(e => Ordinal(e, items.Count) is { } n ? items[n] : Bind(Selected(e, s, scope), scope));
             op = new Project(FirstOfEach(op, on, keys, limit), [.. items], slot);
@@ -466,6 +491,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         _taken = [];
         foreach (var item in list)
         {
+            if (scope.Aliases != null) scope.AliasLimit = items.Count;
             if (_dialect.Postgres && (item.Star ? item.Qualifier is [var name1] && Names != null && !scope.Sources.Exists(f => f.Alias == name1) ? Several(new ColumnExpr([name1]) { Star = true, Pos = item.Pos }, scope) : null : Several(item.E!, scope)) is { } several)
             {
                 foreach (var (name, value) in several) { items.Add(value); cols.Add(new Col(name, value.Type)); }
@@ -490,6 +516,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 for (var i = 0; i < f.Cols.Length; i++)
                     if (!f.Cols[i].Hidden && (item.Qualifier != null || !f.Hidden.Contains(f.Cols[i].Name))) Add(f.Cols[i].Name, f.Column(i), f.Cols[i], item.Pos);
         }
+        if (scope.Aliases != null) scope.AliasLimit = items.Count;
         return (items, [.. cols]);
 
         void Add(string name, X x, Col? origin, int position)
@@ -541,6 +568,9 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 return Leaf(new Source(null, null, slot, info.Cols), new LeafRel(slot, null, new Computed(slot, s.Kind, RowsOf(info))));
             }
             case PivotTable p: return Pivoted(p, outer, ctes, before);
+            case DuckPivot p: return PivotedDuck(p, outer, ctes, before);
+            case DuckUnpivot u: return UnpivotedDuck(u, outer, ctes, before);
+            case SampledTable t1: return SampledDuck(t1, outer, ctes, before);
             case OraclePivot p: return PivotedOra(p, outer, ctes, before);
             case OracleUnpivot u: return UnpivotedOra(u, outer, ctes, before);
             case UnpivotTable u: return Unpivoted(u, outer, ctes, before);
@@ -565,7 +595,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             {
                 var l = BindFrom(j.L, outer, ctes, before);
                 var r = BindFrom(j.R, outer, ctes, [.. before, l]);
-                if (j.Kind is JoinKind.Right or JoinKind.Full && r.Rel.Free.Overlaps(l.Rel.Slots)) throw Err.Make("42P10", "LATERAL cannot stand on the right of a RIGHT or FULL JOIN.", j.Pos);
+                if ((j.Kind is JoinKind.Right or JoinKind.Full or >= JoinKind.Semi || j.Asof) && r.Rel.Free.Overlaps(l.Rel.Slots)) throw Err.Make("42P10", "LATERAL cannot stand on the right of a RIGHT or FULL JOIN.", j.Pos);
                 // MySQL shows the right side first
                 var turned = _dialect.MySql && j is { Kind: JoinKind.Right } && (j.Using != null || j.Natural);
                 List<Source> sources = turned ? [.. r.Sources, .. l.Sources] : [.. l.Sources, .. r.Sources];
@@ -583,11 +613,13 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                     foreach (var name in names)
                     {
                         var column = new ColumnExpr([name]) { Pos = j.Pos };
+                        if (_dialect.Duck) SidesDuck(ls, rs, name, j.Pos);
                         X a = Bind(column, ls), b = Bind(column, rs);
-                        on.Add(Compare(BinOp.Eq, a, b, j.Pos));
+                        on.Add(Compare(j.Asof && name == names[^1] ? BinOp.Ge : BinOp.Eq, a, b, j.Pos));
                         merged.RemoveAll(m => Same(m.Item1, name));
                         X value = j.Kind switch { JoinKind.Right => b, JoinKind.Full => new XCoalesce([a, b], Common(a.Type, b.Type)!), _ => a };
                         merged.Add((name, value));
+                        if (_dialect.Duck && j.Kind is JoinKind.Semi or JoinKind.Anti) continue;
                         foreach (var s in sources) if (Array.Exists(s.Cols, c => Same(c.Name, name))) s.Hidden.Add(name);
                     }
                 }
@@ -595,6 +627,12 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 {
                     var scope = new Scope(outer, ctes) { Sources = sources, Merged = merged };
                     Split(Condition(j.On, scope, "ON"), on);
+                }
+                if (_dialect.Duck && (j.Kind >= JoinKind.Semi || j.Asof))
+                {
+                    var matched = new JoinRel(j.Kind, l.Rel, r.Rel, on) { Asof = j.Asof };
+                    // Of SEMI and ANTI JOIN, only the left side can be seen
+                    return j.Kind is JoinKind.Semi or JoinKind.Anti ? new From(matched, l.Sources, l.Merged) : new From(matched, sources, merged);
                 }
                 Rel rel = j.Kind == JoinKind.Right ? new JoinRel(JoinKind.Left, r.Rel, l.Rel, on) : new JoinRel(j.Kind, l.Rel, r.Rel, on);
                 return new From(rel, sources, merged);
@@ -625,7 +663,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         if (Find<TableDef>(n.Name) is { } t)
         {
             if (_dialect.MySql || _dialect.Oracle) Tables.Add(t.Id);
-            var source = new Source(alias, n.Alias == null ? t.Schema : null, slot, Rename(ColsOf(t), n.Columns, alias)) { Table = t };
+            var source = new Source(alias, n.Alias == null ? t.Schema : null, slot, Rename(ColsOf(t), n.Columns, _dialect.Duck ? t.Name : alias)) { Table = t };
             return new From(new LeafRel(slot, t, null), [source], []);
         }
         if (Find<ViewDef>(n.Name) is { } v)

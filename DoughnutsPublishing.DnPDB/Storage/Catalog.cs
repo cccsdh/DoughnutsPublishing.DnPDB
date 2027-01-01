@@ -283,6 +283,8 @@ internal sealed class Catalog
     public Dialect Dialect { get; }
     // In MySQL, the name of the database, which is that of its first schema. It is not in the file.
     private readonly string? _called;
+    /// <summary>The name of the database, if it counts in names.</summary>
+    public string? Called => _called;
 
     private Catalog(Dialect dialect, Dictionary<(string, string), object> objects, IReadOnlyCollection<string> schemas, int nextTableId, string? called = null)
     {

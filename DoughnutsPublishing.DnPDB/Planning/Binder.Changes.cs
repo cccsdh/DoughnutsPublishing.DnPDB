@@ -2,7 +2,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 
 internal sealed partial class Binder
 {
-    public (ChangePlan, TableDef) Change(Statement s, Cte_? ctes = null) => _dialect.TSql ? ChangeTSql((ChangeStatement)s, ctes) : _dialect.Oracle ? ChangeOra((ChangeStatement)s, ctes) : _dialect.Postgres ? ChangePg((ChangeStatement)s, ctes) : _dialect.MySql ? ChangeMy((ChangeStatement)s, ctes) : s switch
+    public (ChangePlan, TableDef) Change(Statement s, Cte_? ctes = null) => _dialect.TSql ? ChangeTSql((ChangeStatement)s, ctes) : _dialect.Oracle ? ChangeOra((ChangeStatement)s, ctes) : _dialect.Duck ? ChangeDuck((ChangeStatement)s, ctes) : _dialect.Postgres ? ChangePg((ChangeStatement)s, ctes) : _dialect.MySql ? ChangeMy((ChangeStatement)s, ctes) : s switch
     {
         InsertStatement i => Insert(i, ctes),
         UpdateStatement u => Update(u, ctes),
@@ -24,7 +24,7 @@ internal sealed partial class Binder
     {
         if (names == null) return [.. Enumerable.Range(0, t.Columns.Length).Where(i => !t.Columns[i].Hidden && !t.Columns[i].Invisible)];
         var columns = names.Select(n => ColumnOf(t, n, position)).ToArray();
-        if (columns.Distinct().Count() != columns.Length) throw t.Dialect.MySql ? Err.Make("42000", "A column is named twice.", position).As(1110) : Err.Make("42701", "A column is named twice.", position);
+        if (columns.Distinct().Count() != columns.Length) throw t.Dialect.Duck ? Err.Make("42701", $"Binder Error: Duplicate column name \"{names.GroupBy(n => n, StringComparer.OrdinalIgnoreCase).First(g => g.Count() > 1).Last()}\" in INSERT", position) : t.Dialect.MySql ? Err.Make("42000", "A column is named twice.", position).As(1110) : Err.Make("42701", "A column is named twice.", position);
         return columns;
     }
 
@@ -68,7 +68,7 @@ internal sealed partial class Binder
             var one = new OneRowInto(NewSlot());
             if (instead) return (new InsteadPlan(t, TriggersOf(view!, t), TriggerEvent.Insert, one, one.Out[0], [], null) { Output = Returning(s, t, []) }, t);
             if (s.Conflict != null) return (Upsert(s, t, one, one.Out[0], [], written), t);
-            return (new InsertPlan(t, one, one.Out[0], [], false) { Output = _dialect.Postgres || _dialect.Oracle ? Returning(s, t, [], written) : Output(s, t, null) }, t);
+            return (new InsertPlan(t, one, one.Out[0], [], false) { Output = _dialect.Postgres || _dialect.Oracle || _dialect.Duck ? Returning(s, t, [], written) : Output(s, t, null) }, t);
         }
         var columns = written != null ? Targets(written, s.Columns, s.Pos) : Targets(t, s.Columns, s.Pos);
         // All values are given, also those of columns that fill themselves, or only the others
@@ -114,7 +114,7 @@ internal sealed partial class Binder
         if (s.Top is { } top) source = source with { Op = new LimitOp(source.Op, Top(top, ctes)) };
         if (instead) return (new InsteadPlan(t, TriggersOf(view!, t), TriggerEvent.Insert, source.Op, source.Slot, columns, null) { Output = Returning(s, t, []) }, t);
         if (s.Conflict != null) return (Upsert(s, t, source.Op, source.Slot, columns, written), t);
-        return (new InsertPlan(t, source.Op, source.Slot, columns, s.OverridingSystem == false) { Output = _dialect.Postgres || _dialect.Oracle ? Returning(s, t, [], written) : Output(s, t, null), System = s.OverridingSystem == true }, t);
+        return (new InsertPlan(t, source.Op, source.Slot, columns, s.OverridingSystem == false) { Output = _dialect.Postgres || _dialect.Oracle || _dialect.Duck ? Returning(s, t, [], written) : Output(s, t, null), System = s.OverridingSystem == true }, t);
 
         void Width(int n)
         {
@@ -156,6 +156,8 @@ internal sealed partial class Binder
                 if (row.Items.Count != columns.Count) throw Err.Make("42601", $"{columns.Count} column(s) get {row.Items.Count} value(s).", a.Pos);
                 for (var i = 0; i < columns.Count; i++) Add(columns[i], row.Items[i] is DefaultExpr ? null : Bind(row.Items[i], scope), a);
             }
+            // In DuckDB, each of them gets the one value
+            else if (_dialect.Duck && a.Value is SubqueryExpr) foreach (var column in columns) Add(column, Bind(a.Value, scope), a);
             else if (a.Value is SubqueryExpr q)
             {
                 for (var i = 0; i < columns.Count; i++)
@@ -173,6 +175,7 @@ internal sealed partial class Binder
 
         void Add(int column, X? x, Assignment a)
         {
+            if (_dialect.Duck && result.Exists(r => r.Column == column)) throw Err.Make("42701", $"Binder Error: Multiple assignments to same column \"{t.Columns[column].Name}\"", a.Pos);
             if (result.Exists(r => r.Column == column)) throw Err.Make("42701", $"Column {t.Columns[column].Name} is set twice.", a.Pos);
             CheckGiven(t.Columns[column], x == null, null, a.Pos);
             if (_dialect.TSql && t.Columns[column].Identity is { Always: true }) throw Err.Make("428C9", $"Column {t.Columns[column].Name} is an identity column, and cannot be changed.", a.Pos);
@@ -227,6 +230,7 @@ internal sealed partial class Binder
         {
             var scope = c.BySource ? missing : c.Matched ? both : only;
             var condition = c.Condition == null ? null : Condition(c.Condition, scope, "MERGE");
+            if (c.Fails) return new MergeAction(c.Matched, condition, null, null, null) { BySource = c.BySource, Fails = true, Message = c.Message == null ? null : ToText(Bind(c.Message, scope)) };
             if (c.Nothing) return new MergeAction(c.Matched, condition, null, null, null) { BySource = c.BySource, Nothing = true };
             if (c.Values == null) return new MergeAction(c.Matched, condition, c.Set == null ? null : Assignments(t, c.Set, scope, target), null, null) { BySource = c.BySource, Gone = c.Gone == null ? null : Condition(c.Gone, scope, "MERGE") };
             var columns = Targets(t, c.Columns, s.Pos);
@@ -243,7 +247,7 @@ internal sealed partial class Binder
         if (_dialect.Oracle)
             foreach (var a in actions.Where(a => a.Set != null).SelectMany(a => a.Set!))
                 if (on.Exists(x => Uses(x, target.Slot, t.Columns[a.Column].Name))) throw Err.Make("42809", $"Columns referenced in the ON Clause cannot be updated: {t.Columns[a.Column].Name}", s.Pos).As(38104);
-        return (new MergePlan(t, op, target.Slot, actions, [.. from.Sources.Select(f => f.Slot)]) { Output = _dialect.Postgres || _dialect.Oracle ? Returning(s, t, from.Sources) : Output(s, t, only) }, t);
+        return (new MergePlan(t, op, target.Slot, actions, [.. from.Sources.Select(f => f.Slot)]) { Output = _dialect.Postgres || _dialect.Oracle || _dialect.Duck ? Returning(s, t, from.Sources) : Output(s, t, only) }, t);
     }
 }
 

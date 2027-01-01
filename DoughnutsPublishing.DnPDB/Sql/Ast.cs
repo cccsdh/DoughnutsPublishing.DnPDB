@@ -136,6 +136,8 @@ internal sealed record WindowSpec(string? Base, List<Expr>? Partition, List<Sort
 
 internal sealed record ObjectName(string? Schema, string Name)
 {
+    /// <summary>In DuckDB, the database in front of the schema.</summary>
+    public string? Database { get; init; }
     public override string ToString() => Schema == null ? Name : $"{Schema}.{Name}";
 }
 
@@ -160,7 +162,7 @@ internal abstract record QueryBody;
 internal sealed record NestedBody(Query Query) : QueryBody;
 internal sealed record ValuesBody(List<List<Expr>> Rows) : QueryBody;
 internal enum SetKind : byte { Union, Intersect, Except }
-internal sealed record SetBody(SetKind Kind, bool All, QueryBody L, QueryBody R) : QueryBody;
+internal sealed record SetBody(SetKind Kind, bool All, QueryBody L, QueryBody R) : QueryBody { public bool ByName { get; init; } }
 internal sealed record SelectBody : QueryBody
 {
     public bool Distinct { get; init; }
@@ -176,6 +178,9 @@ internal sealed record SelectBody : QueryBody
     /// <summary>The table to make, for SELECT INTO.</summary>
     public ObjectName? Into { get; init; }
     public ConnectClause? Connect { get; init; }
+    /// <summary>In DuckDB, a condition on window functions, and which rows to take by chance.</summary>
+    public Expr? Qualify { get; init; }
+    public SampleClause? Sample { get; init; }
 }
 
 /// <summary>START WITH and CONNECT BY of Oracle, with ORDER SIBLINGS BY.</summary>
@@ -188,13 +193,19 @@ internal sealed record SelectItem(Expr? E, string? Alias, bool Star, string[]? Q
 {
     /// <summary>In Oracle, whether the alias is only the text of the expression. Tables and views need a real one.</summary>
     public bool Unnamed { get; init; }
+    /// <summary>In DuckDB, what is different from all columns.</summary>
+    public StarChange? Change { get; init; }
 }
 
 internal abstract record TableRef { public int Pos { get; init; } = -1; }
 internal sealed record NamedTable(ObjectName Name, string? Alias, List<string>? Columns) : TableRef;
 internal sealed record DerivedTable(Query Query, bool Lateral, string? Alias, List<string>? Columns) : TableRef;
-internal enum JoinKind : byte { Inner, Left, Right, Full }
-internal sealed record JoinTable(JoinKind Kind, TableRef L, TableRef R, Expr? On, List<string>? Using, bool Natural) : TableRef;
+internal enum JoinKind : byte { Inner, Left, Right, Full, Semi, Anti, Positional }
+internal sealed record JoinTable(JoinKind Kind, TableRef L, TableRef R, Expr? On, List<string>? Using, bool Natural) : TableRef
+{
+    /// <summary>ASOF JOIN of DuckDB, which takes only the nearest row.</summary>
+    public bool Asof { get; init; }
+}
 /// <summary>A function that gives rows. With names columns, their types, and where they are in the JSON.</summary>
 internal sealed record FunctionTable(string Name, List<Expr> Args, List<(string Name, SqlType Type, string? Path, bool Json)>? With, string? Alias, List<string>? Columns) : TableRef
 {
@@ -282,6 +293,8 @@ internal sealed record ConflictClause(List<Expr>? Keys, Expr? KeysWhere, string?
     public int Pos { get; init; }
     /// <summary>The keys as they were written, to find an index on an expression.</summary>
     public List<string> Texts { get; init; } = [];
+    /// <summary>INSERT OR REPLACE of DuckDB, which sets all columns that are given.</summary>
+    public bool Replaces { get; init; }
 }
 internal sealed record OutputClause(List<SelectItem> Items, ObjectName? Into, List<string>? Columns);
 internal sealed record InsertStatement(ObjectName Table, List<string>? Columns, Query? Source, bool? OverridingSystem) : ChangeStatement
@@ -289,6 +302,8 @@ internal sealed record InsertStatement(ObjectName Table, List<string>? Columns, 
     /// <summary>REPLACE of MySQL, and the names that it gives the columns of the new row.</summary>
     public bool Replaces { get; init; }
     public List<string>? AsColumns { get; init; }
+    /// <summary>BY NAME of DuckDB: the columns of the query say where its values go.</summary>
+    public bool ByName { get; init; }
 }
 /// <summary>With an operator, the value is one side of it and the column the other, as in a += 1.</summary>
 internal sealed record Assignment(List<string> Columns, Expr Value, int Pos) 
@@ -299,7 +314,7 @@ internal sealed record Assignment(List<string> Columns, Expr Value, int Pos)
     public Expr? At { get; init; }
 }
 /// <summary>An expression that is bound already.</summary>
-internal sealed record BoundExpr(X X) : Expr;
+internal sealed record BoundExpr(X X) : Expr { public string? Text { get; init; } }
 internal sealed record UpdateStatement(ObjectName Table, string? Alias, List<Assignment> Set, Expr? Where) : ChangeStatement { public List<SortItem>? OrderBy { get; init; } public Expr? Limit { get; init; } }
 internal sealed record DeleteStatement(ObjectName Table, string? Alias, Expr? Where) : ChangeStatement
 {
@@ -310,7 +325,7 @@ internal sealed record DeleteStatement(ObjectName Table, string? Alias, Expr? Wh
 }
 /// <summary>SELECT ... INTO of MySQL. Variables of the session have an @ in front.</summary>
 internal sealed record SelectIntoStatement(QueryStatement Query, List<string> Variables) : Statement;
-internal sealed record MergeStatement(ObjectName Table, string? Alias, TableRef Source, Expr On, List<MergeClause> Clauses) : ChangeStatement;
+internal sealed record MergeStatement(ObjectName Table, string? Alias, TableRef Source, Expr On, List<MergeClause> Clauses) : ChangeStatement { public List<string>? Using { get; init; } }
 /// <summary>Set updates, neither deletes, and Values inserts.</summary>
 internal sealed record MergeClause(bool Matched, Expr? Condition, List<Assignment>? Set, List<string>? Columns, List<Expr>? Values)
 {
@@ -320,6 +335,11 @@ internal sealed record MergeClause(bool Matched, Expr? Condition, List<Assignmen
     public bool Nothing { get; init; }
     /// <summary>DELETE WHERE of Oracle: which of the rows just changed go.</summary>
     public Expr? Gone { get; init; }
+    /// <summary>In DuckDB, whether the columns of the source are all set or inserted, by their NAME or POSITION.</summary>
+    public string? Whole { get; init; }
+    /// <summary>ERROR of DuckDB, perhaps with a message.</summary>
+    public bool Fails { get; init; }
+    public Expr? Message { get; init; }
 }
 /// <summary>INSERT ALL and INSERT FIRST of Oracle. A branch without a condition takes every row, or as ELSE those that no other took.</summary>
 internal sealed record InsertAllStatement(bool First, List<InsertBranch> Branches, Query Source) : ChangeStatement;

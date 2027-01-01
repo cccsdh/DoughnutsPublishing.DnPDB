@@ -40,6 +40,15 @@ internal sealed partial class Session
         catch (OperationCanceledException) { Fail(); throw; }
     }
 
+    /// <summary>Runs a query while another is being planned, for PIVOT.</summary>
+    public Func<Binder, Bound_, List<SqlValue[]>> Asking(Root root, SqlValue[] values, long deadline, CancellationToken cancel) => (b, q) =>
+    {
+        var c = new Ctx { Root = root, Session = this, Params = values, Rows = new SqlValue[]?[b.Slots], Cache = new object?[b.Caches], Now = _tx?.Now ?? DateTimeOffset.UtcNow, Cancel = cancel, Deadline = deadline };
+        var rows = new List<SqlValue[]>();
+        foreach (var _ in q.Op.Run(c)) rows.Add(c.Rows[q.Slot]!);
+        return rows;
+    };
+
     public string DatabaseName => database.InFile ? System.IO.Path.GetFileNameWithoutExtension(database.Name) : "memory";
 
     private sealed class WatchedDuck(Session session, StatementResult rows) : IEnumerator<SqlValue[]>

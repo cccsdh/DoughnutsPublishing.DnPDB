@@ -642,6 +642,10 @@ internal sealed record MergeAction(bool Matched, X? Condition, Assign[]? Set, in
     public bool Nothing { get; init; }
     /// <summary>Which of the rows just changed go.</summary>
     public X? Gone { get; init; }
+    /// <summary>ERROR of DuckDB.</summary>
+    public bool Fails { get; init; }
+    public X? Message { get; init; }
+    public string Error(Ctx c) => $"Constraint Error: Merge error condition WHEN {(BySource ? "NOT MATCHED BY SOURCE" : Matched ? "MATCHED" : "NOT MATCHED")}{(Message == null ? "" : ": " + Message.Eval(c).AsString)}";
 }
 
 internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction[] actions, int[] sources) : ChangePlan(table)
@@ -696,6 +700,7 @@ internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction
             {
                 if (a.BySource != bySource || a.Matched != (was != null) || a.Condition != null && !a.Condition.Eval(c).IsTrue) continue;
                 if (a.Nothing) break;
+                if (a.Fails) throw Err.Make("P0001", a.Error(c));
                 if (was != null && !touched.Add(was[^1].Bits)) throw Err.Make("21000", $"MERGE would change a row of \"{Table.Name}\" twice.");
                 SqlValue[]? now = null;
                 if (was == null) { if ((now = insert!.Insert(maker, a.Columns!, Array.ConvertAll(a.Values!, x => x.Eval(c)), false)) == null) break; }
@@ -718,7 +723,7 @@ internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction
         var updates = new List<(SqlValue[] Old, SqlValue[] New)>();
         var touched = new HashSet<long>();
         var matched = Array.Exists(actions, a => a.BySource) ? new HashSet<long>() : null;
-        var (output, count) = (Output?.Begin(c), 0);
+        var (output, count, repeated) = (Output?.Begin(c), 0, 0);
         var maker = new RowMaker(c, Table);
         foreach (var _ in source.Run(c))
         {
@@ -744,7 +749,20 @@ internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction
             {
                 if (a.BySource != bySource || a.Matched != (old != null) || a.Condition != null && !a.Condition.Eval(c).IsTrue) continue;
                 if (a.Nothing) break;
-                if (old != null && !touched.Add(old[^1].Bits)) throw Err.Make("21000", $"MERGE would change a row of \"{Table.Name}\" twice.");
+                if (a.Fails) throw Err.Make("P0001", a.Error(c));
+                // DuckDB changes a row as often as it matches, and deletes it once
+                if (old != null && !touched.Add(old[^1].Bits))
+                {
+                    if (!c.Session.Dialect.Duck) throw Err.Make("21000", $"MERGE would change a row of \"{Table.Name}\" twice.");
+                    var at = updates.FindIndex(u => u.Old[^1].Bits == old[^1].Bits);
+                    if (at < 0) break;
+                    repeated++;
+                    if (a.Set != null) { updates[at] = (old, maker.Change(old, a.Set, c)); output?.Add(count++, old, updates[at].New, "UPDATE"); break; }
+                    updates.RemoveAt(at);
+                    deletes.Add(old);
+                    output?.Add(count++, old, null, "DELETE");
+                    break;
+                }
                 SqlValue[]? made = null;
                 if (old == null) inserts.Add(made = maker.Make(a.Columns!, Array.ConvertAll(a.Values!, x => x.Eval(c)), false));
                 else if (a.Set != null)
@@ -763,7 +781,7 @@ internal sealed class MergePlan(TableDef table, Op source, int slot, MergeAction
         w.Update(Table, updates);
         w.Insert(Table, inserts);
         w.Finish();
-        return new ChangeResult(deletes.Count + updates.Count + inserts.Count, [.. deletes, .. updates.Select(p => p.Old)], [.. updates.Select(p => p.New), .. inserts]) { Shown = output?.Finish() ?? None };
+        return new ChangeResult(deletes.Count + updates.Count + inserts.Count + repeated, [.. deletes, .. updates.Select(p => p.Old)], [.. updates.Select(p => p.New), .. inserts]) { Shown = output?.Finish() ?? None };
     }
 }
 
@@ -879,6 +897,8 @@ internal sealed class RowsPlan(TableDef table, Op source, int slot, bool byId, A
         var maker = new RowMaker(c, Table);
         var output = Output?.Begin(c);
         var data = c.Root.Table(Table.Id);
+        // DuckDB counts and shows every match
+        var matches = 0;
         foreach (var _ in source.Run(c))
         {
             var row = c.Rows[slot];
@@ -902,13 +922,14 @@ internal sealed class RowsPlan(TableDef table, Op source, int slot, bool byId, A
                 if (again) made[at] = changed;
                 else made.Add(changed);
             }
-            output?.Add(at, row, changed, set == null ? "DELETE" : "UPDATE");
+            output?.Add(dialect.Duck ? matches : at, row, changed, set == null ? "DELETE" : "UPDATE");
+            matches++;
         }
         var w = new Writer(c);
         if (set == null) w.Delete(Table, old);
         else w.Update(Table, [.. old.Zip(made)]);
         w.Finish();
-        return new ChangeResult(old.Count, old, made) { Shown = output?.Finish() ?? None };
+        return new ChangeResult(dialect.Duck ? matches : old.Count, old, made) { Shown = output?.Finish() ?? None };
     }
 }
 

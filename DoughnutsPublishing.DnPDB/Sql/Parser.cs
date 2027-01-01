@@ -153,7 +153,9 @@ internal sealed partial class Parser
         if (!TrySymbol(".")) return new ObjectName(null, first);
         // After a dot, Db2 has no reserved words: SYSCAT.REFERENCES
         if (_dialect.Db2Syntax && Current.Kind == TokenKind.Word) return new ObjectName(first, _tokens[_i++].Text);
-        return new ObjectName(first, Name(what));
+        var second = Name(what);
+        if (_dialect.Duck && TrySymbol(".")) return new ObjectName(second, Name(what)) { Database = first };
+        return new ObjectName(first, second);
     }
 
     private List<string> NameList()
@@ -330,7 +332,7 @@ internal sealed partial class Parser
 
     // ---- Queries
 
-    private bool StartsQuery(int at = 0) => Peek(at) is { Kind: TokenKind.Word, Text: "SELECT" or "VALUES" or "WITH" or "TABLE" };
+    private bool StartsQuery(int at = 0) => Peek(at) is { Kind: TokenKind.Word, Text: "SELECT" or "VALUES" or "WITH" or "TABLE" } || _dialect.Duck && Peek(at) is { Kind: TokenKind.Word, Text: "FROM" or "PIVOT" or "PIVOT_WIDER" or "UNPIVOT" or "PIVOT_LONGER" };
 
     /// <summary>Whether a parenthesis here holds a query, possibly inside more of them.</summary>
     // Whether a comma stands behind the parentheses that open at the next token
@@ -368,9 +370,9 @@ internal sealed partial class Parser
                 Expect("AS");
                 if (LikePg && (Try("MATERIALIZED") || Try("NOT", "MATERIALIZED"))) { }
                 ExpectSymbol("(");
-                if (_dialect.Postgres && StartsChange)
+                if (LikePg && StartsChange)
                 {
-                    var change = PgChange(null);
+                    var change = _dialect.Duck ? DuckChange(null) : PgChange(null);
                     ExpectSymbol(")");
                     return new Cte(name, columns, new Query(new ValuesBody([]))) { Change = change };
                 }
@@ -399,7 +401,7 @@ internal sealed partial class Parser
         {
             (offset, fetch, ties) = PgQueryEnd();
             if (ties && order == null) throw Err.Syntax("WITH TIES needs ORDER BY.", Previous.Start);
-            return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch, WithTies = ties };
+            return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch, WithTies = ties, FetchPercent = _percent && fetch != null && _dialect.Duck };
         }
         if (_dialect.MySql)
         {
@@ -440,8 +442,9 @@ internal sealed partial class Parser
             var kind = _tokens[_i++].Text == "UNION" ? SetKind.Union : SetKind.Except;
             var all = Try("ALL");
             if (!all) Try("DISTINCT");
+            var byName = _dialect.Duck && Try("BY", "NAME") && (kind == SetKind.Union ? true : throw Err.Syntax("Parser Error: Invalid combination of EXCEPT and BY NAME", Previous.Start));
             if (Is("CORRESPONDING")) throw Err.Unsupported("CORRESPONDING", Current.Start);
-            left = new SetBody(kind, all, Limited(left), Limited(ParseIntersect()));
+            left = new SetBody(kind, all, Limited(left), Limited(ParseIntersect())) { ByName = byName };
         }
         if (Is("MINUS")) throw Err.Syntax("ISO SQL writes EXCEPT instead of MINUS.", Current.Start);
         return left;
@@ -490,11 +493,12 @@ internal sealed partial class Parser
             var position = Current.Start;
             return new SelectBody { Items = [new SelectItem(null, null, true, null, position)], From = [new NamedTable(QualifiedName("a table name"), null, null) { Pos = position }] };
         }
+        if (_dialect.Duck && DuckQuery() is { } other) return other;
         Expect("SELECT");
         return ParseSelect();
     }
 
-    private SelectBody ParseSelect()
+    private SelectBody ParseSelect(List<TableRef>? first = null)
     {
         TopClause? top = null;
         if (!_dialect.TSql && Is("TOP") && Peek().Kind is TokenKind.Number or TokenKind.Parameter || !_dialect.TSql && Is("TOP") && IsSymbolAt(1, "("))
@@ -528,7 +532,13 @@ internal sealed partial class Parser
         else if (_dialect.Oracle) PsInto();
         if (Is("INTO")) throw Err.Syntax("ISO SQL creates a table from a query with CREATE TABLE name AS (query) WITH DATA.", Current.Start);
         if (_dialect.Oracle) CheckOracleItems(items);
-        var from = Try("FROM") && !(_dialect.MySql && Try("DUAL")) ? Separated(ParseTableRef) : [];
+        var from = first ?? (Try("FROM") && !(_dialect.MySql && Try("DUAL")) ? Separated(ParseTableRef) : []);
+        return ParseSelectEnd(new SelectBody { Distinct = distinct, DistinctOn = distinctOn, Items = items, From = from, Top = top, Into = into });
+    }
+
+    // WHERE and what follows it
+    private SelectBody ParseSelectEnd(SelectBody s)
+    {
         var where = Try("WHERE") ? ParseExpr() : null;
         var connect = _dialect.Oracle ? Connection() : null;
         List<List<Expr>>? group = null;
@@ -537,7 +547,8 @@ internal sealed partial class Parser
             var unique = Try("DISTINCT");
             if (!unique) Try("ALL");
             group = [[]];
-            do
+            if (_dialect.Duck && !unique && (Previous.Text == "ALL" || TrySymbol("*"))) group = [[new AllExpr { Pos = Previous.Start }]];
+            else do
             {
                 var sets = ParseGroupingElement();
                 group = [.. group.SelectMany(g => sets.Select(s => (List<Expr>)[.. g, .. s]))];
@@ -564,14 +575,16 @@ internal sealed partial class Parser
                 windows[name] = ParseWindow();
             } while (TrySymbol(","));
         }
-        return new SelectBody { Distinct = distinct, DistinctOn = distinctOn, Items = items, From = from, Where = where, GroupBy = group, Having = having, Windows = windows, Top = top, Into = into, Connect = connect };
+        s = s with { Where = where, GroupBy = group, Having = having, Windows = windows, Connect = connect };
+        return _dialect.Duck ? s with { Qualify = Try("QUALIFY") ? ParseExpr() : null, Sample = Try("USING", "SAMPLE") ? DuckSample() : null } : s;
     }
 
     private SelectItem ParseSelectItem()
     {
         var position = Current.Start;
         if (_dialect.TSql && TSqlAssignment() is { } assigned) return assigned;
-        if (TrySymbol("*")) return new SelectItem(null, null, true, null, position);
+        if (_dialect.Duck && IsSymbol("*") && IsAt(1, "COLUMNS") && IsSymbolAt(2, "(")) return new SelectItem(ParseExpr(), null, false, null, position);
+        if (TrySymbol("*")) return _dialect.Duck ? DuckStar(null, position) : new SelectItem(null, null, true, null, position);
         if (_dialect.Postgres && IsSymbol("(") && Peek().Kind is TokenKind.Word or TokenKind.Quoted && IsSymbolAt(2, ")") && IsSymbolAt(3, ".") && IsSymbolAt(4, "*"))
         {
             _i += 5;
@@ -584,7 +597,7 @@ internal sealed partial class Parser
             if (!IsSymbolAt(n + 2, "*")) continue;
             var parts = Enumerable.Range(0, n / 2 + 1).Select(k => NameOf(Peek(k * 2))).ToArray();
             _i += n + 3;
-            return new SelectItem(null, null, true, parts, position);
+            return _dialect.Duck ? DuckStar(parts, position) : new SelectItem(null, null, true, parts, position);
         }
         // alias = value
         string? alias = null;
@@ -652,6 +665,7 @@ internal sealed partial class Parser
             if (_dialect.TSql && TSqlTable(left, position) is { } more) { left = more; continue; }
             if (_dialect.Oracle && OracleTable(left, position) is { } turned) { left = turned; continue; }
             if (_dialect.MySql && MyJoin(left, position) is { } joined) { left = joined; continue; }
+            if (_dialect.Duck && DuckJoin(left, position) is { } own) { left = own; continue; }
             if (Try("CROSS"))
             {
                 if (Is("APPLY")) throw Err.Syntax("ISO SQL writes CROSS JOIN LATERAL (query).", Current.Start);
@@ -705,7 +719,9 @@ internal sealed partial class Parser
         }
     }
 
-    private TableRef ParseTablePrimary(bool apply = false)
+    private TableRef ParseTablePrimary(bool apply = false) => _dialect.Duck ? DuckTable() : TablePrimary(apply);
+
+    private TableRef TablePrimary(bool apply)
     {
         var position = Current.Start;
         if (Is("FINAL") || Is("NEW") || Is("OLD"))
@@ -733,7 +749,8 @@ internal sealed partial class Parser
                 ExpectSymbol(")");
                 var (a, c) = Correlation();
                 if (a == null && _dialect.MySql) throw Err.Make("42000", "Every derived table must have its own alias.", position).As(1248);
-                return new DerivedTable(q, lateral, a, c) { Pos = position };
+                // In DuckDB every subquery sees the tables to its left
+                return new DerivedTable(q, lateral || _dialect.Duck, a, c) { Pos = position };
             }
             if (StartsNestedQuery())
             {
@@ -745,7 +762,7 @@ internal sealed partial class Parser
                     var q = ParseQueryExpression();
                     ExpectSymbol(")");
                     var (a, c) = Correlation();
-                    return new DerivedTable(q, false, a, c) { Pos = position };
+                    return new DerivedTable(q, _dialect.Duck, a, c) { Pos = position };
                 }
                 catch (DnpDbException)
                 {
@@ -788,9 +805,16 @@ internal sealed partial class Parser
         return (alias, IsSymbol("(") && !(_dialect.TSql && StartsTableHints) ? NameList() : null);
     }
 
-    private List<SortItem> ParseSortList() => Separated(() =>
+    private List<SortItem> ParseSortList()
     {
-        var e = ParseExpr();
+        // ORDER BY ALL stands alone
+        if (_dialect.Duck && (Is("ALL") || IsSymbol("*") && !IsAt(1, "COLUMNS"))) return [ParseSortItem()];
+        return Separated(ParseSortItem);
+    }
+
+    private SortItem ParseSortItem()
+    {
+        var e = _dialect.Duck && (Try("ALL") || IsSymbol("*") && !IsAt(1, "COLUMNS") && TrySymbol("*")) ? new AllExpr { Pos = Previous.Start } : ParseExpr();
         var descending = Try("DESC");
         var bare = !descending && !Try("ASC");
         bool? nullsFirst = null;
@@ -800,7 +824,7 @@ internal sealed partial class Parser
             if (nullsFirst == false) Expect("LAST");
         }
         return new SortItem(e, descending, nullsFirst) { Bare = bare };
-    });
+    }
 
     private WindowSpec ParseWindow()
     {

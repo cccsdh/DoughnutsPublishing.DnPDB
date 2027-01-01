@@ -168,7 +168,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
 
     private int CreateTableAs(CreateTableStatement s, string schema)
     {
-        var b = new Binder(c.Root, c.Session.SearchPath, c.Types, false);
+        var b = new Binder(c.Root, c.Session.SearchPath, c.Types, false) { Ask = Catalog.Dialect.Duck ? c.Session.Asking(c.Root, c.Params, c.Deadline, c.Cancel) : null };
         var q = b.Query(s.As!, null, null);
         if (IsPg && s.AsColumns != null && s.AsColumns.Count < q.Cols.Length) s = s with { AsColumns = [.. s.AsColumns, .. q.Cols.Skip(s.AsColumns.Count).Select(x => x.Name)] };
         if (s.AsColumns != null && s.AsColumns.Count != q.Cols.Length) throw Err.Make(IsPg ? "42601" : "42811", $"The query has {q.Cols.Length} column(s), but {s.AsColumns.Count} name(s) are given.");

@@ -556,7 +556,7 @@ internal sealed partial class Parser
             parts.Add(NameOf(_tokens[_i++]));
         }
         if (IsSymbol("(")) return PgCall(new ObjectName(parts.Count > 1 ? parts[^2] : null, parts[^1]), first.Start);
-        if (parts.Count == 4) parts.RemoveAt(0);
+        if (parts.Count == 4 && !_dialect.Duck) parts.RemoveAt(0);
         return new ColumnExpr([.. parts]) { Pos = first.Start };
     }
 
@@ -645,7 +645,7 @@ internal sealed partial class Parser
                 List<string?>? names = null;
                 List<SortItem>? order = null;
                 var variadic = false;
-                if (TrySymbol("*")) star = true;
+                if (!(_dialect.Duck && IsAt(1, "COLUMNS") && IsSymbolAt(2, "(")) && TrySymbol("*")) star = true;
                 else if (!IsSymbol(")"))
                 {
                     distinct = Try("DISTINCT");
@@ -685,7 +685,11 @@ internal sealed partial class Parser
                 offset = ParseExpr();
                 if (!Try("ROWS")) Try("ROW");
             }
-            else if (fetch == null && Try("LIMIT")) fetch = Try("ALL") ? new LiteralExpr(SqlValue.Null, SqlType.Null) : ParseExpr();
+            else if (fetch == null && Try("LIMIT"))
+            {
+                fetch = Try("ALL") ? new LiteralExpr(SqlValue.Null, SqlType.Null) : _dialect.Duck && DuckPercent() is { } part ? part : ParseExpr();
+                if (_dialect.Duck) _percent = Previous.Text == "%" || Try("PERCENT");
+            }
             else if (fetch == null && Try("FETCH"))
             {
                 if (!Try("FIRST")) Expect("NEXT");

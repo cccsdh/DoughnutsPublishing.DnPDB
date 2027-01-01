@@ -7,10 +7,10 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 /// <summary>One database, shared by its connections.</summary>
 internal sealed class Database(string name, Store? store, Root root)
 {
-    private volatile Root _committed = Called(root, name);
+    private volatile Root _committed = Called(root, store == null && root.Catalog.Dialect.Duck ? "memory" : name);
 
     // A MySQL database has its name as a schema, and one of Oracle its name as a user
-    private static Root Called(Root root, string name) => root.Catalog.Dialect.Oracle ? root.Named(NameOf(root, name).ToUpperInvariant()) : !root.Catalog.Dialect.MySql ? root : root.Named(NameOf(root, name));
+    private static Root Called(Root root, string name) => root.Catalog.Dialect.Oracle ? root.Named(NameOf(root, name).ToUpperInvariant()) : !(root.Catalog.Dialect.MySql || root.Catalog.Dialect.Duck) ? root : root.Named(NameOf(root, name));
     private static string NameOf(Root root, string name) => name.StartsWith(':') || name.Length == 0 || name == "MEMORY" ? root.Catalog.Dialect.DefaultSchema : System.IO.Path.GetFileNameWithoutExtension(name);
     private readonly SemaphoreSlim _writer = new(1, 1);
     private readonly ConcurrentDictionary<PlanKey, Plan> _plans = new();
@@ -206,11 +206,12 @@ internal sealed class Database(string name, Store? store, Root root)
         }
     }
 
-    public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict, string? typeKey = null, bool anyOfGroup = false, string order = "")
+    public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict, string? typeKey = null, bool anyOfGroup = false, string order = "", Func<Binder, Bound_, List<SqlValue[]>>? ask = null)
     {
         var key = new PlanKey(s, schema + (root.Temporary == null ? "\0" : "\u0001") + (typeKey ?? KeyOf(types)) + (anyOfGroup ? "\u0002" : "") + order);
         if (_plans.TryGetValue(key, out var known) && known.Fits(root)) return known;
-        var plan = Plan.Make(s, root, schema, types, strict, anyOfGroup, order);
+        var plan = Plan.Make(s, root, schema, types, strict, anyOfGroup, order, ask);
+        if (plan.Asked) return plan;
         if (_plans.Count > 2000) _plans.Clear();
         _plans[key] = plan;
         return plan;
@@ -280,23 +281,26 @@ internal sealed class Plan
     private Catalog? _temporary;
     private KeyValuePair<int, int>[] _sizes = [];
 
-    public static Plan Make(Statement s, Root root, string schema, SqlType[] types, bool strict, bool anyOfGroup = false, string order = "")
+    /// <summary>Whether it depends on what the tables held when it was made, as PIVOT without values does.</summary>
+    public bool Asked { get; private init; }
+
+    public static Plan Make(Statement s, Root root, string schema, SqlType[] types, bool strict, bool anyOfGroup = false, string order = "", Func<Binder, Bound_, List<SqlValue[]>>? ask = null)
     {
-        var b = new Binder(root, schema, types, strict) { Names = s.Names, AnyOfGroup = anyOfGroup, Sorting = order, Program = s is QueryStatement { Locals: { } own } ? PsCompiler.Locals(own, root, schema) : s.Scope };
+        var b = new Binder(root, schema, types, strict) { Ask = ask, Names = s.Names, AnyOfGroup = anyOfGroup, Sorting = order, Program = s is QueryStatement { Locals: { } own } ? PsCompiler.Locals(own, root, schema) : s.Scope };
         try
         {
             if (s is QueryStatement q)
             {
                 var bound = b.Query(q.Query, null, null);
-                return new Plan { Tables = [.. b.Tables], Query = bound.Op, Slot = bound.Slot, Cols = bound.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
+                return new Plan { Asked = b.Asked, Tables = [.. b.Tables], Query = bound.Op, Slot = bound.Slot, Cols = bound.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
             }
             var (change, _) = b.Change(s);
             if (change.Output is { Cols.Length: > 0 })
             {
                 var shown = b.Shown(change);
-                return new Plan { Query = shown.Op, Slot = shown.Slot, Cols = shown.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
+                return new Plan { Asked = b.Asked, Query = shown.Op, Slot = shown.Slot, Cols = shown.Cols, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
             }
-            return new Plan { Tables = [.. b.Tables, .. change.Changed.Select(t => t.Id)], Change = change, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
+            return new Plan { Asked = b.Asked, Tables = [.. b.Tables, .. change.Changed.Select(t => t.Id)], Change = change, First = [.. b.First], Slots = b.Slots, Caches = b.Caches, _catalog = root.Catalog, _temporary = b.UsesTemporary ? root.Temporary?.Catalog : null, _sizes = [.. b.Sizes], Calls = b.Calls, Writes = b.Writes };
         }
         catch (InsufficientExecutionStackException) { throw Err.Make("54001", "The statement is nested too deeply."); }
     }
@@ -551,8 +555,9 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         }
         if (s.Writes || s.Temporary) return Write(s, values, types, deadline, cancel);
         var root = Seen;
+        var ask = Dialect.Duck ? Asking(root, values, deadline, cancel) : null;
         if (s is CallRoutineStatement or DoStatement) return CallsWriter(s, root, types) ? Write(s, values, types, deadline, cancel) : CallPg(s, Own(root), values, types, deadline, cancel);
-        var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy, _order);
+        var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy, _order, ask);
         if (plan.Writes) return Write(s, values, types, deadline, cancel);
         if (plan.Calls) root = Own(root);
         var context = Context(root, plan, values, deadline, cancel);
@@ -572,14 +577,15 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     private StatementResult Changed(Statement s, Root root, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel, Root? before = null)
     {
-        var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy, _order);
+        var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy, _order, Dialect.Duck ? Asking(root, values, deadline, cancel) : null);
         var c = Context(root, plan, values, deadline, cancel);
         if (Dialect.MySql) c.Fit = !IsStrict || s is ChangeStatement { Ignores: true } ? Fit.Nearest : Fit.Strict;
         // Functions change data while the statement reads it
         if (plan.Writes || Dialect.Postgres && plan.First.Length > 0) before = c.Before = root.Freeze();
         if (plan.First.Length > 0)
         {
-            (c.Before, c.Late) = (before, []);
+            // In DuckDB, each change sees those before it
+            if (!Dialect.Duck) (c.Before, c.Late) = (before, []);
             foreach (var op in plan.First) foreach (var _ in op.Run(c)) { }
         }
         var count = plan.Change?.Execute(c).Count;
@@ -634,7 +640,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 var (changed, count) = new Ddl(Context(root, null, values, deadline, cancel, types)).Run(s);
                 root = changed;
                 if (s is TruncateStatement) root.Truncated = true;
-                result = new StatementResult(s is CreateTableStatement { As: not null } && !Dialect.Oracle ? count : -1);
+                result = new StatementResult(s is CreateTableStatement { As: not null } && !Dialect.Oracle && !Dialect.Duck ? count : -1);
             }
             if (_tx == null && root.Temporary != null && (Dialect.Postgres || Dialect.Oracle)) EndTemporary(root);
             if (_tx == null && Dialect.Oracle && root.Catalog.Refreshes) root = new Ddl(Context(root, null, [], deadline, cancel)).RefreshAll();

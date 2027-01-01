@@ -156,6 +156,9 @@ internal sealed partial class Parser
             case TokenKind.Symbol when t.Text == "[":
                 _i++;
                 return new ArrayExpr(DuckItems()) { Pos = t.Start };
+            case TokenKind.Symbol when t.Text == "*" && IsAt(1, "COLUMNS") && IsSymbolAt(2, "("):
+                _i++;
+                return DuckColumns(true);
             case TokenKind.Symbol when t.Text == "{": throw Err.Unsupported("STRUCT", t.Start);
             case TokenKind.Word: break;
             default: return null;
@@ -173,6 +176,14 @@ internal sealed partial class Parser
                 var type = ParseType();
                 ExpectSymbol(")");
                 return new ConvertExpr(e, type, null, true) { Pos = t.Start };
+            }
+            case "COLUMNS" when IsSymbolAt(1, "("): return DuckColumns(false);
+            case "LAMBDA":
+            {
+                _i++;
+                var names = Separated(() => Name("the name of a parameter"));
+                ExpectSymbol(":");
+                return new LambdaExpr(names, ParseExpr()) { Pos = t.Start };
             }
             case "INTERVAL" when Peek().Kind is TokenKind.Number or TokenKind.Parameter || IsSymbolAt(1, "("):
             {
@@ -241,6 +252,12 @@ internal sealed partial class Parser
     {
         if (Current.Kind != TokenKind.Word) return null;
         var t = Current;
+        if (StartsChange || Is("TRUNCATE")) return DuckChange(null);
+        if (Is("WITH"))
+        {
+            var q = ParseQueryExpression();
+            return q.Body is ValuesBody { Rows.Count: 0 } ? StartsChange ? DuckChange(q.With) : throw DuckUnexpected() : OfQuery(q);
+        }
         switch (t.Text)
         {
             case "BEGIN" or "START":

@@ -304,7 +304,7 @@ internal sealed partial class Binder
         _target = source;
         return from;
 
-        static Col[] Named(Col[] cols, IReadOnlyList<string>? names) => names == null ? cols : [.. Rename(cols[..^1], names, "The query"), cols[^1]];
+        Col[] Named(Col[] cols, IReadOnlyList<string>? names) => names == null ? cols : [.. Rename(cols[..^1], names, "The query"), cols[^1]];
     }
 
     private static bool Refers(ObjectName name, NamedTable t, Dialect dialect) =>

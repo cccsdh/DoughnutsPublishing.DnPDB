@@ -22,7 +22,7 @@ internal sealed partial class Binder
         switch (s)
         {
             case InsertStatement i: return Insert(i, ctes);
-            case MergeStatement m: return Merge(m, ctes);
+            case MergeStatement m: return _dialect.Duck ? MergeDuck(m, ctes) : Merge(m, ctes);
         }
         var (name, alias, where) = s is UpdateStatement u ? (u.Table, u.Alias, u.Where) : ((DeleteStatement)s).Table is var n ? (n, ((DeleteStatement)s).Alias, ((DeleteStatement)s).Where) : default;
         var view = ViewOf(name);
@@ -52,11 +52,13 @@ internal sealed partial class Binder
     {
         if (s.Output == null) return null;
         int made = NewSlot(), old = NewSlot(), action = NewSlot(), current = NewSlot();
-        var alias = s switch { UpdateStatement u => u.Alias, DeleteStatement d => d.Alias, MergeStatement m => m.Alias, _ => s.As };
+        var alias = s switch { UpdateStatement u => u.Alias, DeleteStatement d => d.Alias, MergeStatement m => m.Alias, _ => _dialect.Duck ? null : s.As };
         var shown = view?.Cols ?? ColsOf(t);
         var target = new Source(alias ?? view?.Def.Name ?? t.Name, alias == null ? view?.Def.Schema ?? t.Schema : null, current, shown) { Table = view == null ? t : null };
         List<Source> sources = s is MergeStatement ? [.. others, target] : [target, .. others];
-        foreach (var (name, slot) in new[] { ("old", old), ("new", made) })
+        // DuckDB shows only the table itself
+        if (_dialect.Duck) sources = [target];
+        else foreach (var (name, slot) in new[] { ("old", old), ("new", made) })
         {
             if (sources.Exists(x => Same(x.Alias, name))) continue;
             var row = new Source(name, null, slot, Array.ConvertAll(shown, c => c with { Nullable = true }));
@@ -84,8 +86,9 @@ internal sealed partial class Binder
             if (Names is { ColumnsWin: false } && keys.Find(k => k is ColumnExpr c && Names.Find(c.Name) >= 0) is ColumnExpr both) throw Err.Make("42702", $"{both.Name} could be a variable of the function or a column. Use ON CONFLICT ON CONSTRAINT, or #variable_conflict use_column.", conflict.Pos);
             var wanted = keys.Select((k, i) => k is ColumnExpr c ? view != null ? OriginOf(view, c.Name, conflict.Pos) : ColumnOf(t, c.Name, conflict.Pos) : Ddl.HiddenColumn(t, conflict.Texts[i])).ToHashSet();
             indexes = [.. Enumerable.Range(0, t.Indexes.Length).Where(i => t.Indexes[i].Unique && wanted.SetEquals(t.Indexes[i].Columns) && (t.Indexes[i].Filter == null || conflict.KeysWhere != null))];
-            if (indexes.Length == 0) throw Err.Make("42P10", "There is no unique constraint or index on just these columns.", conflict.Pos);
+            if (indexes.Length == 0) throw Err.Make("42P10", _dialect.Duck ? "Binder Error: The specified columns as conflict target are not referenced by a UNIQUE/PRIMARY KEY CONSTRAINT or INDEX" : "There is no unique constraint or index on just these columns.", conflict.Pos);
         }
+        if (_dialect.Duck) (conflict, indexes) = ConflictDuck(conflict, indexes, t, columns);
         int existing = NewSlot(), proposed = NewSlot();
         Assign[]? set = null;
         X? where = null;
@@ -96,6 +99,8 @@ internal sealed partial class Binder
             {
                 Sources = [new Source(s.As ?? view?.Def.Name ?? t.Name, s.As == null ? view?.Def.Schema ?? t.Schema : null, existing, shown) { Table = view == null ? t : null }, new Source("excluded", null, proposed, shown)], Place = "SET"
             };
+            // A column without a table is that of the row which is there
+            if (_dialect.Duck) foreach (var column in shown) scope.Sources[1].Hidden.Add(column.Name);
             if (view != null) foreach (var a in conflict.Set) foreach (var column in a.Columns) OriginOf(view, column, a.Pos);
             set = Assignments(t, conflict.Set, scope, scope.Sources[0]);
             if (conflict.Where != null) where = Condition(conflict.Where, scope, "WHERE");
@@ -107,6 +112,7 @@ internal sealed partial class Binder
     // WITH x AS (INSERT ... RETURNING ...)
     private Cte_ WithChange(Cte w, Scope? outer, Cte_? ctes)
     {
+        if (_dialect.Duck && _depth > 1) throw Err.Make("0A000", "Binder Error: WITH clause containing a data-modifying statement must be at the top level");
         if (_depth != 1) throw Err.Make("0A000", "A change in WITH can only stand at the top of the statement.");
         var (change, _) = ChangePg(w.Change!, ctes);
         var op = new OutputScan(NewSlot(), change);

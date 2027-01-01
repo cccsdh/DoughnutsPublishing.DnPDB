@@ -340,6 +340,7 @@ internal sealed partial class Binder
     private X? WordDuck(ColumnExpr e, Scope scope)
     {
         if (e.Parts is not [var name]) return null;
+        if (MergeAction != null && Same(name, "merge_action")) return MergeAction;
         var word = name.ToUpperInvariant();
         if (word is not ("CURRENT_DATE" or "CURRENT_TIME" or "CURRENT_TIMESTAMP" or "LOCALTIME" or "LOCALTIMESTAMP" or "CURRENT_USER" or "SESSION_USER" or "USER" or "CURRENT_ROLE" or "CURRENT_SCHEMA" or "CURRENT_CATALOG" or "CURRENT_DATABASE")) return null;
         return FunctionOf(new FunctionExpr(word, []) { Pos = e.Pos }, scope);
@@ -348,18 +349,23 @@ internal sealed partial class Binder
     private static DnpDbException NoColumnDuck(ColumnExpr e, Scope? scope)
     {
         var any = false;
+        for (var s = scope; s != null && e.Parts.Length == 1; s = s.Parent)
+            if (s.Aliases?.Exists(a => string.Equals(a.Alias, e.Name, StringComparison.OrdinalIgnoreCase)) == true) return Err.Make("42703", $"Binder Error: Column \"{e.Name}\" referenced that exists in the SELECT clause - but this column cannot be referenced before it is defined", e.Pos);
         for (var s = scope; s != null; s = s.Parent)
         {
             any |= s.Sources.Count > 0;
-            if (e.Parts.Length > 1 && s.Sources.Exists(f => string.Equals(f.Alias, e.Parts[^2], StringComparison.OrdinalIgnoreCase))) return Err.Make("42703", $"Binder Error: Table \"{e.Parts[^2]}\" does not have a column named \"{e.Name}\"", e.Pos);
+            if (e.Parts.Length == 1 && s.Sources is [{ Alias: { } changed }, { Alias: "excluded" }]) return Err.Make("42703", $"Binder Error: Table \"{changed}\" does not have a column named \"{e.Name}\"", e.Pos);
+            if (e.Parts.Length == 2 && s.Sources.Exists(f => string.Equals(f.Alias, e.Parts[^2], StringComparison.OrdinalIgnoreCase))) return Err.Make("42703", $"Binder Error: Table \"{e.Parts[^2]}\" does not have a column named \"{e.Name}\"", e.Pos);
         }
-        if (e.Parts.Length > 1) return Err.Make("42P01", $"Binder Error: Referenced table \"{e.Parts[^2]}\" not found!", e.Pos);
+        if (e.Parts.Length > 1) return Err.Make("42P01", $"Binder Error: Referenced table \"{string.Join('.', e.Parts[..^1])}\" not found!", e.Pos);
         return Err.Make("42703", any ? $"Binder Error: Referenced column \"{e.Name}\" not found in FROM clause!" : $"Binder Error: Referenced column \"{e.Name}\" was not found because the FROM clause is missing", e.Pos);
     }
 
     private static DnpDbException AmbiguousDuck(ColumnExpr e, Scope s)
     {
-        var tables = s.Sources.Where(f => f.Alias != null && Array.Exists(f.Cols, c => string.Equals(c.Name, e.Name, StringComparison.OrdinalIgnoreCase))).Select(f => $"'{f.Alias}.{e.Name}'").ToList();
+        if (e.Parts.Length > 1) return Err.Make("42702", $"Binder Error: Ambiguous reference to table \"{e.Parts[^2]}\" (duplicate alias \"{e.Parts[^2]}\", explicitly alias one of the tables using \"AS my_alias\")", e.Pos);
+        var twice = s.Sources.GroupBy(f => f.Alias, StringComparer.OrdinalIgnoreCase).Any(g => g.Count() > 1);
+        var tables = s.Sources.Where(f => f.Alias != null && Array.Exists(f.Cols, c => string.Equals(c.Name, e.Name, StringComparison.OrdinalIgnoreCase))).Select(f => twice && f.Table is { } t ? $"'memory.{t.Schema}.{f.Alias}.{e.Name}'" : $"'{f.Alias}.{e.Name}'").ToList();
         return Err.Make("42702", $"Binder Error: Ambiguous reference to column name \"{e.Name}\" (use: {(tables.Count < 2 ? string.Concat(tables) : string.Join(", ", tables[..^1]) + " or " + tables[^1])})", e.Pos);
     }
 

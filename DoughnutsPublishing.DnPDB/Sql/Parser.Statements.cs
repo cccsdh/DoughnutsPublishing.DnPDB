@@ -118,7 +118,7 @@ internal sealed partial class Parser
 
     private string? Alias() => Try("AS") || IsAlias && !Is("SET") ? Name() : null;
 
-    private List<Assignment> ParseAssignments() => _dialect.Postgres ? Separated(PgAssignment) : Separated(() =>
+    private List<Assignment> ParseAssignments() => LikePg ? Separated(PgAssignment) : Separated(() =>
     {
         var position = Current.Start;
         if (IsSymbol("("))
