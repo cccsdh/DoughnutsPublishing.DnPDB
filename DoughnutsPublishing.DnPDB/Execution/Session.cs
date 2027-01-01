@@ -392,7 +392,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     public string Schema { get => Dialect.Postgres ? CurrentSchema : _schema; private set => _schema = value; }
     /// <summary>Where names without a schema are looked for: one schema, or several with a \0 behind each.</summary>
     public string SearchPath => Dialect.Postgres ? _searchPath : _schema;
-    public TimeZoneInfo Zone { get; private set; } = database.Dialect.Postgres || database.Dialect.MySql || database.Dialect.Oracle ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
+    public TimeZoneInfo Zone { get; private set; } = database.Dialect.Postgres || database.Dialect.MySql || database.Dialect.Oracle || database.Dialect.Firebird ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
     public bool InTransaction => _tx != null && !_implicit;
     public bool Broken => false;
 
@@ -451,7 +451,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     public void Save(string name)
     {
-        if (_tx == null && (Dialect.MySql || Dialect.Oracle)) return;
+        if (_tx == null && (Dialect.MySql || Dialect.Oracle || Dialect.Firebird)) return;
         if (_tx == null) throw Err.Make("25P01", "A savepoint needs a transaction.");
         // In PostgreSQL, the one before is only hidden
         if (!Dialect.Postgres) _tx.Savepoints.RemoveAll(s => s.Name == name);
@@ -524,7 +524,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     }
 
     public StatementResult Execute(Script script, int index, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel) =>
-        Dialect.Postgres ? ExecutePg(script, index, values, types, deadline, cancel) : Dialect.MySql ? ExecuteMy(script, index, values, types, deadline, cancel) : Dialect.Oracle ? ExecuteOra(script.Statements[index], values, types, deadline, cancel) : Dialect.Duck ? ExecuteDuck(script, index, values, types, deadline, cancel) : Dialect.TSql ? ExecuteTSql(script.Statements[index], values, types, deadline, cancel) : Execute(script.Statements[index], values, types, deadline, cancel);
+        Dialect.Postgres ? ExecutePg(script, index, values, types, deadline, cancel) : Dialect.MySql ? ExecuteMy(script, index, values, types, deadline, cancel) : Dialect.Oracle ? ExecuteOra(script.Statements[index], values, types, deadline, cancel) : Dialect.Firebird ? ExecuteFb(script.Statements[index], values, types, deadline, cancel) : Dialect.Duck ? ExecuteDuck(script, index, values, types, deadline, cancel) : Dialect.TSql ? ExecuteTSql(script.Statements[index], values, types, deadline, cancel) : Execute(script.Statements[index], values, types, deadline, cancel);
 
     public StatementResult Execute(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
@@ -679,7 +679,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 Schema = name;
                 break;
             case "TIME ZONE":
-                Zone = s.Value is SqlValue v ? v.Kind == Kind.IntervalDT ? Fixed((int)(v.Bits / TimeSpan.TicksPerMinute)) : Binder.Zone(v.AsString) : TimeZoneInfo.Local;
+                Zone = s.Value is SqlValue v ? v.Kind == Kind.IntervalDT ? Fixed((int)(v.Bits / TimeSpan.TicksPerMinute)) : Dialect.Firebird ? FirebirdText.Zone(v.AsString) : Binder.Zone(v.AsString) : Dialect.Firebird ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
                 break;
             case "IDENTITY_INSERT":
                 var (table, on) = ((ObjectName, bool))s.Value!;

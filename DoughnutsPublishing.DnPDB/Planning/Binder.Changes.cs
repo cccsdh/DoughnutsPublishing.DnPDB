@@ -32,6 +32,7 @@ internal sealed partial class Binder
     {
         if (_dialect.Oracle) return IntoOra(x, c, t);
         if (_dialect.Duck) return ToDuck(x, c.Type);
+        if (_dialect.Firebird) return ToFb(x, c.Type);
         if (c.Type.Variant == Variant.RowVersion && x.Type.Code != SqlTypeCode.Null) throw Err.Make("428C9", $"Column {c.Name} is a ROWVERSION, which fills itself.", position);
         if (_dialect.Postgres) return AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"Column {c.Name} is {PostgreSqlText.NameOf(c.Type)}, but the value is {PostgreSqlText.NameOf(x.Type)}. Add a cast.", position);
         x = Assigned(x, c.Type);

@@ -18,7 +18,9 @@ namespace DoughnutsPublishing.DnPDB
         /// <summary>Oracle Database.</summary>
         Oracle,
         /// <summary>DuckDB.</summary>
-        DuckDb
+        DuckDb,
+        /// <summary>Firebird, with its SQL dialect 3.</summary>
+        Firebird
     }
 }
 
@@ -79,7 +81,12 @@ namespace DoughnutsPublishing.DnPDB.Engine
             Duck = true, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "main", RemembersNumbers = true, IdentityStays = true, Functions = DuckDbFunctions.Bind
         };
 
-        private static readonly Dialect[] All = [Iso, Db2, SqlServer, PostgreSql, MySqlServer, OracleServer, DuckDbServer];
+        public static readonly Dialect FirebirdServer = new(DnpDialect.Firebird, "FIREBIRD")
+        {
+            Firebird = true, Strings = SqlValue.Padded, RemembersNumbers = true, IdentityStays = true, Functions = FirebirdFunctions.Bind, Views = FirebirdCatalog.Find
+        };
+
+        private static readonly Dialect[] All = [Iso, Db2, SqlServer, PostgreSql, MySqlServer, OracleServer, DuckDbServer, FirebirdServer];
 
         private Dialect(DnpDialect id, string name) => (Id, Name) = (id, name);
 
@@ -100,6 +107,8 @@ namespace DoughnutsPublishing.DnPDB.Engine
         public bool Oracle { get; private init; }
         /// <summary>Lists in brackets, names of columns that are the text of their expression, and much of what PostgreSQL has.</summary>
         public bool Duck { get; private init; }
+        /// <summary>RDB$DATABASE, FIRST and SKIP, CONTAINING, PSQL and the like.</summary>
+        public bool Firebird { get; private init; }
         /// <summary>What sql_mode of MySQL says about reading text. Definitions keep it with their text.</summary>
         public LexModes Modes { get; private init; }
         /// <summary>The same dialect that reads text in another way.</summary>

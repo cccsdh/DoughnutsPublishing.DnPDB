@@ -48,6 +48,7 @@ internal sealed partial class Parser
                 continue;
             }
             if (Current.Kind != TokenKind.Word) return left;
+            if (_dialect.Firebird && FirebirdPredicate(left) is { } fire) { left = fire; continue; }
             if (_dialect.Oracle && PsMembers(left) is { } member) { left = member; continue; }
             if (Try("IS"))
             {
@@ -70,8 +71,8 @@ internal sealed partial class Parser
             if (negated) _i++;
             if (Try("BETWEEN"))
             {
-                var symmetric = Try("SYMMETRIC");
-                if (!symmetric) Try("ASYMMETRIC");
+                var symmetric = !_dialect.Firebird && Try("SYMMETRIC");
+                if (!symmetric && !_dialect.Firebird) Try("ASYMMETRIC");
                 var low = ParseAdditive();
                 Expect("AND");
                 left = new BetweenExpr(left, low, ParseAdditive(), symmetric, negated) { Pos = position };
@@ -186,6 +187,7 @@ internal sealed partial class Parser
             result = new CastExpr(new FunctionExpr("XMLTEXT", [result]) { Pos = position }, type) { Pos = position };
         }
         if (_dialect.TSql) while (Try("COLLATE")) result = new CollateExpr(result, IsExact(Name("a collation"), Previous.Start)) { Pos = position };
+        if (_dialect.Firebird) while (Try("COLLATE")) result = FirebirdCollate(result);
         while (Is("AT") && (IsAt(1, "TIME") || IsAt(1, "LOCAL")))
         {
             _i++;
@@ -206,13 +208,13 @@ internal sealed partial class Parser
         {
             case TokenKind.Number:
                 _i++;
-                return new LiteralExpr(t.Value, _dialect.TSql ? TSqlNumberType(t) : _dialect.Oracle ? OracleNumberType(t) : NumberType(t.Value)) { Pos = t.Start };
+                return new LiteralExpr(t.Value, _dialect.TSql ? TSqlNumberType(t) : _dialect.Oracle ? OracleNumberType(t) : _dialect.Firebird ? FirebirdNumberType(t) : NumberType(t.Value)) { Pos = t.Start };
             case TokenKind.String:
                 _i++;
-                return new LiteralExpr(SqlValue.Str(t.Text), new SqlType(_dialect.Oracle ? SqlTypeCode.Char : SqlTypeCode.VarChar, t.Text.Length) { Variant = (_dialect.TSql || _dialect.Oracle) && _sql[t.Start] is 'N' or 'n' ? Variant.National : Variant.None }) { Pos = t.Start };
+                return new LiteralExpr(SqlValue.Str(t.Text), new SqlType(_dialect.Oracle || _dialect.Firebird ? SqlTypeCode.Char : SqlTypeCode.VarChar, t.Text.Length) { Variant = (_dialect.TSql || _dialect.Oracle) && _sql[t.Start] is 'N' or 'n' ? Variant.National : Variant.None }) { Pos = t.Start };
             case TokenKind.Binary:
                 _i++;
-                return new LiteralExpr(t.Value, new SqlType(SqlTypeCode.VarBinary, t.Value.AsBytes.Length)) { Pos = t.Start };
+                return new LiteralExpr(t.Value, new SqlType(_dialect.Firebird ? SqlTypeCode.Binary : SqlTypeCode.VarBinary, t.Value.AsBytes.Length)) { Pos = t.Start };
             case TokenKind.Parameter:
                 _i++;
                 if (_dialect.TSql && t.Text.Length > 0 && t.Value.IsTrue) return new ParamExpr(TSqlVariable(t)) { Pos = t.Start };
@@ -231,7 +233,7 @@ internal sealed partial class Parser
             default: throw Unexpected("an expression");
         }
 
-        if ((_dialect.Db2Syntax ? Db2Primary(t) : _dialect.TSql ? TSqlPrimary(t) : _dialect.Oracle ? OraclePrimary(t) : null) is { } special) return special;
+        if ((_dialect.Db2Syntax ? Db2Primary(t) : _dialect.TSql ? TSqlPrimary(t) : _dialect.Oracle ? OraclePrimary(t) : _dialect.Firebird ? FirebirdPrimary(t) : null) is { } special) return special;
         switch (t.Text)
         {
             case "NULL": _i++; return new LiteralExpr(SqlValue.Null, SqlType.Null) { Pos = t.Start };
@@ -342,6 +344,7 @@ internal sealed partial class Parser
         _i++;
         var items = Separated(ParseExpr);
         ExpectSymbol(")");
+        if (items.Count > 1 && _dialect.Firebird) throw Err.Syntax("Token unknown: Firebird compares single values, not rows.", position);
         if (items.Count > 1) return new RowExpr(items) { Pos = position };
         // Without more of ISO SQL, it is the name of a column
         if (_dialect.Duck && !(IsIntervalField() && (IsSymbolAt(1, "(") || IsAt(1, "TO")))) return items[0];

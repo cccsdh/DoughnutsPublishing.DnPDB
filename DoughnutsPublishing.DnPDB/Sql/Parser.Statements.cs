@@ -14,6 +14,7 @@ internal sealed partial class Parser
         if (_dialect.MySql && MyStatement() is { } mine) return mine;
         if (_dialect.Duck && DuckStatement() is { } duck) return duck;
         if (_dialect.Oracle && OracleStatement() is { } theirs) return theirs;
+        if (_dialect.Firebird && FirebirdStatement() is { } fire) return fire;
         if (IsSymbol("(") || StartsQuery()) return OfQuery(ParseQueryExpression());
         if (t.Kind != TokenKind.Word) throw Unexpected("a statement");
         if (_dialect.Db2Syntax && Db2Statement() is { } special) return special;

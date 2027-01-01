@@ -1,0 +1,312 @@
+## Storing and reading
+CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY, c CHAR(5), v VARCHAR(5), n NUMERIC(9,2), d DECIMAL(4,2), b BIGINT, s SMALLINT, f DOUBLE PRECISION, r FLOAT, x BLOB SUB_TYPE TEXT, y BLOB, dt DATE, tm TIME, ts TIMESTAMP, tz TIMESTAMP WITH TIME ZONE, bo BOOLEAN DEFAULT TRUE, i INT128, df DECFLOAT(16), g CHAR(16) CHARACTER SET OCTETS)
+
+INSERT INTO t (id, c, v, n, d, b, s, f, r, x, y, dt, tm, ts, tz, i, df, g) VALUES (1, 'ab', 'cd', 1.235, 327.67, 5, 6, 1.5, 0.1, 'text', x'0102', '2024-02-29', '12:13', '2024-02-29 12:13:14.5', '2024-02-29 12:00:00 UTC', 12345678901234567890, 1.50, x'00112233445566778899AABBCCDDEEFF')
+--> count 1
+
+SELECT * FROM t
+--> 1 | ab    | cd | 1.24 | 327.67 | 5 | 6 | 1.5 | 0.1 | text | X'0102' | 2024-02-29 00:00:00 | 12:13:00 | 2024-02-29 12:13:14.5 | 2024-02-29 12:00:00+00:00 | TRUE | 12345678901234567890 | 1.5 | 00112233-4455-6677-8899-aabbccddeeff
+
+SELECT c || 'x', v || 'x', -n, -id, +id, n + 1, n * 2, id + n, id * id, b * id, b + id, b / id, n / id, id / n, d + 1, d * n, s * s, r + 1, r * r, i * 2 FROM t
+--> ab   x | cdx | -1.24 | -1 | 1 | 2.24 | 2.48 | 2.24 | 1 | 5 | 6 | 5 | 1.24 | 0.8 | 328.67 | 406.3108 | 36 | 1.1000000014901161 | 0.010000000298023226 | 24691357802469135780
+
+SELECT n + n, n * n, d + d, n + d, d / n, n + 1.5, n * 1.5, df + n, df * 2, f + n, b + n, s + n, i + n FROM t
+--> 2.48 | 1.5376 | 655.34 | 328.91 | 264.25 | 2.74 | 1.86 | 2.74 | 3 | 2.74 | 6.24 | 7.24 | 12345678901234567891.24
+
+SELECT (SELECT v FROM t), (SELECT 1 FROM t), COUNT(*), MAX(v), SUM(id), AVG(n), MIN(dt), SUM(n), AVG(id), SUM(f), SUM(b), COUNT(DISTINCT id) FROM t
+--> cd | 1 | 1 | cd | 1 | 1.24 | 2024-02-29 00:00:00 | 1.24 | 1 | 1.5 | 5 | 1
+
+SELECT t.v, t.v AS w, a.id, a.id + 1, a.v FROM t, t a
+--> cd | cd | 1 | 2 | cd
+
+SELECT CHAR_LENGTH(c), OCTET_LENGTH(c), CHAR_LENGTH(v), c = 'ab', c = 'ab   ', c LIKE 'ab', c LIKE 'ab%', v LIKE 'cd' FROM t
+--> 5 | 5 | 2 | TRUE | TRUE | FALSE | TRUE | TRUE
+
+INSERT INTO t (id) VALUES (1)
+--> error 23000 335544665
+
+INSERT INTO t (id) VALUES (NULL)
+--> error 23000 335544347
+
+INSERT INTO t (c) VALUES ('a')
+--> error 23000 335544347
+
+INSERT INTO t (id, c) VALUES (2, 'abcdef')
+--> error 22000 335544321
+
+INSERT INTO t (id, v) VALUES (2, 'abcdef')
+--> error 22000 335544321
+
+INSERT INTO t (id, v) VALUES (2, 'abcde   ')
+--> count 1
+
+INSERT INTO t (id, v) VALUES (3, 12345)
+--> count 1
+
+INSERT INTO t (id, v) VALUES (4, 123456)
+--> error 22000 335544321
+
+INSERT INTO t (id, s) VALUES (4, 70000)
+--> error 22000 335544321
+
+INSERT INTO t (id, d) VALUES (4, 99999999)
+--> error 22000 335544321
+
+INSERT INTO t (id, n) VALUES ('5', '1.239')
+--> count 1
+
+INSERT INTO t (id, n) VALUES (6, 1e0)
+--> count 1
+
+INSERT INTO t (id, bo) VALUES (7, 'false')
+--> count 1
+
+INSERT INTO t (id, bo) VALUES (8, 1)
+--> error 22018 335544334
+
+INSERT INTO t (id, dt) VALUES (8, 20240101)
+--> error 22018 335544334
+
+INSERT INTO t (id, dt) VALUES (8, TIMESTAMP '2024-02-29 12:13:14.5')
+--> count 1
+
+INSERT INTO t (id, v) VALUES (9, DATE '2024-02-29')
+--> error 22000 335544321
+
+INSERT INTO t (id, v, c) VALUES (9, 'a')
+--> error 42000 335544569
+
+INSERT INTO t (id, nope) VALUES (9, 'a')
+--> error 42000 335544569
+
+INSERT INTO t (id, id) VALUES (9, 9)
+--> error 42000 335544569
+
+SELECT id, v, n, bo FROM t ORDER BY n, id
+--> 2 | abcde | NULL | TRUE
+--> 3 | 12345 | NULL | TRUE
+--> 7 | NULL | NULL | FALSE
+--> 8 | NULL | NULL | TRUE
+--> 6 | NULL | 1 | TRUE
+--> 1 | cd | 1.24 | TRUE
+--> 5 | NULL | 1.24 | TRUE
+
+SELECT id, v, n, bo FROM t ORDER BY n DESC, id
+--> 1 | cd | 1.24 | TRUE
+--> 5 | NULL | 1.24 | TRUE
+--> 6 | NULL | 1 | TRUE
+--> 2 | abcde | NULL | TRUE
+--> 3 | 12345 | NULL | TRUE
+--> 7 | NULL | NULL | FALSE
+--> 8 | NULL | NULL | TRUE
+
+SELECT id, v FROM t ORDER BY v NULLS FIRST, 1
+--> 5 | NULL
+--> 6 | NULL
+--> 7 | NULL
+--> 8 | NULL
+--> 3 | 12345
+--> 2 | abcde
+--> 1 | cd
+
+SELECT id, v FROM t ORDER BY 5
+--> error 42000 335544569
+
+SELECT id, COUNT(*) FROM t GROUP BY v
+--> error 42000 335544569
+
+SELECT id FROM t WHERE COUNT(*) > 1
+--> error 42000 335544569
+
+SELECT id FROM t WHERE id
+--> error 42000 335544569
+
+SELECT id FROM t WHERE bo AND id < 3
+--> 1
+--> 2
+
+SELECT (SELECT id FROM t) FROM RDB$DATABASE
+--> error 21000 335544652
+
+SELECT id FROM t UNION SELECT id, v FROM t
+--> error 42000 335544569
+
+SELECT id FROM t WHERE id = 1 UNION ALL SELECT n FROM t WHERE id = 1
+--> 1
+--> 1.24
+
+SELECT 'a' AS x FROM RDB$DATABASE UNION ALL SELECT 'bcd' FROM RDB$DATABASE
+--> a  
+--> bcd
+
+UPDATE t SET v = 'z' WHERE id = 1
+--> count 1
+
+UPDATE t SET v = 'z' WHERE id = 99
+
+DELETE FROM t WHERE id > 5
+--> count 3
+
+CREATE TABLE t (a INTEGER)
+--> error 42000 335544351
+
+CREATE TABLE u (a INTEGER, t_id INTEGER REFERENCES t (id), CONSTRAINT ck CHECK (a > 0), UNIQUE (a))
+
+INSERT INTO u VALUES (1, 1)
+--> count 1
+
+INSERT INTO u VALUES (1, 1)
+--> error 23000 335544665
+
+INSERT INTO u VALUES (-1, 1)
+--> error 23000 335544558
+
+INSERT INTO u VALUES (2, 99)
+--> error 23000 335544466
+
+INSERT INTO u VALUES (NULL, NULL)
+--> count 1
+
+INSERT INTO u VALUES (NULL, NULL)
+--> count 1
+
+DELETE FROM t WHERE id = 1
+--> error 23000 335544466
+
+DROP TABLE t
+--> error 42000 335544351
+
+DROP TABLE nope
+--> error 42000 335544351
+
+SELECT a, a FROM u ORDER BY a
+--> error 42000 335544569
+
+SELECT * FROM u a, u b WHERE id = 1
+--> error 42000 335544569
+
+SELECT a FROM u x, u y
+--> error 42000 335544569
+
+SET TRANSACTION
+
+INSERT INTO u VALUES (5, 1)
+--> count 1
+
+INSERT INTO u VALUES (5, 1)
+--> error 23000 335544665
+
+SAVEPOINT s1
+
+INSERT INTO u VALUES (6, 1)
+--> count 1
+
+ROLLBACK TO SAVEPOINT s1
+
+ROLLBACK TO s1
+
+RELEASE SAVEPOINT s1
+
+ROLLBACK TO nope
+--> error 3B000 335544820
+
+SELECT COUNT(*) FROM u
+--> 4
+
+ROLLBACK
+
+SELECT COUNT(*) FROM u
+--> 3
+
+SAVEPOINT s1
+
+## Dates, patterns and names
+CREATE TABLE q (i INTEGER, dt DATE, tm TIME, ts TIMESTAMP, v VARCHAR(5), c CHAR(5) CHARACTER SET OCTETS)
+
+INSERT INTO q VALUES (1, '2024-01-31', '12:00', '2024-01-31 12:00:00', 'ab', x'0102')
+--> count 1
+
+SELECT dt + tm FROM q
+--> 2024-01-31 12:00:00
+
+SELECT tm + dt FROM q
+--> 2024-01-31 12:00:00
+
+SELECT DATE '2024-01-31' + TIME '12:00' FROM RDB$DATABASE
+--> 2024-01-31 12:00:00
+
+SELECT TIMESTAMP '2024-01-31 12:00:00' - DATE '2024-01-30' FROM RDB$DATABASE
+--> error 42000 335544606
+
+SELECT ts - dt FROM q
+--> error 42000 335544606
+
+SELECT dt - ts FROM q
+--> error 42000 335544606
+
+SELECT COALESCE(i, dt) FROM q
+--> error 00000 335544436
+
+SELECT NULLIF(i, dt) FROM q
+--> error 22018 335544334
+
+SELECT i FROM q UNION SELECT dt FROM q
+--> error 00000 335544436
+
+SELECT * FROM q WHERE i IN ('1', '2')
+--> 1 | 2024-01-31 00:00:00 | 12:00:00 | 2024-01-31 12:00:00 | ab | X'0102000000'
+
+SELECT * FROM q WHERE i = dt
+--> error 22018 335544334
+
+SELECT * FROM q WHERE v = i
+--> error 22018 335544334
+
+SELECT i x, v x FROM q ORDER BY x
+--> error 42000 335544569
+
+SELECT i, v i FROM q ORDER BY i
+--> error 42000 335544569
+
+SELECT d.a FROM (SELECT i AS a, 1 AS b FROM q) d
+--> 1
+
+SELECT * FROM (SELECT i + 1 FROM q) d (a)
+--> 2
+
+WITH w AS (SELECT 1 FROM q) SELECT * FROM w
+--> error 42000 335544569
+
+WITH w (x) AS (SELECT 1 FROM q) SELECT * FROM w
+--> 1
+
+SELECT * FROM q WHERE (i, v) IN (SELECT 1, 'ab' FROM q)
+--> error 42000 335544569
+
+SELECT * FROM q WHERE i IN (SELECT 1 FROM q)
+--> 1 | 2024-01-31 00:00:00 | 12:00:00 | 2024-01-31 12:00:00 | ab | X'0102000000'
+
+SELECT NULL + 1, -'5' FROM RDB$DATABASE
+--> error 42000 335544569
+
+SELECT -'a' FROM RDB$DATABASE
+--> error 42000 335544569
+
+SELECT 'abc' SIMILAR TO '[[:ALPHA:]]+', 'a1' SIMILAR TO '[^0-9]_', 'ab' SIMILAR TO '(ab){2}', 'abab' SIMILAR TO '(ab){2,}', 'a%' SIMILAR TO 'a\%' ESCAPE '\', 'x' SIMILAR TO '%', '' SIMILAR TO 'a*', 'ab  ' SIMILAR TO 'ab' FROM RDB$DATABASE
+--> TRUE | TRUE | FALSE | TRUE | TRUE | TRUE | TRUE | FALSE
+
+SELECT 'a' SIMILAR TO '(a' FROM RDB$DATABASE
+--> error 42000 335544884
+
+SELECT 'a' SIMILAR TO '[a-c^b]', 'b' SIMILAR TO '[a-c^b]', '-' SIMILAR TO '[a\-]' ESCAPE '\', 'A' SIMILAR TO 'a' FROM RDB$DATABASE
+--> TRUE | FALSE | TRUE | FALSE
+
+SELECT MOD(-7.5, 2), MOD(7, 0) FROM RDB$DATABASE
+--> error 22000 335544321
+
+SELECT MOD(-7.5, 2), MOD(8, 2.5), MOD('7', 2) FROM RDB$DATABASE
+--> 0 | 2 | 1
+
+SELECT SINGULAR (SELECT 1 FROM RDB$DATABASE WHERE 1=0) FROM RDB$DATABASE
+--> FALSE
+

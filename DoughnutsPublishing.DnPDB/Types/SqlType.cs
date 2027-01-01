@@ -65,7 +65,9 @@ internal enum Variant : byte
     /// <summary>In DuckDB, an array whose values are the fields of a STRUCT, with names or without, the entries of a MAP, or the number and value of a member of a UNION.</summary>
     Struct, Tuple, Map, Union,
     /// <summary>VARIANT of DuckDB, which is JSON here.</summary>
-    Dynamic
+    Dynamic,
+    /// <summary>DECIMAL of Firebird, whose NUMERIC has no mark, and what comes from literals and whole numbers, such as INT128.</summary>
+    Decimal, Scaled
 }
 
 /// <summary>The values of a type made with CREATE TYPE, each with the number by which it sorts. Two are the same type if their names are.</summary>
@@ -169,7 +171,7 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
         _ => Code.ToString().ToUpperInvariant()
     };
 
-    public override string ToString() => Variant >= Variant.Hugeint ? DuckDbText.NameOf(this) : Variant >= Variant.Number ? OracleText.NameOf(this) : Variant is not (Variant.None or Variant.National or Variant.Json or Variant.Unknown) ? Variant switch { Variant.Byte => "TINYINT", _ => Variant.ToString().ToUpperInvariant() } : (Variant is Variant.None or Variant.Unknown ? "" : "N") + Plain;
+    public override string ToString() => Variant >= Variant.Decimal ? FirebirdText.Declared(this) : Variant >= Variant.Hugeint ? DuckDbText.NameOf(this) : Variant >= Variant.Number ? OracleText.NameOf(this) : Variant is not (Variant.None or Variant.National or Variant.Json or Variant.Unknown) ? Variant switch { Variant.Byte => "TINYINT", _ => Variant.ToString().ToUpperInvariant() } : (Variant is Variant.None or Variant.Unknown ? "" : "N") + Plain;
 
     private string Plain => Code switch
     {

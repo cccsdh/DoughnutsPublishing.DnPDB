@@ -9,11 +9,12 @@ using System.Text;
 //   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- mysql <connection string> <database>[,<database>...] <folder with scripts>
 //   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- oracle <connection string> <schema>[,<schema>...] <folder with scripts>
 //   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- duckdb - <name>[,<name>...] <folder with scripts>
+//   dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- firebird <connection string> <database>[,<database>...] <folder with scripts>
 // With - instead of a folder, it reads statements from the input, separated by empty lines, and shows the answers.
-if (args.Length != 4 || args[0] is not ("db2" or "sqlserver" or "postgresql" or "mysql" or "oracle" or "duckdb")) { Console.Error.WriteLine("Arguments: db2|sqlserver|postgresql|mysql|oracle|duckdb <container or connection string> <database>[,<database>...] <folder with scripts, or ->"); return 2; }
+if (args.Length != 4 || args[0] is not ("db2" or "sqlserver" or "postgresql" or "mysql" or "oracle" or "duckdb" or "firebird")) { Console.Error.WriteLine("Arguments: db2|sqlserver|postgresql|mysql|oracle|duckdb|firebird <container or connection string> <database>[,<database>...] <folder with scripts, or ->"); return 2; }
 var (where, databases, folder) = (args[1], args[2].Split(','), args[3]);
 if (args[0] == "db2") Db2.Prepare(where);
-Func<string, IDatabase> open = args[0] switch { "db2" => name => new Db2(where, name), "sqlserver" => name => new SqlServer(where, name), "mysql" => name => new MySql(where, name), "oracle" => name => new OracleDb(where, name), "duckdb" => _ => new DuckDb(), _ => name => new PostgreSql(where, name) };
+Func<string, IDatabase> open = args[0] switch { "db2" => name => new Db2(where, name), "sqlserver" => name => new SqlServer(where, name), "mysql" => name => new MySql(where, name), "oracle" => name => new OracleDb(where, name), "duckdb" => _ => new DuckDb(), "firebird" => name => new Firebird(where, name), _ => name => new PostgreSql(where, name) };
 
 if (folder == "-")
 {

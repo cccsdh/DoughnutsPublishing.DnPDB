@@ -139,6 +139,11 @@ internal sealed partial class Binder
     // An average has more digits than its type shows
     private X Shown(string name, XCol x)
     {
+        if (_dialect.Firebird && name == "AVG" && FirebirdText.IsExact(x.Type))
+        {
+            var to = x.Type;
+            return new XCall("CUT", to, [x], (_, v) => FirebirdText.Fit(SqlValue.Dec(decimal.Round(v[0].AsDecimal, to.Scale, MidpointRounding.ToZero)), to));
+        }
         if (!_dialect.TSql || name != "AVG" || x.Type is not { Code: SqlTypeCode.Numeric, Length: >= 0 }) return x;
         var scale = Math.Min(x.Type.Scale, SqlType.MaxPrecision);
         return new XCall("CUT", x.Type, [x], (_, v) => SqlValue.Dec(Convert.Rescale(decimal.Round(v[0].AsDecimal, scale, MidpointRounding.ToZero), scale)));

@@ -264,7 +264,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 if (set.ByName) (l, r) = (ByNameDuck(l, r.Cols, true), ByNameDuck(r, l.Cols, false));
                 if (l.Cols.Length != r.Cols.Length) throw Err.Make("42826", _dialect.Duck ? "Binder Error: Set operations can only apply to expressions with the same number of result columns" : $"{set.Kind.ToString().ToUpperInvariant()} needs the same number of columns on both sides, not {l.Cols.Length} and {r.Cols.Length}.");
                 var cols = l.Cols.Zip(r.Cols, (a, b) => new Col(a.Name, (_dialect.Duck ? EitherDuck(a.Type, b.Type) : Common(a.Type, b.Type))
-                    ?? throw Err.Make("42804", $"Column {a.Name} is {a.Type} on one side of {set.Kind.ToString().ToUpperInvariant()} and {b.Type} on the other."), a.Nullable || b.Nullable)).ToArray();
+                    ?? throw (_dialect.Firebird ? FirebirdErrors.Wrong("Datatypes are not comparable in expression UNION").As(335544436) : Err.Make("42804", $"Column {a.Name} is {a.Type} on one side of {set.Kind.ToString().ToUpperInvariant()} and {b.Type} on the other.")), a.Nullable || b.Nullable)).ToArray();
                 // Here literals become text, unlike those of a single SELECT
                 if (_dialect.Postgres) cols = Array.ConvertAll(cols, c => c.Type.IsNull || PostgreSqlText.IsUnknown(c.Type) ? c with { Type = SqlType.Clob } : c);
                 var slot = NewSlot();
@@ -310,6 +310,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         // DuckDB ignores more names than there are columns
         List<string>? Names(int count) => _dialect.Duck && w.Columns?.Count > count ? w.Columns[..count] : w.Columns;
         if (w.Change != null) return WithChange(w, outer, ctes);
+        if (_dialect.Firebird && w.Columns == null) CheckNamesFb(w.Query, w.Name, -1);
         if (recursive && w.Query is { With: null, OrderBy: null, Offset: null, Fetch: null, Body: SetBody { Kind: SetKind.Union } union } && Mentions(union, w.Name))
         {
             var seed = Body(union.L, outer, ctes);
@@ -446,6 +447,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             {
                 X x;
                 if (Ordinal(o.E, items.Count) is { } n) x = items[n];
+                else if (_dialect.Firebird && o.E is ColumnExpr { Parts: [var twice] } && Array.FindAll(cols, c => Same(c.Name, twice)).Length > 1) throw Err.Make("42702", $"Ambiguous field name between a field and a field in the select list with name {twice}", o.E.Pos);
                 else if (o.E is ColumnExpr { Parts: [var name] } && Array.FindAll(cols, c => Same(c.Name, name)) is { Length: 1 }) x = items[Array.FindIndex(cols, c => Same(c.Name, name))];
                 else x = Bind(o.E, scope);
                 if (!s.Distinct || _dialect.Duck) return Key(o, x);
@@ -513,7 +515,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 // What groups are made by is as in the table
                 var key = _dialect.Oracle && scope is { Group: { OneSet: true } g } && x is XCol k && k.Slot == g.KeySlot && k.Ordinal < g.Keys.Count && g.Keys[k.Ordinal] is XCol from ? scope.Sources.Find(f => f.Slot == from.Slot)?.Cols[from.Ordinal] : null;
                 items.Add(x);
-                cols.Add(new Col(item.Alias ?? (_dialect.Duck ? NameDuck(item.E!, x) : item.E is ColumnExpr named ? named.Name : _dialect.TSql ? "" : _dialect.Postgres ? NameOfPg(item.E!) : $"C{cols.Count + 1}"), x.Type, (origin ?? key)?.Nullable ?? x is not XConst { Value.IsNull: false }) { Origin = (origin ?? key)?.Origin });
+                cols.Add(new Col(item.Alias ?? (_dialect.Duck ? NameDuck(item.E!, x) : _dialect.Firebird ? NameFb(item.E!, x) : item.E is ColumnExpr named ? named.Name : _dialect.TSql ? "" : _dialect.Postgres ? NameOfPg(item.E!) : $"C{cols.Count + 1}"), x.Type, (origin ?? key)?.Nullable ?? x is not XConst { Value.IsNull: false }) { Origin = (origin ?? key)?.Origin });
                 continue;
             }
             if (scope.Sources.Count == 0) throw Err.Make("42601", "* needs a FROM.", item.Pos);
@@ -589,6 +591,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             {
                 // LATERAL sees the tables to its left
                 var scope = d.Lateral ? new Scope(outer, ctes) { Sources = [.. before.SelectMany(b => b.Sources)], Merged = [.. before.SelectMany(b => b.Merged)] } : outer;
+                if (_dialect.Firebird && d.Columns == null && d.Alias != Parser.Counted) CheckNamesFb(d.Query, d.Alias ?? "", d.Pos);
                 var b = Query(d.Query, scope, ctes);
                 return Leaf(new Source(d.Alias, null, b.Slot, Rename(b.Cols, d.Columns, d.Alias ?? "The subquery")), new LeafRel(b.Slot, null, b.Op));
             }

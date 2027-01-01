@@ -15,7 +15,7 @@ public sealed class DnpDatabase : IDisposable
         _name = name;
         Registry.Add(name, root);
         // EF Core reads the dialect from here, where it writes other SQL
-        ConnectionString = new DnpDbConnectionStringBuilder { Database = name, Dialect = root.Catalog.Dialect is { MySql: true } or { Oracle: true } or { Duck: true } ? root.Catalog.Dialect.Id : null }.ConnectionString;
+        ConnectionString = new DnpDbConnectionStringBuilder { Database = name, Dialect = root.Catalog.Dialect is { MySql: true } or { Oracle: true } or { Duck: true } or { Firebird: true } ? root.Catalog.Dialect.Id : null }.ConnectionString;
     }
 
     /// <param name="name">A name for connection strings; without one it is unique.</param>

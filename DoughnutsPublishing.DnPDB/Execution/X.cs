@@ -285,6 +285,7 @@ internal sealed class XMarked : X
     /// <summary>Whether COLLATE asked for another comparison than the dialect's.</summary>
     public bool Exact => (_how & SqlValue.Exact) != 0;
     public short Mark => _how;
+    public X Inner => _e;
     public override SqlValue Eval(Ctx c) => _e.Eval(c).Marked(_how);
     public override string ToString() => Exact ? $"{_e} COLLATE exact" : Type.Variant != _e.Type.Variant || Explicit ? $"{_e} COLLATE {MySqlText.CollationName(Type)}" : _e.ToString();
 }
@@ -578,6 +579,8 @@ internal enum SubqueryUse : byte { Scalar, Exists, In, Any, All, Rows }
 /// <summary>A subquery inside an expression. When it looks at nothing outside, its answer is kept.</summary>
 internal sealed class XSubquery : X
 {
+    /// <summary>The name of the only column of a query that stands for a value.</summary>
+    public string? Called { get; init; }
     private readonly SubqueryUse _use;
     public readonly Op Plan;
     private readonly int _slot, _cache;

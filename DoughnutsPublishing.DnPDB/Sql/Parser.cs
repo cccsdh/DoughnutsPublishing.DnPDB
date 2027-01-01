@@ -132,7 +132,7 @@ internal sealed partial class Parser
         if (_strict) throw Err.Make("0A000", $"{what} is not ISO SQL, and Strict=true allows nothing else.", position);
     }
 
-    private bool IsReserved(string word) => (_ps is { InSql: false } ? PlSqlReserved : _dialect.TSql ? TSqlReserved : _dialect.Postgres ? PostgresReserved : _dialect.MySql ? MySqlReserved : _dialect.Oracle ? OracleReserved : _dialect.Duck ? DuckReserved : Reserved).Contains(word);
+    private bool IsReserved(string word) => (_ps is { InSql: false } ? PlSqlReserved : _dialect.TSql ? TSqlReserved : _dialect.Postgres ? PostgresReserved : _dialect.MySql ? MySqlReserved : _dialect.Oracle ? OracleReserved : _dialect.Duck ? DuckReserved : _dialect.Firebird ? FirebirdReserved : Reserved).Contains(word);
     private bool IsName => Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !IsReserved(Current.Text) && !(_dialect.Db2Syntax && StartsDb2Clause) && !(_variables != null && Current.Text == "LOOP");
     /// <summary>Whether an alias without AS follows.</summary>
     private bool IsAlias => IsName && !(_dialect.TSql && StartsTSqlClause) && !(_dialect.Oracle && StartsOracleClause);
@@ -202,6 +202,7 @@ internal sealed partial class Parser
         if (_dialect.MySql) return MySqlType();
         if (_dialect.Oracle) return OracleType();
         if (_dialect.Duck) return DuckType();
+        if (_dialect.Firebird) return FirebirdType();
         if (Current.Kind != TokenKind.Word) throw Unexpected("a type");
         var word = _tokens[_i++].Text;
         if (_dialect.Db2Syntax && Db2Type(word, position) is { } special) return special;
@@ -532,6 +533,7 @@ internal sealed partial class Parser
         else if (_dialect.Oracle) PsInto();
         if (Is("INTO")) throw Err.Syntax("ISO SQL creates a table from a query with CREATE TABLE name AS (query) WITH DATA.", Current.Start);
         if (_dialect.Oracle) CheckOracleItems(items);
+        if (_dialect.Firebird) CheckFirebirdItems(items);
         var from = first ?? (Try("FROM") && !(_dialect.MySql && Try("DUAL")) ? Separated(ParseTableRef) : []);
         return ParseSelectEnd(new SelectBody { Distinct = distinct, DistinctOn = distinctOn, Items = items, From = from, Top = top, Into = into });
     }

@@ -47,7 +47,7 @@ internal sealed class TableRules
         {
             if (dialect.Postgres) return Plain(b.AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"The {what} of column {c.Name} is {PostgreSqlText.NameOf(x.Type)}, but the column is {PostgreSqlText.NameOf(c.Type)}."));
             x = b.Assigned(x, c.Type);
-            if (dialect.MySql || dialect.Oracle || dialect.Duck) return Plain(x);
+            if (dialect.MySql || dialect.Oracle || dialect.Duck || dialect.Firebird) return Plain(x);
             if (!Convert.CanAssign(x.Type, c.Type)) throw Err.Make("42804", $"The {what} of column {c.Name} is {x.Type}, but the column is {c.Type}.");
             return Plain(x);
         }
@@ -115,7 +115,7 @@ internal sealed class TableRules
     }
 
     /// <summary>A value on its way into a column. In MySQL, the binder has converted it already.</summary>
-    public static SqlValue Stored(in SqlValue v, ColumnDef c, Ctx rules) => rules.Root.Catalog.Dialect is { MySql: true } or { Oracle: true } or { Duck: true } ? v : Convert.Store(v, c.Type, c.Name, rules.Zone);
+    public static SqlValue Stored(in SqlValue v, ColumnDef c, Ctx rules) => rules.Root.Catalog.Dialect is { MySql: true } or { Oracle: true } or { Duck: true } or { Firebird: true } ? v : Convert.Store(v, c.Type, c.Name, rules.Zone);
 
     /// <summary>Fills in generated columns and tests the row.</summary>
     public void Finish(Ctx rules, TableDef t, SqlValue[] row)

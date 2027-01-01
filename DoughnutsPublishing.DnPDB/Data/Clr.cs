@@ -65,6 +65,29 @@ internal static class Clr
         _ => v.AsGuid
     };
 
+    // ---- As Firebird's provider for .NET has them
+
+    public static Type TypeOfFb(SqlType t) => t.Code switch
+    {
+        SqlTypeCode.Numeric when t is { Variant: Variant.Scaled, Scale: 0 } => typeof(System.Numerics.BigInteger),
+        SqlTypeCode.Date => typeof(DateTime),
+        SqlTypeCode.Time => typeof(TimeSpan),
+        SqlTypeCode.Binary when t.Length == 16 => typeof(Guid),
+        SqlTypeCode.Null => typeof(string),
+        _ => TypeOf(t)
+    };
+
+    public static object ToObjectFb(in SqlValue v, SqlType t) => v.Kind switch
+    {
+        Kind.Integer or Kind.Decimal when t is { Code: SqlTypeCode.Numeric, Variant: Variant.Scaled, Scale: 0 } => new System.Numerics.BigInteger(v.AsDecimal),
+        // The provider divides by a power of ten, so that no zeros stand at the end
+        Kind.Decimal => OracleText.Strip(v.AsDecimal),
+        Kind.Date => v.AsDate.ToDateTime(TimeOnly.MinValue),
+        Kind.Time => new TimeSpan(v.Bits),
+        Kind.Binary when t is { Code: SqlTypeCode.Binary, Length: 16 } => new Guid(v.AsBytes, true),
+        _ => ToObject(v, t)
+    };
+
     // ---- As DuckDB's provider for .NET has them
 
     public static Type TypeOfDuck(SqlType t) => t.Code switch
@@ -199,6 +222,7 @@ internal static class Clr
             case Kind.Binary:
                 if (type == typeof(byte[])) return v.AsBytes.Clone();
                 if (type == typeof(Stream)) return new MemoryStream(v.AsBytes, false);
+                if (type == typeof(Guid) && v.AsBytes.Length == 16) return new Guid(v.AsBytes, true);
                 break;
             case Kind.Date:
                 if (type == typeof(DateOnly)) return v.AsDate;

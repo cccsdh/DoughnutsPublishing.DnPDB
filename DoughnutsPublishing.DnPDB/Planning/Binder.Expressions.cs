@@ -180,6 +180,7 @@ internal sealed partial class Binder
                 var x = Bind(n.E, scope);
                 if (_dialect.Duck) return NegatedDuck(x, n.Pos);
                 if (_dialect.Postgres) return NegatedPg(x, n.Pos);
+                if (_dialect.Firebird) return NegatedFb(x, n.Pos);
                 if (_dialect.MySql) return NegatedMy(x);
                 if (_dialect.Oracle && !x.Type.IsInterval) x = NumberOra(x);
                 if (x.Type.IsInterval) return Arithmetic(BinOp.Mul, x, new XConst(SqlValue.Int(-1), SqlType.Integer), n.Pos);
@@ -267,7 +268,7 @@ internal sealed partial class Binder
             case SubqueryExpr s:
             {
                 var q = Single(s.Query, scope, s.Pos);
-                return new XSubquery(SubqueryUse.Scalar, q.Op, q.Slot, NewCache(), [], default, q.Cols[0].Type);
+                return new XSubquery(SubqueryUse.Scalar, q.Op, q.Slot, NewCache(), [], default, q.Cols[0].Type) { Called = q.Cols[0].Name };
             }
             case FieldExpr f when _dialect.Duck: return FieldDuck(Bind(f.E, scope), f.Name, f.Pos);
             case RowExpr r when _dialect.Duck: return TupleDuck(r, scope);
@@ -286,6 +287,7 @@ internal sealed partial class Binder
                 if (!DuckDbText.IsText(x.Type) && !x.Type.IsNull) throw Err.Make("42804", "Binder Error: collations are only supported for type varchar", c.Pos);
                 return c.Exact ? x : new XMarked(x, SqlValue.NoCase);
             }
+            case CollateExpr c when _dialect.Firebird: return new XMarked(ToFb(Bind(c.E, scope), SqlType.VarChar), FirebirdText.MarkOf(c.Called!));
             case CollateExpr c:
             {
                 var x = _dialect.Postgres ? Settled(Bind(c.E, scope)) : Assigned(Bind(c.E, scope), SqlType.VarChar);
@@ -299,6 +301,7 @@ internal sealed partial class Binder
                 return Cast(a.Items.Count == 0 ? new XConst(SqlValue.Array([]), c.Type) : ArrayOf(a with { Items = [.. a.Items.Select(i => new CastExpr(i, element) { Pos = i.Pos })] }, scope), c.Type, c.Pos);
             case CastExpr c: return Cast(Bind(c.E, scope), c.Type, c.Pos);
             case ConvertExpr c: return CastTSql(Bind(c.E, scope), c.Type, c.Style == null ? null : Bind(c.Style, scope), c.Try, c.Pos);
+            case ExtractExpr x when _dialect.Firebird: return ExtractFb(x, scope);
             case ExtractExpr x:
             {
                 var v = Bind(x.E, scope);
@@ -307,6 +310,7 @@ internal sealed partial class Binder
                 var field = x.Field;
                 return new XUnary($"EXTRACT {field}", DateMath.ExtractType(field), v, d => DateMath.Extract(field, d, v.Type));
             }
+            case AtZoneExpr z when _dialect.Firebird: return AtZoneFb(z, scope);
             case AtZoneExpr z when _dialect.Duck: return AtZoneDuck(z, scope);
             case AtZoneExpr z: return AtZone(z, scope);
             case IntervalOfExpr i: return IntervalOf(i, scope);
@@ -400,7 +404,7 @@ internal sealed partial class Binder
     // ---- Types
 
     /// <summary>The type that holds values of both; strings give way to other types where they convert by themselves.</summary>
-    private SqlType? Common(SqlType a, SqlType b) => _dialect.MySql ? MySqlText.Common(a, b) : _dialect.Postgres ? PostgreSqlText.Common(a, b) : _dialect.TSql ? SqlServerTypes.Common(a, b) : _dialect.Oracle ? OracleText.Common(a, b) : _dialect.Duck ? DuckDbText.Common(a, b) : SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
+    private SqlType? Common(SqlType a, SqlType b) => _dialect.MySql ? MySqlText.Common(a, b) : _dialect.Postgres ? PostgreSqlText.Common(a, b) : _dialect.TSql ? SqlServerTypes.Common(a, b) : _dialect.Oracle ? OracleText.Common(a, b) : _dialect.Firebird ? FirebirdText.Common(a, b) : _dialect.Duck ? DuckDbText.Common(a, b) : SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
 
     // What a string becomes when it meets a value of another type
     private static SqlType? Other(SqlType t) => t.IsNumber ? SqlType.DecFloat : t.IsDateTime || t.Code is SqlTypeCode.Boolean or SqlTypeCode.Uuid || t.IsBinary ? t : null;
@@ -411,6 +415,7 @@ internal sealed partial class Binder
         var from = x.Type;
         if (from.IsNull || to.IsNull) return x;
         if (_dialect.Duck) return ToDuck(x, to);
+        if (_dialect.Firebird) return ToFb(x, to);
         if (_dialect.TSql) return AssignedTSql(x, to);
         if (_dialect.MySql) return AssignedMy(x, to);
         if (_dialect.Postgres) return AssignedPg(x, to) ?? x;
@@ -451,6 +456,7 @@ internal sealed partial class Binder
         if (_dialect.TSql) return To(x, SqlType.VarChar);
         if (_dialect.Oracle) return ToOra(x, SqlType.VarChar, false);
         if (_dialect.Duck) return ToDuck(x, SqlType.VarChar);
+        if (_dialect.Firebird) return ToFb(x, SqlType.VarChar);
         if (_dialect.WritesText is not { } write) return new XCast(x, SqlType.VarChar);
         var from = x.Type;
         return Marked(Constant(new XCall("TEXT", SqlType.VarChar, [x], (_, v) => SqlValue.Str(write(v[0], from)))));
@@ -462,6 +468,7 @@ internal sealed partial class Binder
         if (_dialect.Postgres) return ToPg(x, type);
         if (_dialect.MySql) return ToMy(x, type);
         if (_dialect.Oracle) return CoerceOra(x, type);
+        if (_dialect.Firebird) return ToFb(x, type);
         if (_dialect.Duck) return ToDuck(x, type);
         if (_dialect.TSql && !x.Type.IsNull && !type.IsNull && type.Code != SqlTypeCode.Json) return To(x, type.IsBinary || type.IsString && x.Type.IsString ? type with { Length = -1, Code = type.IsBinary ? SqlTypeCode.VarBinary : SqlTypeCode.VarChar } : type);
         if (_dialect.ConvertsImplicitly && x.Type.IsString != type.IsString && x is not XConst { Value.IsNull: true } && !x.Type.IsNull && !type.IsNull) return Assigned(x, type);
@@ -473,7 +480,7 @@ internal sealed partial class Binder
     public X[] Unify(X[] xs, int position, out SqlType type)
     {
         type = SqlType.Null;
-        foreach (var x in xs) type = Common(type, x.Type) ?? throw Err.Make("42804", $"{type} and {x.Type} do not go together. Add a CAST.", position);
+        foreach (var x in xs) type = Common(type, x.Type) ?? throw (_dialect.Firebird ? FirebirdErrors.Wrong("Datatypes are not comparable in expression", position).As(335544436) : Err.Make("42804", $"{type} and {x.Type} do not go together. Add a CAST.", position));
         if (_dialect.Postgres && PostgreSqlText.IsUnknown(type)) type = SqlType.Clob;
         if (_dialect.Duck) type = DuckDbText.Plain(type);
         var t = type;
@@ -485,6 +492,7 @@ internal sealed partial class Binder
         if (_dialect.Postgres) return CastPg(x, type, position);
         if (_dialect.MySql) return CastMy(x, type);
         if (_dialect.Oracle) return ToOra(x, type, true);
+        if (_dialect.Firebird) return ToFb(x, type);
         if (_dialect.Duck) return ToDuck(x, type);
         if (_dialect.TSql) return CastTSql(x, type, null, false, position);
         if (_dialect.ConvertsImplicitly && !x.Type.IsNull)
@@ -515,6 +523,7 @@ internal sealed partial class Binder
         if (_dialect.Postgres) return MatchPg(l, r, position);
         if (_dialect.MySql) return MatchMy(l, r, position);
         if (_dialect.Oracle) return MatchOra(l, r, position);
+        if (_dialect.Firebird) return MatchFb(l, r);
         if (_dialect.Duck) return MatchDuck(l, r, position);
         if (_dialect.TSql) (l, r) = MatchTSql(l, r, position);
         if (_dialect is { ConvertsImplicitly: true, TSql: false } && !SqlType.Comparable(l.Type, r.Type))
@@ -640,6 +649,7 @@ internal sealed partial class Binder
     {
         if (_dialect.Duck) return ArithmeticDuck(op == BinOp.Concat ? "||" : XArith.Symbol(op), l, r, position, () => "");
         if (_dialect.Postgres) return ArithmeticPg(op, l, r, position);
+        if (_dialect.Firebird) return ArithmeticFb(op, l, r, position);
         if (_dialect.MySql) return ArithmeticMy(XArith.Symbol(op), l, r);
         if (_dialect.TSql && op != BinOp.Concat && ArithmeticTSql(XArith.Symbol(op), l, r, position) is { } own) return own;
         if (_dialect.Oracle && ArithmeticOra(op, ref l, ref r, position) is { } mine) return mine;
@@ -849,6 +859,7 @@ internal sealed partial class Binder
             case "SUM" or "AVG":
                 Need(1);
                 if (_dialect.TSql) { type = Total(f.Name, args[0].Type, f.Pos); break; }
+                if (_dialect.Firebird) { type = TotalFb(args[0].Type, f.Pos); break; }
                 args[0] = Assigned(args[0], args[0].Type.IsString ? SqlType.DecFloat : args[0].Type);
                 if (!args[0].Type.IsNumber && !args[0].Type.IsInterval && !args[0].Type.IsNull) throw Wrong("a number");
                 type = _dialect.WholeAggregates && args[0].Type.IsInteger ? args[0].Type.Code == SqlTypeCode.BigInt ? SqlType.BigInt : SqlType.Integer : args[0].Type.IsInterval ? args[0].Type with { Length = 18 } : args[0].Type.IsFloat ? SqlType.Double : args[0].Type.Code == SqlTypeCode.DecFloat ? SqlType.DecFloat
