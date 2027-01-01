@@ -58,6 +58,7 @@ public sealed class DnpTypeMappingSource(TypeMappingSourceDependencies dependenc
     {
         if (options.MySql) return MySqlTypes.Find(info) ?? base.FindMapping(info);
         if (options.Oracle) return OracleTypes.Find(info) ?? base.FindMapping(info);
+        if (options.Firebird) return FirebirdTypes.Find(info) ?? base.FindMapping(info);
         var clr = info.ClrType;
         if (info.StoreTypeName is { } store)
         {

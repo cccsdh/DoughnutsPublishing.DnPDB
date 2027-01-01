@@ -38,15 +38,16 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         var mySql = connection is DnpDbConnection { Dialect: DnpDialect.MySql };
         var oracle = connection is DnpDbConnection { Dialect: DnpDialect.Oracle };
         var duck = connection is DnpDbConnection { Dialect: DnpDialect.DuckDb };
+        var firebird = connection is DnpDbConnection { Dialect: DnpDialect.Firebird };
         // Types are looked up afterwards
-        singleton.Dialect = mySql ? DnpDialect.MySql : oracle ? DnpDialect.Oracle : duck ? DnpDialect.DuckDb : DnpDialect.Iso;
+        singleton.Dialect = mySql ? DnpDialect.MySql : oracle ? DnpDialect.Oracle : duck ? DnpDialect.DuckDb : firebird ? DnpDialect.Firebird : DnpDialect.Iso;
         // Without a schema, EF means that of the connection
-        var normal = Query(connection, mySql ? "SELECT DATABASE()" : oracle ? "SELECT CURRENT_SCHEMA FROM DUAL" : "VALUES (CURRENT_SCHEMA)").Single().Text(0);
+        var normal = firebird ? "" : Query(connection, mySql ? "SELECT DATABASE()" : oracle ? "SELECT CURRENT_SCHEMA FROM DUAL" : "VALUES (CURRENT_SCHEMA)").Single().Text(0);
         var model = new DatabaseModel { DatabaseName = connection.Database };
         var tables = new Dictionary<(string Schema, string Name), DatabaseTable>();
         var wanted = new Filter(options);
 
-        foreach (var r in Query(connection, "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE UPPER(TABLE_SCHEMA) NOT IN ('INFORMATION_SCHEMA', 'PG_CATALOG') ORDER BY 1, 2"))
+        foreach (var r in Query(connection, firebird ? FirebirdTables : "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE UPPER(TABLE_SCHEMA) NOT IN ('INFORMATION_SCHEMA', 'PG_CATALOG') ORDER BY 1, 2"))
         {
             var (schema, name) = (r.Text(0), r.Text(1));
             if (name == HistoryRepository.DefaultTableName || !wanted.Has(schema, name)) continue;
@@ -56,7 +57,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         }
         foreach (var missing in wanted.Unused()) logger.Logger.LogWarning("There is no {What}, so nothing was made for it.", missing);
 
-        foreach (var r in Query(connection, mySql ? MySqlColumns : duck ? DuckDbColumns : """
+        foreach (var r in Query(connection, mySql ? MySqlColumns : duck ? DuckDbColumns : firebird ? FirebirdColumns : """
             SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, IS_IDENTITY, GENERATION_EXPRESSION
             FROM INFORMATION_SCHEMA.COLUMNS WHERE UPPER(TABLE_SCHEMA) NOT IN ('INFORMATION_SCHEMA', 'PG_CATALOG') ORDER BY 1, 2, ORDINAL_POSITION
             """))
@@ -76,10 +77,10 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         }
 
         var constraints = new Dictionary<(string, string, string), string>();
-        foreach (var r in Query(connection, "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, CONSTRAINT_TYPE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE')"))
+        foreach (var r in Query(connection, firebird ? FirebirdConstraints : "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, CONSTRAINT_TYPE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE')"))
             constraints[(r.Text(0), r.Text(1), r.Text(2))] = r.Text(3);
 
-        var indexes = Query(connection, mySql ? MySqlIndexes : duck ? DuckDbIndexes : """
+        var indexes = Query(connection, mySql ? MySqlIndexes : duck ? DuckDbIndexes : firebird ? FirebirdIndexes : """
             SELECT i.TABLE_SCHEMA, i.TABLE_NAME, i.INDEX_NAME, i.IS_UNIQUE, i.IS_CONSTRAINT, c.COLUMN_NAME
             FROM INFORMATION_SCHEMA.INDEXES i JOIN INFORMATION_SCHEMA.INDEX_COLUMNS c
               ON c.TABLE_SCHEMA = i.TABLE_SCHEMA AND c.TABLE_NAME = i.TABLE_NAME AND c.INDEX_NAME = i.INDEX_NAME
@@ -95,6 +96,11 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
             {
                 var index = new DatabaseIndex { Table = table, Name = group.Key.Name, IsUnique = group.First().Text(3) == "YES" };
                 foreach (var c in columns) index.Columns.Add(c);
+                if (firebird)
+                {
+                    index.Filter = group.First().Maybe(6);
+                    if (group.First().Text(7) == "YES") foreach (var _ in columns) index.IsDescending.Add(true);
+                }
                 table.Indexes.Add(index);
             }
             else if (constraints[group.Key] == "PRIMARY KEY")
@@ -110,7 +116,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
             }
         }
 
-        var foreign = Query(connection, mySql ? MySqlKeys : duck ? DuckDbKeys : """
+        var foreign = Query(connection, mySql ? MySqlKeys : duck ? DuckDbKeys : firebird ? FirebirdKeys : """
             SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME, DELETE_RULE
             FROM INFORMATION_SCHEMA.FOREIGN_KEY_COLUMNS ORDER BY 1, 2, 3, ORDINAL_POSITION
             """);
@@ -143,7 +149,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
             table.ForeignKeys.Add(key);
         }
 
-        foreach (var r in mySql ? [] : Query(connection, duck ? DuckDbSequences : $"SELECT SEQUENCE_SCHEMA, SEQUENCE_NAME, DATA_TYPE, START_VALUE, MINIMUM_VALUE, MAXIMUM_VALUE, {(oracle ? "\"INCREMENT\"" : "INCREMENT")}, CYCLE_OPTION FROM INFORMATION_SCHEMA.SEQUENCES ORDER BY 1, 2"))
+        foreach (var r in mySql ? [] : Query(connection, duck ? DuckDbSequences : firebird ? FirebirdSequences : $"SELECT SEQUENCE_SCHEMA, SEQUENCE_NAME, DATA_TYPE, START_VALUE, MINIMUM_VALUE, MAXIMUM_VALUE, {(oracle ? "\"INCREMENT\"" : "INCREMENT")}, CYCLE_OPTION FROM INFORMATION_SCHEMA.SEQUENCES ORDER BY 1, 2"))
         {
             if (!wanted.HasSchema(r.Text(0))) continue;
             var (type, start, min, max, step) = (oracle ? "NUMBER(19)" : r.Text(2), r.Number(3), r.Number(4), r.Number(5), r.Number(6));
@@ -204,6 +210,51 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         """;
 
     private const string DuckDbSequences = "SELECT schema_name, sequence_name, 'BIGINT', start_value, min_value, max_value, increment_by, CASE WHEN cycle THEN 'YES' ELSE 'NO' END FROM duckdb_sequences() ORDER BY 1, 2";
+
+    // ---- And Firebird, which has no schemas
+
+    private const string FirebirdTables = """
+        SELECT '', TRIM(RDB$RELATION_NAME), CASE WHEN RDB$VIEW_BLR IS NULL THEN 'TABLE' ELSE CAST('VIEW' AS VARCHAR(5)) END FROM RDB$RELATIONS WHERE COALESCE(RDB$SYSTEM_FLAG, 0) = 0 ORDER BY 2
+        """;
+
+    // The type of a domain stands for the domain
+    private const string FirebirdColumns = """
+        SELECT '', TRIM(c.RDB$RELATION_NAME), TRIM(c.RDB$FIELD_NAME),
+            CASE WHEN f.RDB$FIELD_TYPE IN (7, 8, 16, 26) AND (f.RDB$FIELD_SUB_TYPE IN (1, 2) OR f.RDB$FIELD_SCALE < 0)
+                THEN IIF(f.RDB$FIELD_SUB_TYPE = 2, 'DECIMAL(', 'NUMERIC(') || COALESCE(NULLIF(f.RDB$FIELD_PRECISION, 0), DECODE(f.RDB$FIELD_TYPE, 7, 4, 8, 9, 16, 18, 38)) || ',' || -f.RDB$FIELD_SCALE || ')'
+            ELSE TRIM(DECODE(f.RDB$FIELD_TYPE, 7, 'SMALLINT', 8, 'INTEGER', 10, 'FLOAT', 12, 'DATE', 13, 'TIME', 16, 'BIGINT', 23, 'BOOLEAN', 24, 'DECFLOAT(16)', 25, 'DECFLOAT(34)', 26, 'INT128', 27, 'DOUBLE PRECISION',
+                28, 'TIME WITH TIME ZONE', 29, 'TIMESTAMP WITH TIME ZONE', 35, 'TIMESTAMP', 261, IIF(f.RDB$FIELD_SUB_TYPE = 1, 'BLOB SUB_TYPE TEXT', 'BLOB SUB_TYPE BINARY'),
+                14, 'CHAR(' || COALESCE(f.RDB$CHARACTER_LENGTH, f.RDB$FIELD_LENGTH) || ')', 37, 'VARCHAR(' || COALESCE(f.RDB$CHARACTER_LENGTH, f.RDB$FIELD_LENGTH) || ')'))
+                || TRIM(TRAILING FROM IIF(f.RDB$FIELD_TYPE IN (14, 37) AND f.RDB$CHARACTER_SET_ID = 1, ' CHARACTER SET OCTETS', '')) END,
+            IIF(COALESCE(c.RDB$NULL_FLAG, f.RDB$NULL_FLAG, 0) = 1, 'NO', CAST('YES' AS VARCHAR(3))),
+            TRIM(SUBSTRING(COALESCE(c.RDB$DEFAULT_SOURCE, f.RDB$DEFAULT_SOURCE) FROM IIF(COALESCE(c.RDB$DEFAULT_SOURCE, f.RDB$DEFAULT_SOURCE) STARTING WITH '=', 2, 9))),
+            IIF(c.RDB$IDENTITY_TYPE IS NULL, 'NO', CAST('YES' AS VARCHAR(3))),
+            SUBSTRING(TRIM(f.RDB$COMPUTED_SOURCE) FROM 2 FOR CHAR_LENGTH(TRIM(f.RDB$COMPUTED_SOURCE)) - 2)
+        FROM RDB$RELATION_FIELDS c JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = c.RDB$FIELD_SOURCE
+        WHERE COALESCE(c.RDB$SYSTEM_FLAG, 0) = 0 ORDER BY 2, c.RDB$FIELD_POSITION
+        """;
+
+    private const string FirebirdConstraints = "SELECT '', TRIM(RDB$RELATION_NAME), TRIM(RDB$CONSTRAINT_NAME), TRIM(RDB$CONSTRAINT_TYPE) FROM RDB$RELATION_CONSTRAINTS WHERE RDB$CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE')";
+
+    // The index of a foreign key is part of that
+    private const string FirebirdIndexes = """
+        SELECT '', TRIM(i.RDB$RELATION_NAME), TRIM(COALESCE(k.RDB$CONSTRAINT_NAME, i.RDB$INDEX_NAME)), IIF(i.RDB$UNIQUE_FLAG = 1, 'YES', CAST('NO' AS VARCHAR(3))), IIF(k.RDB$CONSTRAINT_NAME IS NULL, 'NO', CAST('YES' AS VARCHAR(3))),
+            TRIM(s.RDB$FIELD_NAME), TRIM(SUBSTRING(i.RDB$CONDITION_SOURCE FROM 6)), IIF(i.RDB$INDEX_TYPE = 1, 'YES', CAST('NO' AS VARCHAR(3)))
+        FROM RDB$INDICES i LEFT JOIN RDB$INDEX_SEGMENTS s ON s.RDB$INDEX_NAME = i.RDB$INDEX_NAME LEFT JOIN RDB$RELATION_CONSTRAINTS k ON k.RDB$INDEX_NAME = i.RDB$INDEX_NAME
+        WHERE COALESCE(i.RDB$SYSTEM_FLAG, 0) = 0 AND (k.RDB$CONSTRAINT_TYPE IS NULL OR k.RDB$CONSTRAINT_TYPE <> 'FOREIGN KEY') ORDER BY 2, 3, s.RDB$FIELD_POSITION
+        """;
+
+    private const string FirebirdKeys = """
+        SELECT '', TRIM(k.RDB$RELATION_NAME), TRIM(k.RDB$CONSTRAINT_NAME), TRIM(s.RDB$FIELD_NAME), '', TRIM(p.RDB$RELATION_NAME), TRIM(t.RDB$FIELD_NAME), TRIM(r.RDB$DELETE_RULE)
+        FROM RDB$RELATION_CONSTRAINTS k JOIN RDB$REF_CONSTRAINTS r ON r.RDB$CONSTRAINT_NAME = k.RDB$CONSTRAINT_NAME JOIN RDB$RELATION_CONSTRAINTS p ON p.RDB$CONSTRAINT_NAME = r.RDB$CONST_NAME_UQ
+            JOIN RDB$INDEX_SEGMENTS s ON s.RDB$INDEX_NAME = k.RDB$INDEX_NAME JOIN RDB$INDEX_SEGMENTS t ON t.RDB$INDEX_NAME = p.RDB$INDEX_NAME AND t.RDB$FIELD_POSITION = s.RDB$FIELD_POSITION
+        WHERE k.RDB$CONSTRAINT_TYPE = 'FOREIGN KEY' ORDER BY 2, 3, s.RDB$FIELD_POSITION
+        """;
+
+    private const string FirebirdSequences = """
+        SELECT '', TRIM(RDB$GENERATOR_NAME), 'BIGINT', COALESCE(RDB$INITIAL_VALUE, 1), CAST(-9223372036854775808 AS BIGINT), 9223372036854775807, RDB$GENERATOR_INCREMENT, 'NO' FROM RDB$GENERATORS
+        WHERE COALESCE(RDB$SYSTEM_FLAG, 0) = 0 ORDER BY 2
+        """;
 
     private static string? Short(string schema, string normal) => schema == normal ? null : schema;
     private static IEnumerable<IList<DatabaseColumn>> Keys(DatabaseTable t) =>

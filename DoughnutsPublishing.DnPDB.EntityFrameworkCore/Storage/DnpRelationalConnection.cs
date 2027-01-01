@@ -28,6 +28,6 @@ public sealed class DnpRelationalConnection(RelationalConnectionDependencies dep
         if (has == writes) return;
         DbConnection.Close();
         throw new InvalidOperationException(writes != DnpDialect.Iso ? $"The connection string says Dialect={writes.ToString().ToUpperInvariant()}, but the database has another dialect."
-            : $"The database has the dialect of {(has switch { DnpDialect.MySql => "MySQL", DnpDialect.Oracle => "Oracle", _ => "DuckDB" })}, for which EF Core writes other SQL. Add Dialect={has.ToString().ToUpperInvariant()} to the connection string.");
+            : $"The database has the dialect of {(has switch { DnpDialect.MySql => "MySQL", DnpDialect.Oracle => "Oracle", DnpDialect.Firebird => "Firebird", _ => "DuckDB" })}, for which EF Core writes other SQL. Add Dialect={has.ToString().ToUpperInvariant()} to the connection string.");
     }
 }

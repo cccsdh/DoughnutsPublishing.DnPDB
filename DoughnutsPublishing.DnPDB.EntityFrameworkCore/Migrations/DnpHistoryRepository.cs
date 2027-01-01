@@ -7,7 +7,7 @@ namespace DoughnutsPublishing.DnPDB.EntityFrameworkCore.Migrations;
 /// <summary>The table of applied migrations, and the lock that lets one migrator work at a time.</summary>
 public sealed class DnpHistoryRepository(HistoryRepositoryDependencies dependencies, DnpSingletonOptions options) : HistoryRepository(dependencies)
 {
-    protected override string ExistsSql => options.Oracle ? $"SELECT COUNT(*) FROM ALL_TABLES WHERE TABLE_NAME = {Literal(TableName)} AND OWNER = {(TableSchema == null ? "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" : Literal(TableSchema))}" : $"""
+    protected override string ExistsSql => options.Firebird ? $"SELECT COUNT(*) FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = {Literal(TableName)}" : options.Oracle ? $"SELECT COUNT(*) FROM ALL_TABLES WHERE TABLE_NAME = {Literal(TableName)} AND OWNER = {(TableSchema == null ? "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" : Literal(TableSchema))}" : $"""
         SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = {Literal(TableName)} AND TABLE_SCHEMA = {(TableSchema == null ? (options.MySql ? "DATABASE()" : "CURRENT_SCHEMA") : Literal(TableSchema))}
         """;
 
@@ -15,8 +15,10 @@ public sealed class DnpHistoryRepository(HistoryRepositoryDependencies dependenc
 
     protected override bool InterpretExistsResult(object? value) => Convert.ToInt64(value) > 0;
 
-    public override string GetCreateIfNotExistsScript() =>
-        GetCreateScript().Replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS").Replace("CREATE SCHEMA IF NOT EXISTS IF NOT EXISTS", "CREATE SCHEMA IF NOT EXISTS");
+    // Firebird has no IF NOT EXISTS
+    public override string GetCreateIfNotExistsScript() => options.Firebird
+        ? $"EXECUTE BLOCK AS BEGIN IF (NOT EXISTS (SELECT 1 FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = {Literal(TableName)})) THEN EXECUTE STATEMENT {Literal(GetCreateScript().Trim().TrimEnd(';'))}; END;{Environment.NewLine}"
+        : GetCreateScript().Replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS").Replace("CREATE SCHEMA IF NOT EXISTS IF NOT EXISTS", "CREATE SCHEMA IF NOT EXISTS");
 
     public override string GetBeginIfNotExistsScript(string migrationId) => throw NoConditions();
     public override string GetBeginIfExistsScript(string migrationId) => throw NoConditions();

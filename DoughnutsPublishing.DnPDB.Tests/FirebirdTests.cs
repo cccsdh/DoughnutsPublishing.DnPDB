@@ -356,6 +356,20 @@ public class FirebirdTests
     }
 
     [TestMethod]
+    public void TheExampleInTheDocumentationWorks()
+    {
+        using var db = new DnpDbConnection("Database=:memory:;Dialect=FIREBIRD");
+        db.Open();
+        var folder = AppContext.BaseDirectory;
+        while (!Directory.Exists(Path.Combine(folder, "docs"))) folder = Path.GetDirectoryName(folder)!;
+        var text = File.ReadAllText(Path.Combine(folder, "docs", "dialects.md"));
+        var from = text.IndexOf("CREATE DOMAIN", text.IndexOf("## Firebird", StringComparison.Ordinal), StringComparison.Ordinal);
+        db.Execute(text[from..text.IndexOf("\"\"\")", from, StringComparison.Ordinal)]);
+        Assert.AreEqual("A1", Scalar(db, "SELECT code FROM p_open(5) WHERE id = 1"));
+        Assert.AreEqual(10L, Scalar(db, "SELECT total FROM orders WHERE due > CURRENT_DATE"));
+    }
+
+    [TestMethod]
     public void FilesKeepTriggersAndPackages()
     {
         var file = Path.Combine(Path.GetTempPath(), $"dnpdb-{Guid.NewGuid():N}.db");

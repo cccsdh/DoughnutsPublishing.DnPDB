@@ -37,7 +37,7 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
     protected override string GetOperator(SqlBinaryExpression binary) =>
         binary.OperatorType == ExpressionType.Add && binary.Type == typeof(string) ? " || " : base.GetOperator(binary);
 
-    private readonly bool _mySql = options.MySql, _oracle = options.Oracle, _duck = options.Duck;
+    private readonly bool _mySql = options.MySql, _oracle = options.Oracle, _duck = options.Duck, _firebird = options.Firebird;
 
     // Oracle has no AS before the alias of a table
     protected override string AliasSeparator => _oracle ? " " : base.AliasSeparator;
@@ -47,6 +47,7 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
 
     protected override Expression VisitSqlFunction(SqlFunctionExpression function)
     {
+        if (_firebird) function = FirebirdForms.Of(function);
         var name = _mySql ? MySqlForms.Of(function) : _oracle ? OracleForms.Of(function) : _duck ? DuckDbForms.Of(function) : function.Name;
         if (!name.StartsWith(Form.Mark)) return base.VisitSqlFunction(name == function.Name ? function : new SqlFunctionExpression(name, function.Arguments ?? [], function.IsNullable, function.ArgumentsPropagateNullability ?? [], function.Type, function.TypeMapping));
         var form = name.AsSpan(1);
@@ -112,10 +113,22 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
         }
         switch (binary.OperatorType)
         {
+            // MOD rounds both sides there
+            case ExpressionType.Modulo when _firebird && !IsWhole(Nullable.GetUnderlyingType(binary.Type) ?? binary.Type):
+                Sql.Append("((");
+                Visit(binary.Left);
+                Sql.Append(") - TRUNC((");
+                Visit(binary.Left);
+                Sql.Append(") / (");
+                Visit(binary.Right);
+                Sql.Append(")) * (");
+                Visit(binary.Right);
+                Sql.Append("))");
+                return binary;
             case ExpressionType.Modulo: return Call("MOD");
-            case ExpressionType.And when !isBool: return Call("BITAND");
-            case ExpressionType.Or when !isBool: return Call("BITOR");
-            case ExpressionType.ExclusiveOr when !isBool: return Call("BITXOR");
+            case ExpressionType.And when !isBool: return Call(_firebird ? "BIN_AND" : "BITAND");
+            case ExpressionType.Or when !isBool: return Call(_firebird ? "BIN_OR" : "BITOR");
+            case ExpressionType.ExclusiveOr when !isBool: return Call(_firebird ? "BIN_XOR" : "BITXOR");
             case ExpressionType.And: return Infix(" AND ");
             case ExpressionType.Or: return Infix(" OR ");
             case ExpressionType.ExclusiveOr: return Infix(" <> ");
@@ -205,7 +218,7 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
         }
     }
 
-    protected override Expression VisitSqlFragment(SqlFragmentExpression fragment) => base.VisitSqlFragment(_mySql ? new SqlFragmentExpression(MySqlForms.Of(fragment)) : _oracle ? new SqlFragmentExpression(OracleForms.Of(fragment)) : _duck ? new SqlFragmentExpression(DuckDbForms.Of(fragment)) : fragment);
+    protected override Expression VisitSqlFragment(SqlFragmentExpression fragment) => base.VisitSqlFragment(_mySql ? new SqlFragmentExpression(MySqlForms.Of(fragment)) : _oracle ? new SqlFragmentExpression(OracleForms.Of(fragment)) : _duck ? new SqlFragmentExpression(DuckDbForms.Of(fragment)) : _firebird ? new SqlFragmentExpression(FirebirdForms.Of(fragment)) : fragment);
 
     protected override Expression VisitSqlUnary(SqlUnaryExpression unary)
     {
@@ -214,7 +227,7 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
         switch (unary.OperatorType)
         {
             // CAST rounds there, which one in C# does not
-            case ExpressionType.Convert when (_oracle || _duck) && unary.TypeMapping != null && IsWhole(Nullable.GetUnderlyingType(unary.Type) ?? unary.Type) && (from == typeof(decimal) || from == typeof(double) || from == typeof(float)):
+            case ExpressionType.Convert when (_oracle || _duck || _firebird) && unary.TypeMapping != null && IsWhole(Nullable.GetUnderlyingType(unary.Type) ?? unary.Type) && (from == typeof(decimal) || from == typeof(double) || from == typeof(float)):
                 Sql.Append("CAST(TRUNC(");
                 Visit(unary.Operand);
                 Sql.Append(") AS ").Append(Target(unary)).Append(")");
@@ -225,7 +238,7 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
                 Sql.Append("))");
                 return unary;
             case ExpressionType.Not or ExpressionType.OnesComplement when !IsBool(unary.Type):
-                Sql.Append("BITNOT(");
+                Sql.Append(_firebird ? "BIN_NOT(" : "BITNOT(");
                 Visit(unary.Operand);
                 Sql.Append(")");
                 return unary;
@@ -254,7 +267,12 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
                 }
                 Sql.Append(")");
                 return unary;
-            case ExpressionType.Convert when _oracle && unary.TypeMapping != null && !IsBool(unary.Type):
+            case ExpressionType.Convert when _firebird && from == typeof(Guid) && unary.Type == typeof(string):
+                Sql.Append("LOWER(UUID_TO_CHAR(");
+                Visit(unary.Operand);
+                Sql.Append("))");
+                return unary;
+            case ExpressionType.Convert when (_oracle || _firebird) && unary.TypeMapping != null && !IsBool(unary.Type):
                 Sql.Append("CAST(");
                 Visit(unary.Operand);
                 Sql.Append(" AS ").Append(Target(unary)).Append(")");
@@ -263,10 +281,48 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
         }
     }
 
-    private string Target(SqlExpression e) => _oracle ? OracleTypes.InCast(e.TypeMapping!) : e.TypeMapping!.ClrType == typeof(decimal) ? "DECFLOAT" : e.TypeMapping.StoreType;
+    private string Target(SqlExpression e) => _oracle ? OracleTypes.InCast(e.TypeMapping!) : _firebird ? FirebirdTypes.InCast(e.TypeMapping!) : e.TypeMapping!.ClrType == typeof(decimal) ? "DECFLOAT" : e.TypeMapping.StoreType;
+
+    // The columns of a derived table need names in Firebird
+    private bool _named, _operand;
+    private int _unnamed;
+
+    protected override Expression VisitSelect(SelectExpression select)
+    {
+        if (!_firebird) return base.VisitSelect(select);
+        var before = (_named, _operand, _unnamed);
+        (_named, _operand, _unnamed) = (select.Alias != null || _operand, false, 0);
+        try { return base.VisitSelect(select); }
+        finally { (_named, _operand, _unnamed) = before; }
+    }
+
+    protected override void GenerateEmptyProjection(SelectExpression select)
+    {
+        base.GenerateEmptyProjection(select);
+        if (_firebird && _named) Sql.Append(AliasSeparator).Append(Dependencies.SqlGenerationHelper.DelimitIdentifier("c"));
+    }
+
+    protected override void GenerateSetOperation(SetOperationBase operation)
+    {
+        _operand = true;
+        try { base.GenerateSetOperation(operation); }
+        finally { _operand = false; }
+    }
+
+    // A literal is CHAR in Firebird, and the shorter of two would get spaces
+    private SqlExpression Varying(SqlExpression e) => e is SqlConstantExpression { Value: string s, TypeMapping: { } type }
+        ? new SqlFunctionExpression($"$CAST({{0}} AS VARCHAR({Math.Max(s.Length, 1)}))", [e], false, [false], typeof(string), type) : e;
+
+    protected override Expression VisitCase(CaseExpression c) =>
+        base.VisitCase(_firebird ? c.Update(c.Operand, [.. c.WhenClauses.Select(w => new CaseWhenClause(w.Test, Varying(w.Result)))], c.ElseResult == null ? null : Varying(c.ElseResult)) : c);
 
     protected override Expression VisitProjection(ProjectionExpression projection)
     {
+        if (_firebird)
+        {
+            projection = new ProjectionExpression(Varying(projection.Expression), projection.Alias);
+            if (_named && projection.Alias.Length == 0 && projection.Expression is not ColumnExpression) projection = new ProjectionExpression(projection.Expression, "c" + _unnamed++);
+        }
         // A parameter that is NULL has no type of its own
         if (projection.Expression is not SqlParameterExpression { TypeMapping: not null } parameter) return base.VisitProjection(projection);
         Sql.Append("CAST(");
@@ -279,9 +335,37 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
     // As .NET has it, NULL comes before all else. In Oracle and DuckDB it is last
     protected override Expression VisitOrdering(OrderingExpression ordering)
     {
+        if (_firebird && ordering.Expression is (SqlConstantExpression or SqlParameterExpression))
+        {
+            Sql.Append("(SELECT 1 FROM RDB$DATABASE)");
+            return ordering;
+        }
         var made = base.VisitOrdering(ordering);
         if ((_oracle || _duck) && ordering.Expression is not (ColumnExpression { IsNullable: false } or SqlConstantExpression or SqlParameterExpression)) Sql.Append(ordering.IsAscending ? " NULLS FIRST" : " NULLS LAST");
         return made;
+    }
+
+    protected override void GeneratePseudoFromClause()
+    {
+        if (_firebird) Sql.AppendLine().Append("FROM RDB$DATABASE");
+        else base.GeneratePseudoFromClause();
+    }
+
+    // Firebird has no VALUES as a table
+    protected override void GenerateValues(ValuesExpression values)
+    {
+        if (!_firebird || values.RowValues == null) { base.GenerateValues(values); return; }
+        foreach (var (i, row) in values.RowValues.Index())
+        {
+            Sql.Append(i > 0 ? " UNION ALL SELECT " : "SELECT ");
+            foreach (var (j, value) in row.Values.Index())
+            {
+                if (j > 0) Sql.Append(", ");
+                Visit(value);
+                if (i == 0) Sql.Append(AliasSeparator).Append(Dependencies.SqlGenerationHelper.DelimitIdentifier(values.ColumnNames[j]));
+            }
+            Sql.Append(" FROM RDB$DATABASE");
+        }
     }
 
     protected override Expression VisitCrossApply(CrossApplyExpression apply)

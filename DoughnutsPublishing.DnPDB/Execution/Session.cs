@@ -600,11 +600,14 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
             if (!Dialect.Duck) (c.Before, c.Late) = (before, []);
             foreach (var op in plan.First) foreach (var _ in op.Run(c)) { }
         }
-        var count = plan.Change?.Execute(c).Count;
+        if (plan.Change?.Execute(c).Count is { } n)
+        {
+            if (c.Late != null) foreach (var check in c.Late) check();
+            return new StatementResult(n);
+        }
         var rows = new List<SqlValue[]>();
-        if (count == null) using (var e = Rows(plan, c)) while (e.MoveNext()) rows.Add(e.Current);
-        foreach (var check in c.Late ?? []) check();
-        if (count is { } n) return new StatementResult(n);
+        using (var e = Rows(plan, c)) while (e.MoveNext()) rows.Add(e.Current);
+        if (c.Late != null) foreach (var check in c.Late) check();
         return new StatementResult(s is ChangeStatement ? rows.Count : -1, plan.Cols, rows.GetEnumerator());
     }
 

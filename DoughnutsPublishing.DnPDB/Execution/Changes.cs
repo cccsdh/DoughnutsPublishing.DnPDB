@@ -8,10 +8,17 @@ internal sealed class TableRules
     private readonly (int Column, X Value)[] _generated;
     private readonly (string Name, X Condition)[] _checks;
     private readonly int _caches;
+    /// <summary>The column that counts the versions of a row.</summary>
+    public int Versioned { get; }
+    // Looked up once: every value that is written asks for them
+    private readonly bool _converted, _plain;
 
     public TableRules(TableDef t, Root root)
     {
         var dialect = root.Catalog.Dialect;
+        Versioned = Array.FindIndex(t.Columns, x => x.Type.Variant == Variant.RowVersion);
+        _converted = dialect.MySql || dialect.Oracle || dialect.Duck || dialect.Firebird;
+        _plain = ReferenceEquals(t.Dialect, Dialect.Iso);
         var b = new Binder(root, t.Schema, [], false);
         var slot = b.NewSlot();
         var row = RowOf(t, slot);
@@ -113,11 +120,12 @@ internal sealed class TableRules
         }
         if (c is { Default: null, Nullable: false, Generated: null } && data.Def.Dialect.MySql)
             return rules.Fit == Fit.Strict && c.Type is not { Code: SqlTypeCode.Enum, Variant: Variant.None } ? throw Err.Make("HY000", $"Field '{c.Name}' doesn't have a default value.").As(1364) : MySqlText.Implicit(c);
-        return data.Def.Rules(rules.Root)._defaults[column] is { } x ? Stored(x.Eval(rules), c, rules) : SqlValue.Null;
+        var all = data.Def.Rules(rules.Root);
+        return all._defaults[column] is { } x ? all.Stored(x.Eval(rules), c, rules) : SqlValue.Null;
     }
 
-    /// <summary>A value on its way into a column. In MySQL, the binder has converted it already.</summary>
-    public static SqlValue Stored(in SqlValue v, ColumnDef c, Ctx rules) => rules.Root.Catalog.Dialect is { MySql: true } or { Oracle: true } or { Duck: true } or { Firebird: true } ? v : Convert.Store(v, c.Type, c.Name, rules.Zone);
+    /// <summary>A value on its way into a column. In some dialects, the binder has converted it already.</summary>
+    public SqlValue Stored(in SqlValue v, ColumnDef c, Ctx rules) => _converted ? v : Convert.Store(v, c.Type, c.Name, rules.Zone);
 
     /// <summary>Fills in generated columns.</summary>
     public void Compute(Ctx rules, TableDef t, SqlValue[] row)
@@ -125,7 +133,7 @@ internal sealed class TableRules
         rules.Rows[0] = row;
         foreach (var (column, x) in _generated) row[column] = Stored(x.Eval(rules), t.Columns[column], rules);
         // Everything that is written comes by here, so that all strings in tables are marked alike
-        t.Own(row);
+        if (!_plain) t.Own(row);
     }
 
     /// <summary>Fills in generated columns and tests the row.</summary>
@@ -144,7 +152,8 @@ internal sealed class TableRules
 /// <summary>Writes rows for one statement, follows foreign keys, and at the end checks that they hold.</summary>
 internal sealed class Writer(Ctx c)
 {
-    private readonly List<Action> _checks = [];
+    // Most statements need none of these lists
+    private List<Action>? _checks, _follow, _events;
     private readonly bool _free = c.Session.IsReplica || c.Session.SkipsReferences;
 
     // ---- Triggers fire after the change, and so does what foreign keys do then
@@ -152,8 +161,7 @@ internal sealed class Writer(Ctx c)
     public Ctx Context => c;
     /// <summary>Whether to follow foreign keys only at the end.</summary>
     public bool Waits { get; set; }
-    private readonly List<Action> _follow = [], _events = [];
-    public void Queue(Action fire) => _events.Add(fire);
+    public void Queue(Action fire) => (_events ??= []).Add(fire);
 
     private void Log(TableDef t, SqlValue[] row, bool deleted) { if (t.Id >= 0) c.Root.Log?.Add((t.Id, row, deleted)); }
 
@@ -165,15 +173,24 @@ internal sealed class Writer(Ctx c)
             data.Insert(row);
             Log(t, row, false);
         }
-        foreach (var f in t.Foreign) if (!f.Disabled && !_free) Later(f, () => CheckTargets(t, f, rows), w => w.CheckTargets(t, f, w.Still(t, rows)));
-        Keys(t, rows);
+        foreach (var f in t.Foreign) if (!f.Disabled && !_free) Later(t, f, rows);
+        if (Array.Exists(t.Indexes, i => i.Deferrable)) Keys(t, rows);
     }
 
     // At the end of the statement, or if the constraint is deferred, of the transaction
     private void Later(ForeignDef f, Action now, Action<Writer> late)
     {
         if (f.Deferrable && c.Session.IsDeferred(f.Name, f.Deferred)) c.Session.Defer(f.Name, late);
-        else _checks.Add(now);
+        else (_checks ??= []).Add(now);
+    }
+
+    private void Later(TableDef t, ForeignDef f, List<SqlValue[]> rows)
+    {
+        if (f.Deferrable && c.Session.IsDeferred(f.Name, f.Deferred)) Defer(c.Session, t, f, rows);
+        else (_checks ??= []).Add(() => CheckTargets(t, f, rows));
+
+        // Apart, so that the usual way does not pay for it
+        static void Defer(Session session, TableDef t, ForeignDef f, List<SqlValue[]> rows) => session.Defer(f.Name, w => w.CheckTargets(t, f, w.Still(t, rows)));
     }
 
     private void Keys(TableDef t, List<SqlValue[]> rows)
@@ -183,7 +200,7 @@ internal sealed class Writer(Ctx c)
             if (t.Indexes[i] is not { Unique: true, Deferrable: true } index) continue;
             var at = i;
             if (c.Session.IsDeferred(index.Name, index.Deferred)) c.Session.Defer(index.Name, w => w.CheckAlone(t, at, w.Still(t, rows)));
-            else _checks.Add(() => CheckAlone(t, at, Still(t, rows)));
+            else (_checks ??= []).Add(() => CheckAlone(t, at, Still(t, rows)));
         }
     }
 
@@ -235,7 +252,7 @@ internal sealed class Writer(Ctx c)
         {
             if (f.Disabled || _free) continue;
             var moved = changes.Where(p => Differs(p.Old, p.New, f.Columns)).Select(p => p.New).ToList();
-            if (moved.Count > 0) Later(f, () => CheckTargets(t, f, moved), w => w.CheckTargets(t, f, w.Still(t, moved)));
+            if (moved.Count > 0) Later(t, f, moved);
         }
         if (Array.Exists(t.Indexes, i => i.Deferrable)) Keys(t, changes.ConvertAll(p => p.New));
         foreach (var (child, f) in c.Root.CatalogOf(t.Id).ReferencesTo(t.Id))
@@ -246,22 +263,22 @@ internal sealed class Writer(Ctx c)
         }
     }
 
-    private void After(Action follow) { if (Waits) _follow.Add(follow); else follow(); }
+    private void After(Action follow) { if (Waits) (_follow ??= []).Add(follow); else follow(); }
 
     /// <summary>Runs the checks that wait for the end of the statement.</summary>
     public void Finish()
     {
         // These lists can grow while they are worked through
-        for (var i = 0; i < _follow.Count; i++) _follow[i]();
-        _follow.Clear();
-        if (c.Late != null) c.Late.AddRange([.. _checks, .. _events]);
+        for (var i = 0; i < _follow?.Count; i++) _follow[i]();
+        _follow?.Clear();
+        if (c.Late != null) c.Late.AddRange([.. _checks ?? [], .. _events ?? []]);
         else
         {
-            foreach (var check in _checks) check();
-            for (var i = 0; i < _events.Count; i++) _events[i]();
+            for (var i = 0; i < _checks?.Count; i++) _checks[i]();
+            for (var i = 0; i < _events?.Count; i++) _events[i]();
         }
-        _checks.Clear();
-        _events.Clear();
+        _checks?.Clear();
+        _events?.Clear();
     }
 
     private static bool Differs(SqlValue[] a, SqlValue[] b, int[] columns) => Array.Exists(columns, i => !SqlValue.Same(a[i], b[i]));
@@ -423,7 +440,8 @@ internal sealed class Writer(Ctx c)
 internal sealed record ChangeResult(int Count, List<SqlValue[]> Old, List<SqlValue[]> New)
 {
     /// <summary>What OUTPUT shows.</summary>
-    public List<SqlValue[]> Shown { get; init; } = [];
+    public List<SqlValue[]> Shown { get; init; } = Nothing;
+    private static readonly List<SqlValue[]> Nothing = [];
 }
 
 internal abstract class ChangePlan(TableDef table)
@@ -513,8 +531,8 @@ internal sealed class RowMaker
     public RowMaker(Ctx c, TableDef table)
     {
         _table = table;
-        _versioned = Array.FindIndex(table.Columns, x => x.Type.Variant == Variant.RowVersion);
         _rules = table.Rules(c.Root);
+        _versioned = _rules.Versioned;
         _mysql = table.Dialect.MySql;
         _c = _rules.Begin(c);
         _data = c.Root.Table(table.Id);
@@ -579,7 +597,7 @@ internal sealed class RowMaker
             // Here, NULL and 0 ask for the next number
             if (column.Stored && _table.Dialect.Oracle && values[i].IsNull) continue;
             if (column.Identity != null && _mysql && (values[i].IsNull || values[i].AsDouble == 0 && !_c.Session.KeepsZero)) continue;
-            row[k] = TableRules.Stored(values[i], column, _c);
+            row[k] = _rules.Stored(values[i], column, _c);
             given[k] = true;
             if (column.Identity is { } identity && !row[k].IsNull && !_c.Root.Catalog.Dialect.IdentityStays) _data.Identity!.Pass(SequenceState.Whole(row[k]), identity.Increment);
         }
@@ -619,7 +637,7 @@ internal sealed class RowMaker
         {
             var column = _table.Columns[k];
             if (column.Generated != null) continue;
-            row[k] = value == null ? TableRules.Default(_c, _data, k) : TableRules.Stored(value.Eval(c), column, _c);
+            row[k] = value == null ? TableRules.Default(_c, _data, k) : _rules.Stored(value.Eval(c), column, _c);
         }
         if (_mysql && slot >= 0) c.Rows[slot] = old;
         if (_mysql) _rules.Touch(_c, old, row, set);

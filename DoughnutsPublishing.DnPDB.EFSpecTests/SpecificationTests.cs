@@ -222,7 +222,7 @@ public partial class UpdatesTests(UpdatesTests.UpdatesFixture fixture) : Updates
         protected override void OnModelCreating(ModelBuilder model, DbContext context)
         {
             base.OnModelCreating(model, context);
-            model.Entity<ProductBase>().Property(p => p.Id).HasDefaultValueSql(DnpTestStore.MySql ? "UUID()" : DnpTestStore.Oracle ? "SYS_GUID()" : "RANDOM_UUID()");
+            model.Entity<ProductBase>().Property(p => p.Id).HasDefaultValueSql(DnpTestStore.MySql ? "UUID()" : DnpTestStore.Oracle ? "SYS_GUID()" : DnpTestStore.Firebird ? "GEN_UUID()" : "RANDOM_UUID()");
         }
 
         protected override ITestStoreFactory TestStoreFactory => DnpTestStoreFactory.Instance;

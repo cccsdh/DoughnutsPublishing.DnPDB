@@ -16,7 +16,8 @@ public sealed class DnpTestStore(string name, bool shared) : RelationalTestStore
     protected override string CloseDelimiter => MySql ? "`" : base.CloseDelimiter;
     internal static bool MySql => Dialect.EndsWith("=MYSQL");
     internal static bool Oracle => Dialect.EndsWith("=ORACLE");
-    internal static string InDialect(string sql) => Oracle ? sql.Replace("VARCHAR", "VARCHAR2(100)").Replace("ADD COLUMN", "ADD") : MySql ? sql.Replace('"', '`').Replace("VARCHAR", "VARCHAR(100)") : sql;
+    internal static bool Firebird => Dialect.EndsWith("=FIREBIRD");
+    internal static string InDialect(string sql) => Firebird ? sql.Replace("VARCHAR", "VARCHAR(100)").Replace("ADD COLUMN", "ADD") : Oracle ? sql.Replace("VARCHAR", "VARCHAR2(100)").Replace("ADD COLUMN", "ADD") : MySql ? sql.Replace('"', '`').Replace("VARCHAR", "VARCHAR(100)") : sql;
     private static readonly string Dialect = Environment.GetEnvironmentVariable("DNPDB_DIALECT") is { Length: > 0 } dialect ? ";Dialect=" + dialect : "";
 
     protected override async Task InitializeAsync(Func<DbContext> createContext, Func<DbContext, Task>? seed, Func<DbContext, Task>? clean)

@@ -38,7 +38,7 @@ Unsupported syntax fails with an `SQLSTATE` and a message, usually `0A000`; it i
 | F501 | `SQL_FEATURES` view | No. This document instead |
 | F812 | Basic flagging | Partial: `Strict=true` rejects extensions |
 | S011 | Distinct types | No |
-| T321 | Functions and procedures | No; only with a [dialect](dialects.md): procedures with that of SQL Server, both with those of PostgreSQL, MySQL and Oracle, and macros with that of DuckDB |
+| T321 | Functions and procedures | No; only with a [dialect](dialects.md): procedures with that of SQL Server, both with those of PostgreSQL, MySQL, Oracle and Firebird, and macros with that of DuckDB |
 | T631 | `IN` with one value | Yes |
 
 `INFORMATION_SCHEMA` has `SCHEMATA`, `TABLES`, `VIEWS`, `COLUMNS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`,
@@ -143,6 +143,8 @@ A passing test does not always mean that DnPDB does what the original test wants
 | `Concat_and_json_scalar` | An exception | JSON documents are not supported |
 | `SaveChanges_uses_ambient_transaction`, `..._enlisted_transaction` | An exception | No `System.Transactions` |
 | `StoreValueGeneration` | One command for each row | `SaveChanges` does not combine commands |
+
+On the Firebird dialect (`DNPDB_DIALECT=FIREBIRD`), 8,338 pass and 216 fail. Of those, 202 need more than the 4 decimals that Firebird's times have, and 8 send a `SELECT` without `FROM`, which is an error in Firebird. The other 6 need a `TimeSpan` that is a duration, `string.Join` in an order, a check of unique indexes at the end of several statements, or a `float` that is rounded when it becomes a `decimal`.
 
 These are skipped. Microsoft's suite skips the others itself.
 

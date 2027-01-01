@@ -106,11 +106,12 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
         var hasDefault = !isIdentity && (operation.DefaultValue != null || operation.DefaultValueSql != null);
         var sameDefault = hadDefault == hasDefault && Equals(old.DefaultValue, operation.DefaultValue) && old.DefaultValueSql == operation.DefaultValueSql;
 
+        if (options.Firebird && isIdentity && !wasIdentity) throw new NotSupportedException($"Firebird cannot make the existing column '{operation.Name}' an identity.");
         if (options.Duck && wasIdentity != isIdentity) throw new NotSupportedException($"DuckDB cannot make the existing column '{operation.Name}' an identity, or end that.");
         if (wasIdentity && !isIdentity) Change("DROP IDENTITY");
         // The old default may not suit the new type
         if (hadDefault && (!sameDefault || type != oldType)) Change("DROP DEFAULT");
-        if (type != oldType) Change("SET DATA TYPE " + type);
+        if (type != oldType) Change((options.Firebird ? "TYPE " : "SET DATA TYPE ") + type);
         if (hasDefault && (!sameDefault || type != oldType))
             Change("SET DEFAULT " + (operation.DefaultValueSql ?? Literal(operation.DefaultValue!, operation.ColumnType)));
         if (operation.IsNullable && !old.IsNullable) Change("DROP NOT NULL");
@@ -164,13 +165,14 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
     // Oracle does this whenever nothing else is said, and refuses the words
     protected override void ForeignKeyConstraint(AddForeignKeyOperation operation, IModel? model, MigrationCommandListBuilder builder)
     {
-        if (!options.Oracle) { base.ForeignKeyConstraint(operation, model, builder); return; }
-        if (operation.OnUpdate is not (ReferentialAction.NoAction or ReferentialAction.Restrict) || operation.OnDelete == ReferentialAction.SetDefault)
+        // Firebird lacks only RESTRICT
+        if (!options.Oracle && !options.Firebird) { base.ForeignKeyConstraint(operation, model, builder); return; }
+        if (options.Oracle && (operation.OnUpdate is not (ReferentialAction.NoAction or ReferentialAction.Restrict) || operation.OnDelete == ReferentialAction.SetDefault))
             throw new NotSupportedException($"Oracle has only ON DELETE CASCADE and SET NULL, and foreign key '{operation.Name}' needs more.");
         var (onDelete, onUpdate) = (operation.OnDelete, operation.OnUpdate);
         try
         {
-            operation.OnUpdate = ReferentialAction.NoAction;
+            if (options.Oracle || onUpdate == ReferentialAction.Restrict) operation.OnUpdate = ReferentialAction.NoAction;
             if (onDelete == ReferentialAction.Restrict) operation.OnDelete = ReferentialAction.NoAction;
             base.ForeignKeyConstraint(operation, model, builder);
         }
@@ -179,6 +181,7 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
 
     protected override void Generate(EnsureSchemaOperation operation, IModel? model, MigrationCommandListBuilder builder)
     {
+        if (options.Firebird) return;
         // A schema is a user there, and this one has no password
         if (options.Oracle)
         {
@@ -192,6 +195,7 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
 
     protected override void Generate(DropSchemaOperation operation, IModel? model, MigrationCommandListBuilder builder)
     {
+        if (options.Firebird) return;
         if (options.MySql) builder.Append("DROP DATABASE ").Append(Quote(operation.Name));
         else if (options.Oracle) builder.Append("DROP USER ").Append(Quote(operation.Name));
         else builder.Append("DROP SCHEMA ").Append(Quote(operation.Name)).Append(" RESTRICT");
@@ -200,14 +204,25 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
 
     protected override void Generate(CreateIndexOperation operation, IModel? model, MigrationCommandListBuilder builder, bool terminate = true)
     {
+        if (options.Firebird)
+        {
+            // All of an index goes down, or nothing
+            var down = operation.IsDescending is { } each && (each.Length == 0 || each.All(d => d));
+            if (!down && operation.IsDescending?.Any(d => d) == true) throw new NotSupportedException($"An index of Firebird is descending in all of its columns or in none, and '{operation.Name}' mixes them.");
+            builder.Append(operation.IsUnique ? "CREATE UNIQUE " : "CREATE ").Append(down ? "DESCENDING INDEX " : "INDEX ").Append(Quote(operation.Name)).Append(" ON ").Append(Quote(operation.Table, operation.Schema))
+                .Append(" (").Append(string.Join(", ", operation.Columns.Select(Quote))).Append(")");
+            if (operation.Filter != null) builder.Append(" WHERE ").Append(operation.Filter);
+            if (terminate) End(builder);
+            return;
+        }
         if (operation.Filter != null) throw new NotSupportedException($"DnPDB has no filtered indexes, and index '{operation.Name}' has a filter.");
         base.Generate(operation, model, builder, terminate);
     }
 
     protected override void Generate(DropIndexOperation operation, IModel? model, MigrationCommandListBuilder builder, bool terminate = true)
     {
-        // An index of Oracle and DuckDB has a name of its own in the schema
-        if (options.Oracle || options.Duck) builder.Append("DROP INDEX ").Append(Quote(operation.Name, operation.Schema));
+        // An index of Oracle, DuckDB and Firebird has a name of its own in the schema
+        if (options.Oracle || options.Duck || options.Firebird) builder.Append("DROP INDEX ").Append(Quote(operation.Name, operation.Schema));
         else builder.Append("DROP INDEX ").Append(Quote(operation.Name)).Append(" ON ").Append(Quote(operation.Table!, operation.Schema));
         if (terminate) End(builder);
     }
@@ -226,13 +241,21 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
             End(builder);
             return;
         }
+        if (options.Firebird) throw new NotSupportedException($"Firebird cannot rename an index, and '{operation.Name}' is one. Drop it and create it with the new name.");
         builder.Append("ALTER INDEX ").Append(Quote(operation.Name)).Append(" ON ").Append(Quote(operation.Table!, operation.Schema)).Append(" RENAME TO ").Append(Quote(operation.NewName));
         End(builder);
     }
 
+    protected override void Generate(DropColumnOperation operation, IModel? model, MigrationCommandListBuilder builder, bool terminate = true)
+    {
+        if (!options.Firebird) { base.Generate(operation, model, builder, terminate); return; }
+        builder.Append("ALTER TABLE ").Append(Quote(operation.Table, operation.Schema)).Append(" DROP ").Append(Quote(operation.Name));
+        if (terminate) End(builder);
+    }
+
     protected override void Generate(RenameColumnOperation operation, IModel? model, MigrationCommandListBuilder builder)
     {
-        builder.Append("ALTER TABLE ").Append(Quote(operation.Table, operation.Schema)).Append(" RENAME COLUMN ").Append(Quote(operation.Name)).Append(" TO ").Append(Quote(operation.NewName));
+        builder.Append("ALTER TABLE ").Append(Quote(operation.Table, operation.Schema)).Append(options.Firebird ? " ALTER COLUMN " : " RENAME COLUMN ").Append(Quote(operation.Name)).Append(" TO ").Append(Quote(operation.NewName));
         End(builder);
     }
 
@@ -247,7 +270,8 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
     protected override void Generate(CreateSequenceOperation operation, IModel? model, MigrationCommandListBuilder builder)
     {
         if (options.MySql) throw NoSequences(operation.Name);
-        if (options.Oracle)
+        if (options.Firebird && (operation.IsCyclic || operation.MinValue != null || operation.MaxValue != null)) throw new NotSupportedException($"A sequence of Firebird has no limits and does not start over, and '{operation.Name}' says so.");
+        if (options.Oracle || options.Firebird)
         {
             builder.Append("CREATE SEQUENCE ").Append(Quote(operation.Name, operation.Schema)).Append(FormattableString.Invariant($" START WITH {operation.StartValue}"));
             SequenceOptions(operation, model, builder);
@@ -259,6 +283,7 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
 
     protected override void SequenceOptions(string? schema, string name, SequenceOperation operation, IModel? model, MigrationCommandListBuilder builder, bool forAlter)
     {
+        if (options.Firebird) { builder.Append(FormattableString.Invariant($" INCREMENT BY {operation.IncrementBy}")); return; }
         if (!options.Oracle) { base.SequenceOptions(schema, name, operation, model, builder, forAlter); return; }
         builder.Append(FormattableString.Invariant($" INCREMENT BY {operation.IncrementBy}"))
             .Append(operation.MinValue is { } min ? FormattableString.Invariant($" MINVALUE {min}") : " NOMINVALUE")
@@ -284,6 +309,11 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
 
     private void Move(string kind, string name, string? schema, string? newName, string? newSchema, MigrationCommandListBuilder builder)
     {
+        if (options.Firebird)
+        {
+            if (newName != null && newName != name) throw new NotSupportedException($"Firebird cannot rename a {kind.ToLowerInvariant()}, and '{name}' is one.");
+            return;
+        }
         // Without a schema, the model means the one of the connection
         if (newSchema != schema)
         {

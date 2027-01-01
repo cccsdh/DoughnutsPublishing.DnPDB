@@ -79,6 +79,7 @@ public class MigrationTests
     [DataRow("Dialect=MYSQL;Database=")]
     [DataRow("Dialect=ORACLE;Database=")]
     [DataRow("Dialect=DUCKDB;Database=")]
+    [DataRow("Dialect=FIREBIRD;Database=")]
     public async Task Migrate_UpDownAndUp(string kind)
     {
         var text = kind + (kind == "File=" ? Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".db") : Guid.NewGuid().ToString());
@@ -90,14 +91,15 @@ public class MigrationTests
         string Sql(string text) => kind.Contains("MYSQL") ? text.Replace('"', '`') : text;
         // In Oracle '' is NULL, so it is no default for a column that must have a value
         var oracle = kind.Contains("ORACLE");
-        await db.Database.ExecuteSqlRawAsync(Sql($"INSERT INTO \"People\"(\"Name\") VALUES ('Bob'), ({(oracle ? "'Cid'" : "NULL")})"));
+        var firebird = kind.Contains("FIREBIRD");
+        foreach (var rows in firebird ? new[] { "('Bob')", "(NULL)" } : [$"('Bob'), ({(oracle ? "'Cid'" : "NULL")})"]) await db.Database.ExecuteSqlRawAsync(Sql($"INSERT INTO \"People\"(\"Name\") VALUES {rows}"));
         db.Database.Migrate();
         Assert.AreEqual("", string.Join(',', db.Database.GetPendingMigrations()));
         Assert.AreEqual(oracle ? "Ann|30,Bob|18,Cid|18" : "Ann|30,Bob|18,|18", string.Join(',', db.Database.SqlQueryRaw<string>(kind.Contains("MYSQL") ? "SELECT CONCAT(FullName, '|', Age) AS Value FROM People" : "SELECT \"FullName\" || '|' || CAST(\"Age\" AS VARCHAR(5)) AS \"Value\" FROM \"People\"").AsEnumerable().Order(StringComparer.Ordinal)));
         await migrator.MigrateAsync("First");
         Assert.AreEqual(2, db.Database.SqlQueryRaw<long>(Sql("SELECT COUNT(\"Id\") AS \"Value\" FROM \"People\"")).Single());
         await migrator.MigrateAsync("0");
-        Assert.AreEqual(0, db.Database.SqlQueryRaw<long>(Sql("SELECT COUNT(*) AS \"Value\" FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'People'")).Single());
+        Assert.AreEqual(0, db.Database.SqlQueryRaw<long>(firebird ? "SELECT COUNT(*) AS \"Value\" FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'People'" : Sql("SELECT COUNT(*) AS \"Value\" FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'People'")).Single());
         await migrator.MigrateAsync();
         Assert.IsTrue(await db.Database.EnsureDeletedAsync());
     }
@@ -207,6 +209,43 @@ public class MigrationTests
                 Assert.AreEqual(Describe(fresh), Describe(changed), $"from {i} to {j}");
             }
         }
+    }
+
+    [TestMethod]
+    public void Firebird_GetsItsOwnDefinitions()
+    {
+        using var connection = new DnpDbConnection("Database=:memory:;Dialect=FIREBIRD");
+        connection.Open();
+        Action<ModelBuilder>[] shapes =
+        [
+            m => m.Entity("T", b => { b.Property<int>("Id"); b.Property<string>("A").HasMaxLength(10); b.Property<int?>("B"); }),
+            m =>
+            {
+                m.HasSequence<int>("Seq").StartsAt(5).IncrementsBy(2);
+                m.Entity("P", b => { b.Property<Guid>("Id"); b.ToTable("Parents", "other"); });
+                m.Entity("T", b =>
+                {
+                    b.Property<int>("Id").ValueGeneratedNever();
+                    b.Property<string>("A").HasMaxLength(20).IsRequired().HasDefaultValue("a'b");
+                    b.Property<long>("B").HasDefaultValue(10L);
+                    b.Property<long>("C").HasComputedColumnSql("\"B\" * 2");
+                    b.Property<Guid?>("PId");
+                    b.HasOne("P").WithMany().HasForeignKey("PId").OnDelete(DeleteBehavior.Restrict);
+                    b.HasIndex("A", "B").IsDescending();
+                    b.HasIndex("B").IsUnique().HasFilter("\"B\" > 5");
+                    b.ToTable(t => t.HasCheckConstraint("CK_B", "\"B\" > 0"));
+                });
+            }
+        ];
+        Change(connection, null, shapes[0]);
+        connection.Execute("INSERT INTO \"T\" (\"A\") VALUES (NULL)");
+        Change(connection, shapes[0], shapes[1]);
+        Assert.AreEqual("1|a'b|10|20", SqlScriptTests.Run(connection, "SELECT \"Id\" || '|' || \"A\" || '|' || \"B\" || '|' || \"C\" FROM \"T\""));
+        Assert.AreEqual("5", SqlScriptTests.Run(connection, "SELECT NEXT VALUE FOR \"Seq\" FROM RDB$DATABASE"));
+        Assert.AreEqual("2", SqlScriptTests.Run(connection, "SELECT COUNT(*) FROM RDB$INDICES WHERE RDB$INDEX_TYPE = 1 OR RDB$CONDITION_SOURCE IS NOT NULL"));
+        Change(connection, shapes[1], m => m.Entity("T", b => { b.Property<int>("Id").ValueGeneratedNever(); b.Property<string>("A").HasMaxLength(20); }));
+        Assert.AreEqual("1", SqlScriptTests.Run(connection, "SELECT COUNT(*) FROM RDB$RELATIONS WHERE RDB$SYSTEM_FLAG = 0"));
+        StringAssert.Contains(Assert.ThrowsExactly<NotSupportedException>(() => Change(connection, m => m.Entity("T", b => b.Property<int>("Id")), m => m.Entity("T", b => { b.Property<int>("Id"); b.ToTable("New"); }))).Message, "rename");
     }
 
     [TestMethod]
