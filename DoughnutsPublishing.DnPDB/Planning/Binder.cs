@@ -106,7 +106,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     /// <summary>In DuckDB, the settings for ORDER BY: \u0003 for NULL first, and \u0004 for DESC.</summary>
     public string Sorting { get; init; } = "";
     /// <summary>In DuckDB, runs a query, because PIVOT needs to know what is in the data. The plan is good for one time then.</summary>
-    public Func<Binder, Bound_, List<SqlValue[]>>? Ask { get; init; }
+    public Asker? Ask { get; init; }
     public bool Asked { get; private set; }
     public int Slots => _slots;
     public int Caches => _caches;
@@ -683,7 +683,9 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (_views.Contains(name)) throw Err.Make("42P19", $"The view {name} refers to itself.", n.Pos);
             _views.Add(name);
             // A view does not depend on the schema of the session
-            var b = new Binder(root, v.Path ?? v.Schema, [], false) { _slots = _slots, _caches = _caches, AnyOfGroup = AnyOfGroup, Sorting = Sorting, Tables = Tables }.Of(this, v, n.Pos);
+            var inner = new Binder(root, v.Path ?? v.Schema, [], false) { _slots = _slots, _caches = _caches, AnyOfGroup = AnyOfGroup, Sorting = Sorting, Tables = Tables, Ask = Ask == null ? null : Ask with { Run = null } };
+            var b = inner.Of(this, v, n.Pos);
+            Asked |= inner.Asked;
             _views.RemoveAt(_views.Count - 1);
             var cols = Rename(Rename(b.Cols, v.Columns, v.Name), n.Columns, alias);
             return new From(new LeafRel(b.Slot, null, b.Op), [new Source(alias, n.Alias == null ? v.Schema : null, b.Slot, cols)], []);
@@ -693,6 +695,12 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         var system = _dialect.Oracle ? Meant(n.Name) : n.Name;
         if (_dialect.Views?.Invoke(system.Schema ?? (_dialect.Postgres ? "pg_catalog" : schema), system.Name) is { } own)
             return new From(new LeafRel(slot, null, new Computed(slot, own.Name, RowsOf(own))), [new Source(alias, n.Alias == null ? n.Name.Schema : null, slot, Rename(own.Cols, n.Columns, alias))], []);
+        if (_dialect.Duck && n.Name.Schema == null && DuckDbFiles.FunctionFor(n.Name.Name) is { } reader)
+        {
+            var call = new FunctionExpr(reader.ToUpperInvariant(), [new LiteralExpr(SqlValue.Str(n.Name.Name), SqlType.VarChar)]) { Pos = n.Pos };
+            return FilesDuck(new FunctionTable(reader, [], null, n.Alias ?? System.IO.Path.GetFileName(n.Name.Name).Split('.')[0], n.Columns) { Call = call, Pos = n.Pos }, call, new Scope(null, null))!;
+        }
+        if (_dialect.Duck && DuckNames.Places(root.Temporary?.Catalog, root.Catalog, schema, n.Name) is [var place, ..] && root.Temporary!.Catalog.Schema(place) != null) throw NoTable(root.Catalog, new ObjectName(null, n.Name.Name), n.Pos);
         throw NoTable(root.Catalog, n.Name, n.Pos);
     }
 

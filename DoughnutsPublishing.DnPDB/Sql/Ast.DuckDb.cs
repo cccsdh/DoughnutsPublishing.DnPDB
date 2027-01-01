@@ -71,3 +71,21 @@ internal sealed record ParameterExpr(string Name) : Expr;
 
 /// <summary>DESCRIBE, SHOW and SUMMARIZE, as statements and in FROM.</summary>
 internal sealed record DuckShow(string Kind, string? Name, Query? Query, string? Alias) : TableRef;
+
+// ---- What the session does itself, mostly by running other statements
+
+internal abstract record DuckStatement : Statement;
+
+/// <summary>An option of COPY, EXPORT or ATTACH. Without a value it is on.</summary>
+internal sealed record DuckOption(string Name, Expr? Value);
+/// <summary>COPY: from a file into a table, or a table or query into a file.</summary>
+internal sealed record CopyDuckStatement(ObjectName? Table, List<string>? Columns, Query? Query, bool From, Expr Path, List<DuckOption> Options) : DuckStatement;
+/// <summary>EXPORT DATABASE and IMPORT DATABASE.</summary>
+internal sealed record ExportDuckStatement(bool Import, Expr Path, List<DuckOption> Options) : DuckStatement;
+internal sealed record PrepareDuckStatement(string Name, Script Script) : DuckStatement;
+internal sealed record ExecuteDuckStatement(string Name, List<(string? Name, Expr Value)> Values) : DuckStatement;
+internal sealed record DeallocateDuckStatement(string Name) : DuckStatement;
+/// <summary>SET VARIABLE, and RESET VARIABLE without a value.</summary>
+internal sealed record VariableDuckStatement(string Name, Expr? Value) : DuckStatement;
+internal sealed record AttachDuckStatement(Expr Path, string? Name, bool IfNotExists, bool Replace, List<DuckOption> Options) : DuckStatement;
+internal sealed record DetachDuckStatement(string Name, bool IfExists) : DuckStatement;

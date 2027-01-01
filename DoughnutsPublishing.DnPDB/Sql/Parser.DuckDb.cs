@@ -398,6 +398,12 @@ internal sealed partial class Parser
             case "SET":
             {
                 _i++;
+                if (Try("VARIABLE"))
+                {
+                    var variable = Name("a variable");
+                    if (!TrySymbol("=")) Expect("TO");
+                    return new VariableDuckStatement(variable, ParseExpr());
+                }
                 if (Is("LOCAL") && !IsSymbolAt(1, "=")) throw Err.Make("0A000", "Not implemented Error: SET LOCAL is not implemented.", Current.Start);
                 var local = Try("SESSION");
                 if (!local) Try("GLOBAL");
@@ -409,6 +415,7 @@ internal sealed partial class Parser
             }
             case "RESET":
                 _i++;
+                if (Try("VARIABLE")) return new VariableDuckStatement(Name("a variable"), null);
                 if (!Try("SESSION")) Try("GLOBAL");
                 return new SetStatement("SETTING", (Setting(), (SqlValue?)null));
             case "PRAGMA":
@@ -419,12 +426,19 @@ internal sealed partial class Parser
                 if (TrySymbol("=")) return new SetStatement("SETTING", (name.ToLowerInvariant(), (SqlValue?)DuckSetting()));
                 return DuckPragma(name, position);
             }
-            case "CHECKPOINT" or "VACUUM" or "ANALYZE" or "INSTALL" or "LOAD" or "FORCE":
+            case "CHECKPOINT" or "FORCE":
+                while (Current.Kind != TokenKind.End && !IsSymbol(";")) _i++;
+                return new QueryStatement(ParseQuery("SELECT true AS \"Success\" WHERE false", _dialect));
+            case "EXPLAIN":
+                _i++;
+                Try("ANALYZE");
+                return new ExplainStatement(ParseStatement());
+            case "VACUUM" or "ANALYZE" or "INSTALL" or "LOAD":
                 // Nothing of it changes a result here
                 while (Current.Kind != TokenKind.End && !IsSymbol(";")) _i++;
                 return new NoStatement();
         }
-        return null;
+        return DuckStep();
     }
 
     private SqlValue DuckSetting()

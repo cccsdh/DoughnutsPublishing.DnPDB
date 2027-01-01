@@ -217,6 +217,8 @@ internal sealed record FunctionTable(string Name, List<Expr> Args, List<(string 
     /// <summary>In PostgreSQL, the call, and whether the rows are numbered.</summary>
     public Expr? Call { get; init; }
     public bool Ordinality { get; init; }
+    /// <summary>In COPY of DuckDB, the columns that the file fills, whose types are known.</summary>
+    public (string Name, SqlType Type)[]? Known { get; init; }
     /// <summary>For JSON_TABLE of MySQL and Oracle.</summary>
     public List<JsonColumn>? Json { get; init; }
     /// <summary>In Oracle, whether a text that is not JSON is an error, and not no rows.</summary>

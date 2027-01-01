@@ -324,6 +324,7 @@ internal sealed partial class Binder
         var scope = new Scope(outer, ctes) { Sources = [.. before.SelectMany(b => b.Sources)], Merged = [.. before.SelectMany(b => b.Merged)], Place = "FROM" };
         if (f.Call is not FunctionExpr call) throw Err.Syntax("syntax error", f.Pos);
         if (CatalogDuck(f, call, outer, ctes, before) is { } catalog) return catalog;
+        if (FilesDuck(f, call, scope) is { } files) return files;
         Col[] cols;
         X[] args;
         RowsOf rows;

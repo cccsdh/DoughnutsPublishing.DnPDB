@@ -37,6 +37,7 @@ internal sealed class XConst : X
 internal sealed class XParam : X
 {
     private readonly int _index;
+    public int Index => _index;
     public XParam(int index, SqlType type) { _index = index; Type = type; }
     public override SqlValue Eval(Ctx c) => c.Params[_index];
     public override string ToString() => $"?{_index + 1}";

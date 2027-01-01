@@ -103,7 +103,7 @@ internal static partial class DuckDbFunctions
 
     private static DnpDbException BadFormat(string format, string why) => Invalid($"Failed to parse format specifier {format}: {why}");
 
-    private static string Formatted(long ticks, string format, TimeZoneInfo? zone, long? utc)
+    public static string Formatted(long ticks, string format, TimeZoneInfo? zone, long? utc)
     {
         var (d, sb) = (new DateTime(ticks), new StringBuilder());
         for (var i = 0; i < format.Length; i++)
@@ -159,7 +159,7 @@ internal static partial class DuckDbFunctions
     }
 
     /// <summary>The time that a text says by a format, and its distance from UTC if it has one.</summary>
-    private static (long Ticks, long? Offset)? Parsed(string s, string format)
+    public static (long Ticks, long? Offset)? Parsed(string s, string format)
     {
         int year = 1900, month = 1, day = 1, hour = 0, minute = 0, second = 0, at = 0;
         int? doy = null, half = null;

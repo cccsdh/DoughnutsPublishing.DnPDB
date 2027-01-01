@@ -248,8 +248,8 @@ internal static class DuckDbWriter
             case DerivedTable d: return $"({Write(d.Query)}){As(d.Alias, d.Columns)}";
             case FunctionTable { Call: { } call } f: return Write(call) + As(f.Alias, f.Columns);
             case JoinTable j:
-                var how = j.Kind switch { JoinKind.Left => "LEFT JOIN", JoinKind.Right => "RIGHT JOIN", JoinKind.Full => "FULL JOIN", JoinKind.Semi => "SEMI JOIN", JoinKind.Anti => "ANTI JOIN", JoinKind.Positional => "POSITIONAL JOIN", _ when j.Asof => "INNER JOIN", _ => j.On == null && j.Using == null && !j.Natural ? "," : "INNER JOIN" };
-                return $"{Table(j.L)} {(j.Natural ? "NATURAL " : "")}{(j.Asof ? "ASOF " : "")}{how} {Table(j.R)}{(j.On != null ? $" ON ({Write(j.On)})" : j.Using != null ? $" USING ({string.Join(", ", j.Using.Select(c => Name(c)))})" : "")}";
+                var how = j.Kind switch { JoinKind.Left => "LEFT JOIN", JoinKind.Right => "RIGHT JOIN", JoinKind.Full => "FULL JOIN", JoinKind.Semi => "SEMI JOIN", JoinKind.Anti => "ANTI JOIN", JoinKind.Positional => "POSITIONAL JOIN", _ when j.Asof => "INNER JOIN", _ => j.On == null && j.Using == null && !j.Natural ? "CROSS JOIN" : "INNER JOIN" };
+                return $"({Table(j.L)} {(j.Natural ? "NATURAL " : "")}{(j.Asof ? "ASOF " : "")}{how} {Table(j.R)}{(j.On != null ? $" ON ({Write(j.On)})" : j.Using != null ? $" USING ({string.Join(", ", j.Using.Select(c => Name(c)))})" : "")})";
             case SampledTable s: return $"{Table(s.Source)} TABLESAMPLE {Sample(s.Sample)}";
             case DuckPivot p:
                 return $"{Table(p.Source)} PIVOT ({string.Join(", ", (p.Using.Count > 0 ? p.Using : [(new FunctionExpr("COUNT", []) { Star = true }, null)]).Select(c => Write(c.E) + (c.Alias == null ? "" : " AS " + Name(c.Alias))))} FOR {string.Join(' ', p.On.Select(Keys))}{(p.GroupBy == null ? "" : " GROUP BY " + List(p.GroupBy))}){As(p.Alias, p.Columns)}";

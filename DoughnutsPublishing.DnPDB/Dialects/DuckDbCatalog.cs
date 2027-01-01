@@ -58,29 +58,30 @@ internal static class DuckDbCatalog
                 (SqlValue[])[.. p.x.In.Of(p.x.Table.Schema), S(p.x.Table.Name), N(p.x.In.Oid(p.x.Note)), N(n), S(p.k.Type), S(p.k.Text), S(p.k.Expression), L(p.k.Columns), L(p.k.Columns.Select(i => p.x.Table.Columns[i].Name)), S(p.k.Name),
                     S(p.k.Target?.Name), p.k.Target is { } target ? L(p.k.Targets!.Select(i => target.Columns[i].Name)) : Empty]));
         Add("duckdb_schemas", "oid# database_name database_oid# schema_name comment tags~ internal? sql parent_schema parent_schema_oid#", c =>
-            Worlds(c).Take(1).SelectMany(w => w.Root.Catalog.Schemas.Select(s => (Name: s, Note: w.Root.Catalog.Duck('N', s, s))).OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase)
-                    .Select(s => new[] { w.Of(s.Name)[3], S(w.Name), N(w.Id), S(s.Name), S(s.Note?.Comment), Empty, B(s.Note == null), Null, Null, Null }))
+            Worlds(c).Where(w => !w.Temp).SelectMany(w => w.Root.Catalog.Schemas.Where(w.Has).Select(s => (Name: s, Note: w.Root.Catalog.Duck('N', s, s))).OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase)
+                    .Select(s => new[] { w.Of(s.Name)[3], S(w.Name), N(w.Id), S(DuckNames.Shown(s.Name)), S(s.Note?.Comment), Empty, B(s.Note == null), Null, Null, Null }))
                 .Concat(new[] { "information_schema", "main", "pg_catalog" }.Select(s => new[] { System(s)[3], S("system"), N(0), S(s), Null, Empty, B(true), Null, Null, Null }))
                 .Append([N(22531), S("temp"), N(22530), S("main"), Null, Empty, B(true), Null, Null, Null]));
         Add("duckdb_databases", "database_name database_oid# path comment tags~ internal? type readonly? encrypted? cipher options~", c =>
-            new (string Name, int Oid, string? Path, bool Internal)[] { (c.Session.DatabaseName, 20746, c.Session.Database.InFile ? c.Session.Database.Name : null, false), ("system", 0, null, true), ("temp", 22530, null, true) }
-                .Select(d => new[] { S(d.Name), N(d.Oid), S(d.Path), Null, Empty, B(d.Internal), S("duckdb"), B(false), B(false), Null, Empty }));
+            new (string Name, int Oid, string? Path, bool Internal)[] { (c.Session.MainName, 20746, c.Session.Database.InFile ? c.Session.Database.Name : null, false), ("system", 0, null, true), ("temp", 22530, null, true) }
+                .Select(d => new[] { S(d.Name), N(d.Oid), S(d.Path), Null, Empty, B(d.Internal), S("duckdb"), B(false), B(false), Null, Empty })
+                .Concat(c.Session.Attached.Select((d, i) => new[] { S(d.Name), N(30000 + 1000 * i), S(d.Path), Null, Empty, B(false), S("duckdb"), B(d.ReadOnly), B(false), Null, Empty })));
         Add("duckdb_sequences", Place + "sequence_name sequence_oid# comment tags~ temporary? start_value# min_value# max_value# increment_by# cycle? last_value# sql", c =>
-            Worlds(c).SelectMany(w => w.Root.Catalog.Sequences.OrderBy(q => q.Name, StringComparer.OrdinalIgnoreCase).Select(q =>
+            Worlds(c).SelectMany(w => w.Root.Catalog.Sequences.Where(q => w.Has(q.Schema)).OrderBy(q => q.Name, StringComparer.OrdinalIgnoreCase).Select(q =>
             {
                 var note = w.Root.Catalog.Duck('S', q.Schema, q.Name);
                 return (SqlValue[])[.. w.Of(q.Schema), S(q.Name), N(w.Oid(note)), S(note?.Comment), Empty, B(w.Temp), N(q.Start), N(q.Min), N(q.Max), N(q.Increment), B(q.Cycle), N(Last(q)),
                     S($"CREATE SEQUENCE {DuckDbWriter.Name(q.Name)} INCREMENT BY {q.Increment} MINVALUE {q.Min} MAXVALUE {q.Max} START {(q.Cycle && (q.State.Next > q.Max || q.State.Next < q.Min) ? q.Increment > 0 ? q.Min : q.Max : q.State.Next)} {(q.Cycle ? "" : "NO ")}CYCLE;")];
             })));
         Add("duckdb_types", Place + "type_oid# type_name type_size# logical_type type_category comment tags~ internal? extension_name labels* parameters* parameter_types* varargs", c =>
-            Worlds(c).SelectMany(w => w.Root.Catalog.Ducks('Y').OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase).Select(d =>
+            Worlds(c).SelectMany(w => w.Root.Catalog.Ducks('Y').Where(d => w.Has(d.Schema)).OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase).Select(d =>
                 (SqlValue[])[.. w.Of(d.Schema), N(w.Oid(d)), S(d.Name), N(Size(d.Type)), S(Base(d.Type)), S(Category(d.Type)), S(d.Comment), Empty, B(false), Null, d.Type.Enum is { } e ? L(e.Values.Select(l => l.Label)) : Null, Empty, Empty, Null]))
                 .Concat(Known.Select(k => (Name: k, Type: k is "enum" or "list" or "struct" or "map" or "union" or "array" or "row" or "null" ? null : Parser.ParseType(k, Duck))).Select(k =>
                     (SqlValue[])[.. System("main"), N(k.Type == null ? 100 : Id(k.Type)), S(k.Name), N(k.Name is "decimal" or "dec" or "numeric" ? null : k.Type == null ? k.Name is "list" or "map" ? 16 : 0 : Size(k.Type)), S(k.Type == null ? k.Name == "row" ? "STRUCT" : k.Name.ToUpperInvariant() : Base(k.Type)),
                         S(k.Type == null ? k.Name is "null" or "enum" ? null : "COMPOSITE" : Category(k.Type)), Null, Empty, B(true), Null, Null, Empty, Empty, Null])));
         Add("duckdb_functions", "database_name database_oid schema_name function_name alias_of function_type description comment tags~ return_type parameters* parameter_types* varargs macro_definition has_side_effects? internal? extension_name function_oid# examples* stability categories*", c =>
-            Worlds(c).SelectMany(w => w.Root.Catalog.Ducks('M').Concat(w.Root.Catalog.Ducks('F')).OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase).SelectMany(d => d.Forms.Select(f =>
-                new[] { S(w.Name), S(w.Id.ToString()), S(d.Schema), S(d.Name), Null, S(d.Kind == 'M' ? "macro" : "table_macro"), Null, S(d.Comment), Empty, Null, L(f.Params.Select(p => p.Name)), L(f.Params.Select(p => p.Type == null ? null : DuckDbText.NameOf(p.Type))), Null,
+            Worlds(c).SelectMany(w => w.Root.Catalog.Ducks('M').Concat(w.Root.Catalog.Ducks('F')).Where(d => w.Has(d.Schema)).OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase).SelectMany(d => d.Forms.Select(f =>
+                new[] { S(w.Name), S(w.Id.ToString()), S(DuckNames.Shown(d.Schema)), S(d.Name), Null, S(d.Kind == 'M' ? "macro" : "table_macro"), Null, S(d.Comment), Empty, Null, L(f.Params.Select(p => p.Name)), L(f.Params.Select(p => p.Type == null ? null : DuckDbText.NameOf(p.Type))), Null,
                     S(d.Kind == 'M' ? Written(f.Body) : DuckDbWriter.Write(Parser.ParseQuery(f.Body, Duck))), Null, B(false), Null, N(w.Oid(d)), Empty, Null, Empty })))
                 .Concat(DuckDbFunctions.Listed.Select((f, i) => new[] { S("system"), S("0"), S("main"), S(f.Name), Null, S(f.Type), Null, Null, Empty, Null, Empty, Empty, Null, Null, Null, B(true), Null, N(20100 + i), Empty, S(f.Type == "scalar" ? "CONSISTENT" : null), Empty })));
         Add("duckdb_settings", "name value description input_type scope aliases* typed_value", c => Session.SettingsOfDuck.Select(n =>
@@ -90,7 +91,8 @@ internal static class DuckDbCatalog
         Add("duckdb_keywords", "keyword_name keyword_category", _ => DuckDbWriter.AllKeywords.Select(k => new[] { S(k.Name), S(k.Category) }));
         Add("duckdb_dependencies", "classid# objid# objsubid% refclassid# refobjid# refobjsubid% deptype", c => Tables(c).SelectMany(x => x.Table.Indexes.Where(i => !i.Constraint).Select(i =>
             new[] { N(0), N(x.In.Oid(x.Note)), N(0), N(0), N(x.In.Oid(x.In.Root.Catalog.Duck('I', x.Table.Schema, i.Name))), N(0), S("a") })));
-        Add("duckdb_variables", "name value type", _ => []);
+        Add("duckdb_variables", "name value type", c => c.Session.Variables.OrderBy(v => v.Key, StringComparer.Ordinal).Select(v => new[] { S(v.Key), S(v.Value.Value.IsNull ? null : DuckDbText.Write(v.Value.Value, v.Value.Type, c.Zone)), S(DuckDbText.NameOf(v.Value.Type)) }));
+        Add("duckdb_prepared_statements", "name statement parameter_types* result_types*", c => c.Session.Prepared.Select(p => new[] { S(p.Key), S(p.Value.Text), L(p.Value.Parameters.Select(_ => "UNKNOWN")), Null }));
         Add("duckdb_logs", "context_id# scope connection_id# transaction_id# query_id# thread_id# timestamp type log_level message", _ => []);
         Add("duckdb_secrets", "name type provider persistent? storage scope* secret_string", _ => []);
         Add("duckdb_triggers", Place + "trigger_name trigger_oid# table_name action_timing event_manipulation columns* for_each comment tags~ temporary? sql", c => Tables(c).SelectMany(x => x.Table.Triggers.Select(g => (x.In, x.Table, Trigger: g)))
@@ -103,25 +105,48 @@ internal static class DuckDbCatalog
         Define();
     }
 
+    /// <summary>What makes the database again, in an order that works, and its tables with those first that others refer to.</summary>
+    public static (List<string> First, List<string> Last, List<TableDef> Tables) Exported(Ctx c)
+    {
+        var w = Worlds(c).First();
+        var catalog = w.Root.Catalog;
+        List<string> all = [.. catalog.Schemas.Where(s => catalog.Duck('N', s, s) != null).Order(StringComparer.OrdinalIgnoreCase).Select(s => $"CREATE SCHEMA {DuckDbWriter.Name(s)};")];
+        IEnumerable<string> Of(string function) => Functions[function] is var f && Array.FindIndex(f.Cols, x => x.Name == "sql") is var at ? f.Rows(c).Where(r => r[0].AsString == w.Name && !r[at].IsNull).Select(r => r[at].AsString) : [];
+        all.AddRange(Of("duckdb_sequences").Zip(catalog.Sequences.OrderBy(q => q.Name, StringComparer.OrdinalIgnoreCase), (sql, q) => sql.Replace($"CREATE SEQUENCE {DuckDbWriter.Name(q.Name)} ", $"CREATE SEQUENCE {Qualified(q.Schema, q.Name)} ")));
+        all.AddRange(catalog.Ducks('Y').OrderBy(d => d.Made).Select(d => $"CREATE TYPE {Qualified(d.Schema, d.Name)} AS {(d.Type.Enum is { } e ? $"ENUM ( {string.Join(", ", e.Values.Select(l => DuckDbWriter.Text(l.Label)))} )" : DuckDbText.NameOf(d.Type))};"));
+        var tables = Tables(c).Where(x => !x.In.Temp).OrderBy(x => x.Note?.Made ?? 0).ToList();
+        all.AddRange(tables.Select(x => Sql(x.In, x.Table)));
+        all.AddRange(catalog.Ducks('M').Concat(catalog.Ducks('F')).OrderBy(d => d.Made).Select(d => $"CREATE MACRO {Qualified(d.Schema, d.Name)} {Macro(d)};"));
+        all.AddRange(Views(c).Where(x => !x.In.Temp).OrderBy(x => x.Note?.Made ?? 0).Select(x => Sql(x.In, x.View, x.Note)));
+        return (all, [.. Of("duckdb_indexes"), .. Of("duckdb_triggers")], tables.ConvertAll(x => x.Table));
+    }
+
+    // (x, y := 2) AS ((x + y))
+    private static string Macro(DuckDef d) => string.Join(", ", d.Forms.Select(f => $"({string.Join(", ", f.Params.Select(p => DuckDbWriter.Name(p.Name) + (p.Type == null ? "" : " " + DuckDbText.NameOf(p.Type)) + (p.Default == null ? "" : $" := {Written(p.Default)}")))}) AS " +
+        (d.Kind == 'M' ? $"({Written(f.Body)})" : $"TABLE ({DuckDbWriter.Write(Parser.ParseQuery(f.Body, Duck))})")));
+
     // ---- Where things are: the database, and the temporary catalog of the session
 
-    private sealed record World(Root Root, string Name, int Id, bool Temp)
+    private sealed record World(Root Root, string Name, int Id, bool Temp, bool Attached = false)
     {
-        public long? Oid(DuckDef? d) => d == null ? null : (Temp ? 1_000_000 : 22600) + d.Made;
-        public SqlValue[] Of(string schema) => [S(Name), N(Id), S(schema), N(Temp ? 22531 : Oid(Root.Catalog.Duck('N', schema, schema)) ?? 20744)];
+        public bool Has(string schema) => DuckNames.Split(schema).Database is { } database ? Attached && Duck.Same(database, Name) : !Attached;
+        public long? Oid(DuckDef? d) => d == null ? null : (Temp ? 1_000_000 : Attached ? Id * 100L : 22600) + d.Made;
+        public SqlValue[] Of(string schema) => [S(Name), N(Id), S(DuckNames.Shown(schema)), N(Temp ? 22531 : Oid(Root.Catalog.Duck('N', schema, schema)) ?? 20744)];
     }
 
     private static SqlValue[] System(string schema) => [S("system"), N(0), S(schema), N(schema switch { "information_schema" => 22552, "pg_catalog" => 22554, _ => 20000 })];
 
     private static IEnumerable<World> Worlds(Ctx c)
     {
-        yield return new(c.Root, c.Session.DatabaseName, 20746, false);
-        if (c.Root.Temporary is { } own) yield return new(own, "temp", 22530, true);
+        yield return new(c.Root, c.Session.MainName, 20746, false);
+        if (c.Root.Temporary is not { } own) yield break;
+        yield return new(own, "temp", 22530, true);
+        foreach (var (d, i) in c.Session.Attached.Select((d, i) => (d, i))) yield return new(own, d.Name, 30000 + 1000 * i, false, true);
     }
 
-    private static IEnumerable<(World In, TableDef Table, DuckDef? Note)> Tables(Ctx c) => Worlds(c).SelectMany(w => w.Root.Catalog.Tables.OrderBy(t => t.Schema, StringComparer.OrdinalIgnoreCase).ThenBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
+    private static IEnumerable<(World In, TableDef Table, DuckDef? Note)> Tables(Ctx c) => Worlds(c).SelectMany(w => w.Root.Catalog.Tables.Where(t => w.Has(t.Schema)).OrderBy(t => t.Schema, StringComparer.OrdinalIgnoreCase).ThenBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
         .Select(t => (w, t, w.Root.Catalog.Duck('T', t.Schema, t.Name))));
-    private static IEnumerable<(World In, ViewDef View, DuckDef? Note)> Views(Ctx c) => Worlds(c).SelectMany(w => w.Root.Catalog.Views.OrderBy(t => t.Schema, StringComparer.OrdinalIgnoreCase).ThenBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
+    private static IEnumerable<(World In, ViewDef View, DuckDef? Note)> Views(Ctx c) => Worlds(c).SelectMany(w => w.Root.Catalog.Views.Where(v => w.Has(v.Schema)).OrderBy(t => t.Schema, StringComparer.OrdinalIgnoreCase).ThenBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
         .Select(v => (w, v, w.Root.Catalog.Duck('V', v.Schema, v.Name))));
 
     /// <summary>The number that a sequence gave last.</summary>
@@ -217,7 +242,7 @@ internal static class DuckDbCatalog
     private static string Written(string sql) => DuckDbWriter.Write(Parser.ParseExpression(sql, Duck));
     // CHECK has one more pair of parentheses than the expression brings along
     private static string Bracketed(Expr e) => DuckDbWriter.Write(e);
-    private static string Qualified(string schema, string name) => (Duck.Same(schema, "main") ? "" : DuckDbWriter.Name(schema) + ".") + DuckDbWriter.Name(name);
+    private static string Qualified(string schema, string name) => (Duck.Same(DuckNames.Shown(schema), "main") ? "" : DuckDbWriter.Name(DuckNames.Shown(schema)) + ".") + DuckDbWriter.Name(name);
 
     private static string Sql(World w, TableDef t)
     {

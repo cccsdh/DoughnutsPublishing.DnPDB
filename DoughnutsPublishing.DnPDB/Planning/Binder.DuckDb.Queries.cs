@@ -394,14 +394,14 @@ internal sealed partial class Binder
         // What the data has, in order
         List<(List<Expr>, string)> Found(PivotKey k)
         {
-            if (Ask == null) throw Err.Make("0A000", "Parser Error: PIVOT statements with pivot elements extracted from the data cannot be used in views.", p.Pos);
+            if (Ask?.Run is not { } run) throw Err.Make("0A000", "Parser Error: PIVOT statements with pivot elements extracted from the data cannot be used in views.", p.Pos);
             Asked = true;
             var q = k.Query ?? new Query(new SelectBody
             {
                 Distinct = true, Items = k.Keys.ConvertAll(e => new SelectItem(e, null, false, null, p.Pos)), From = [p.Source], Where = k.Keys.Select(e => (Expr)new IsNullExpr(e, true) { Pos = e.Pos }).Aggregate((a, b) => new BinaryExpr(BinOp.And, a, b))
             }) { OrderBy = [new SortItem(new AllExpr(), false, false)] };
             var b = Query(q, outer, ctes);
-            return Ask(this, b).ConvertAll(row => (row.Select((v, i) => (Expr)new LiteralExpr(v, b.Cols[i].Type)).ToList(), k.Tuple ? $"({Listed(row, ", ")})" : Listed(row, "_")));
+            return run(this, b).ConvertAll(row => (row.Select((v, i) => (Expr)new LiteralExpr(v, b.Cols[i].Type)).ToList(), k.Tuple ? $"({Listed(row, ", ")})" : Listed(row, "_")));
 
             string Listed(SqlValue[] row, string between) => string.Join(between, row.Select((v, i) => v.IsNull ? "NULL" : DuckDbText.Write(v, b.Cols[i].Type, null)));
         }

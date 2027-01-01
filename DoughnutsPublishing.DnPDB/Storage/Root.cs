@@ -299,6 +299,9 @@ internal sealed class Root
     /// <summary>The same version, seen together with temporary tables.</summary>
     public Root With(Root? temporary) => new(Catalog, _tables, Log) { Truncated = Truncated, Temporary = temporary };
 
+    /// <summary>The definitions that a table is among.</summary>
+    public Catalog CatalogOf(int id) => id < 0 && Temporary != null ? Temporary.Catalog : Catalog;
+
     public TableData Table(int id) => (id < 0 ? (Temporary ?? this)._tables[~id] : _tables[id]) ?? throw Err.Internal($"Table {id} is gone.");
 
     public TableData TableForWrite(int id)

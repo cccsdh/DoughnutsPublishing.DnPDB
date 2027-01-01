@@ -42,15 +42,19 @@ await Task.WhenAll(databases.Select(database => Task.Run(() =>
     for (int i; (i = Interlocked.Increment(ref next)) < cases.Length;)
     {
         var report = new StringBuilder();
+        // Statements can use files in {dir}, a folder of their own
+        var folder = Path.Combine(Path.GetTempPath(), "dnpdb_" + Guid.NewGuid().ToString("N")).Replace('\\', '/');
         db.Reset();
         foreach (var (sql, expected, reason) in cases[i].Blocks)
         {
-            var actual = db.Run(sql);
+            if (sql.Contains("{dir}")) Directory.CreateDirectory(folder);
+            var actual = db.Run(sql.Replace("{dir}", folder)).Replace(folder, "{dir}").Replace(folder.Replace('/', '\\'), "{dir}");
             if (Same(expected, actual)) { Interlocked.Increment(ref same); continue; }
             if (reason != null) { Interlocked.Increment(ref known); continue; }
             Interlocked.Increment(ref different);
             report.AppendLine($"{sql}\n  expected: {expected.Replace("\n", "\n            ")}\n  real:     {actual.Replace("\n", "\n            ")}\n");
         }
+        if (Directory.Exists(folder)) Directory.Delete(folder, true);
         if (report.Length > 0) reports[i] = $"## {cases[i].Name}\n{report}";
     }
 })));

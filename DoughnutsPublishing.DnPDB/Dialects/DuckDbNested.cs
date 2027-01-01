@@ -285,10 +285,10 @@ internal static partial class DuckDbText
     }
 
     /// <summary>A value of JSON as one of SQL. What has no such form is an error, or NULL if it may be wrong.</summary>
-    public static SqlValue FromJson(JsonElement e, SqlType to, TimeZoneInfo? zone, bool strict = true, bool exact = false)
+    public static SqlValue FromJson(JsonElement e, SqlType to, TimeZoneInfo? zone, bool strict = true, bool exact = false, bool lacking = false)
     {
         if (e.ValueKind == JsonValueKind.Null) return SqlValue.Null;
-        if (to.Code == SqlTypeCode.Json) return SqlValue.Json(DuckDbJson.Raw(e));
+        if (to.Code == SqlTypeCode.Json) return SqlValue.Json(lacking ? DuckDbJson.Compact(e) : DuckDbJson.Raw(e));
         if (to.Code != SqlTypeCode.Array || IsUnion(to))
         {
             if (e.ValueKind is JsonValueKind.Object or JsonValueKind.Array && !IsText(to)) return Bad($"Failed to cast value to {(to.IsNumber ? "numerical" : NameOf(to).ToLowerInvariant())}: {DuckDbJson.Raw(e)}");
@@ -300,18 +300,18 @@ internal static partial class DuckDbText
         {
             case Variant.Struct:
                 if (e.ValueKind != JsonValueKind.Object) return Bad("Expected OBJECT, but got " + DuckDbJson.TypeOf(e) + ": " + DuckDbJson.Raw(e));
-                if (strict && Array.Find(to.Fields!, f => DuckDbJson.Member(e, f.Name) == null) is { Name: { } lost }) return Bad($"Object {DuckDbJson.Compact(e)} does not have key \"{lost}\"");
+                if (strict && !lacking && Array.Find(to.Fields!, f => DuckDbJson.Member(e, f.Name) == null) is { Name: { } lost }) return Bad($"Object {DuckDbJson.Compact(e)} does not have key \"{lost}\"");
                 if (exact && e.EnumerateObject().FirstOrDefault(p => FieldOf(to, p.Name) < 0) is { Value.ValueKind: not JsonValueKind.Undefined } more) return Bad($"Object {DuckDbJson.Compact(e)} has unknown key \"{more.Name}\"");
-                return SqlValue.Array(Array.ConvertAll(to.Fields!, f => DuckDbJson.Member(e, f.Name) is { } x ? FromJson(x, f.Type, zone, strict, exact) : SqlValue.Null));
+                return SqlValue.Array(Array.ConvertAll(to.Fields!, f => DuckDbJson.Member(e, f.Name) is { } x ? FromJson(x, f.Type, zone, strict, exact, lacking) : SqlValue.Null));
             case Variant.Map:
                 if (e.ValueKind != JsonValueKind.Object) return Bad("Expected OBJECT, but got " + DuckDbJson.TypeOf(e) + ": " + DuckDbJson.Raw(e));
-                return MapFrom([.. e.EnumerateObject().Select(p => (Read(p.Name, to.Fields![0].Type, zone), FromJson(p.Value, to.Fields[1].Type, zone, strict, exact)))]);
+                return MapFrom([.. e.EnumerateObject().Select(p => (Read(p.Name, to.Fields![0].Type, zone), FromJson(p.Value, to.Fields[1].Type, zone, strict, exact, lacking)))]);
             case Variant.Tuple:
                 if (e.ValueKind != JsonValueKind.Array || e.GetArrayLength() != to.Fields!.Length) return Bad("Expected ARRAY, but got " + DuckDbJson.TypeOf(e) + ": " + DuckDbJson.Raw(e));
                 return SqlValue.Array([.. e.EnumerateArray().Select((x, i) => FromJson(x, to.Fields[i].Type, zone, strict, exact))]);
             default:
                 if (e.ValueKind != JsonValueKind.Array) return Bad("Expected ARRAY, but got " + DuckDbJson.TypeOf(e) + ": " + DuckDbJson.Raw(e));
-                return Sized(SqlValue.Array([.. e.EnumerateArray().Select(x => FromJson(x, to.Element!, zone, strict, exact))]), to);
+                return Sized(SqlValue.Array([.. e.EnumerateArray().Select(x => FromJson(x, to.Element!, zone, strict, exact, lacking))]), to);
         }
 
         SqlValue Bad(string why) => strict ? throw Err.Make("22018", "Invalid Input Error: " + why) : SqlValue.Null;

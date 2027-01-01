@@ -84,7 +84,9 @@ internal sealed partial class Binder
             }
             foreach (var source in s.Sources)
             {
-                if (e.Parts.Length > 1 && !Same(source.Alias, e.Parts[^2]) || e.Parts.Length > 2 && !root.Catalog.SameSchema(source.Schema, e.Parts[^3]) || e.Parts.Length > 3 && !Same(root.Catalog.Called, e.Parts[^4])) continue;
+                if (e.Parts.Length > 1 && !Same(source.Alias, e.Parts[^2]) || (_dialect.Duck && source.Schema != null && DuckNames.Split(source.Schema) is ({ } database, var within)
+                    ? e.Parts.Length > 2 && !Same(within, e.Parts[^3]) && !(e.Parts.Length == 3 && within == "main" && Same(database, e.Parts[0])) || e.Parts.Length > 3 && !Same(database, e.Parts[^4])
+                    : e.Parts.Length > 2 && !root.Catalog.SameSchema(source.Schema, e.Parts[^3]) || e.Parts.Length > 3 && !Same(root.Catalog.Called, e.Parts[^4]))) continue;
                 if (e.Parts.Length == 1 && (_dialect.Duck ? IsMerged(source, e.Name) : source.Hidden.Contains(e.Name))) continue;
                 for (var i = 0; i < source.Cols.Length; i++)
                 {

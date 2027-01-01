@@ -206,7 +206,7 @@ internal sealed class Database(string name, Store? store, Root root)
         }
     }
 
-    public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict, string? typeKey = null, bool anyOfGroup = false, string order = "", Func<Binder, Bound_, List<SqlValue[]>>? ask = null)
+    public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict, string? typeKey = null, bool anyOfGroup = false, string order = "", Asker? ask = null)
     {
         var key = new PlanKey(s, schema + (root.Temporary == null ? "\0" : "\u0001") + (typeKey ?? KeyOf(types)) + (anyOfGroup ? "\u0002" : "") + order);
         if (_plans.TryGetValue(key, out var known) && known.Fits(root)) return known;
@@ -284,7 +284,7 @@ internal sealed class Plan
     /// <summary>Whether it depends on what the tables held when it was made, as PIVOT without values does.</summary>
     public bool Asked { get; private init; }
 
-    public static Plan Make(Statement s, Root root, string schema, SqlType[] types, bool strict, bool anyOfGroup = false, string order = "", Func<Binder, Bound_, List<SqlValue[]>>? ask = null)
+    public static Plan Make(Statement s, Root root, string schema, SqlType[] types, bool strict, bool anyOfGroup = false, string order = "", Asker? ask = null)
     {
         var b = new Binder(root, schema, types, strict) { Ask = ask, Names = s.Names, AnyOfGroup = anyOfGroup, Sorting = order, Program = s is QueryStatement { Locals: { } own } ? PsCompiler.Locals(own, root, schema) : s.Scope };
         try
@@ -580,6 +580,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy, _order, Dialect.Duck ? Asking(root, values, deadline, cancel) : null);
         var c = Context(root, plan, values, deadline, cancel);
         if (Dialect.MySql) c.Fit = !IsStrict || s is ChangeStatement { Ignores: true } ? Fit.Nearest : Fit.Strict;
+        if (_attached.Count > 0 && plan.Change != null) foreach (var t in plan.Change.Changed) NeedsWritable(t.Schema);
         // Functions change data while the statement reads it
         if (plan.Writes || Dialect.Postgres && plan.First.Length > 0) before = c.Before = root.Freeze();
         if (plan.First.Length > 0)

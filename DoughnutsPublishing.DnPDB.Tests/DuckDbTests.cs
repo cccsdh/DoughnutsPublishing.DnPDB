@@ -117,6 +117,81 @@ public class DuckDbTests
         Assert.ThrowsExactly<DnpDbException>(() => two.Execute("SELECT m()"));
     }
 
+    [TestMethod]
+    public void Attach_ReadsAnotherFile()
+    {
+        using (var db = Open($"File={File_};Dialect=DUCKDB"))
+            db.Execute("""
+                CREATE SCHEMA app; CREATE TYPE app.mood AS ENUM ('ok', 'bad'); CREATE SEQUENCE app.s START 7;
+                CREATE TABLE app.parent (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL DEFAULT 'x', twice INTEGER GENERATED ALWAYS AS (id * 2));
+                CREATE TABLE app.child (id INTEGER DEFAULT nextval('app.s'), parent INTEGER REFERENCES app.parent(id), m app.mood, l INTEGER[]);
+                CREATE INDEX ix ON app.child (parent); CREATE VIEW app.v AS SELECT p.name, c.m FROM app.child c JOIN app.parent p ON p.id = c.parent; CREATE MACRO inc(x) AS x + 1;
+                INSERT INTO app.parent VALUES (1, 'one'), (2, 'two'); INSERT INTO app.child (parent, m, l) VALUES (2, 'bad', [1, 2]);
+                """);
+        using var main = Open(Memory);
+        main.Execute("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (2)");
+        var refused = Assert.ThrowsExactly<DnpDbException>(() => main.Execute($"ATTACH '{File_}' AS src"));
+        StringAssert.Contains(refused.Message, "READ_ONLY");
+        main.Execute($"ATTACH '{File_}' AS src (READ_ONLY)");
+        Assert.AreEqual("7 | 2 | bad | [1, 2] | two | 4", Run(main, "SELECT c.id, c.parent, c.m, c.l::VARCHAR, p.name, p.twice FROM src.app.child c JOIN src.app.parent p ON p.id = c.parent JOIN t ON t.a = p.id"));
+        Assert.AreEqual("two | bad", Run(main, "SELECT * FROM src.app.v"));
+        Assert.AreEqual("app | child\napp | parent\nmain | t", Run(main, "SELECT schema_name, table_name FROM duckdb_tables() ORDER BY ALL"));
+        Assert.AreEqual("src | True", Run(main, "SELECT database_name, readonly::VARCHAR = 'true' FROM duckdb_databases() WHERE database_name = 'src'").Replace("TRUE", "True"));
+        foreach (var sql in new[] { "INSERT INTO src.app.parent VALUES (3, 'three')", "DELETE FROM src.app.child", "DROP TABLE src.app.child", "CREATE TABLE src.app.n (a INTEGER)", "CREATE SCHEMA src.more" })
+            StringAssert.Contains(Assert.ThrowsExactly<DnpDbException>(() => main.Execute(sql), sql).Message, "read-only mode");
+        main.Execute("USE src.app");
+        Assert.AreEqual("2", Run(main, "SELECT count(*) FROM parent"));
+        main.Execute("USE memory; DETACH src");
+        Assert.ThrowsExactly<DnpDbException>(() => main.Execute("SELECT * FROM src.app.child"));
+    }
+
+    [TestMethod]
+    public void AttachedDatabases_StayOutOfTheFile()
+    {
+        using (var db = Open($"File={File_};Dialect=DUCKDB"))
+        {
+            db.Execute("ATTACH ':memory:' AS m; CREATE TABLE m.x (a INTEGER PRIMARY KEY); INSERT INTO m.x VALUES (1); CREATE TABLE kept AS FROM m.x");
+            using (var tx = db.BeginTransaction()) { db.Execute("INSERT INTO m.x VALUES (2); INSERT INTO kept VALUES (2)"); tx.Rollback(); }
+            Assert.AreEqual("1 | 1", Run(db, "SELECT (SELECT count(*) FROM m.x), (SELECT count(*) FROM kept)"));
+        }
+        using var again = Open($"File={File_};Dialect=DUCKDB");
+        Assert.AreEqual("kept", Run(again, "SHOW TABLES"));
+        Assert.ThrowsExactly<DnpDbException>(() => again.Execute("SELECT * FROM m.x"));
+    }
+
+    [TestMethod]
+    public void Files_AreReadAgainEachTime()
+    {
+        using var db = Open(Memory);
+        var file = Path.Combine(_folder, "x.csv").Replace('\\', '/');
+        File.WriteAllText(file, "a\n1\n");
+        db.Execute($"CREATE VIEW v AS SELECT * FROM '{file}'");
+        Assert.AreEqual("1", Run(db, "SELECT * FROM v"));
+        File.WriteAllText(file, "a\n5\n6\n");
+        Assert.AreEqual("5\n6", Run(db, "SELECT * FROM v"));
+        // A query that fails leaves the file that is there
+        Assert.ThrowsExactly<DnpDbException>(() => db.Execute($"COPY (SELECT CASE WHEN range > 1 THEN error('no')::INTEGER ELSE 1 END AS a FROM range(5)) TO '{file}'"));
+        Assert.AreEqual("a\n5\n6\n", File.ReadAllText(file));
+        Assert.AreEqual(1, Directory.GetFiles(_folder).Length);
+    }
+
+    [TestMethod]
+    public void Server_RefusesFilesUnlessAllowed()
+    {
+        using var server = DnpServer.Start(new() { Port = 0, Password = "x" });
+        using var db = Open(server.ConnectionString(":memory:") + ";Dialect=DUCKDB");
+        var file = Path.Combine(_folder, "x.csv").Replace('\\', '/');
+        File.WriteAllText(file, "a\n1\n");
+        foreach (var sql in new[]
+        {
+            $"SELECT * FROM '{file}'", $"SELECT * FROM read_csv('{file}')", $"SELECT * FROM read_text('{file}')", $"SELECT * FROM glob('{_folder}/*')", $"COPY (SELECT 1) TO '{file}2'", $"CREATE VIEW v AS FROM '{file}'",
+            $"EXPORT DATABASE '{_folder}/e'", $"IMPORT DATABASE '{_folder}'", $"ATTACH '{file}' AS a (READ_ONLY)", "SET enable_external_access = true"
+        })
+            Assert.AreEqual("42501", Assert.ThrowsExactly<DnpDbException>(() => db.Execute(sql), sql).SqlState, sql);
+        Assert.AreEqual(1, Directory.GetFileSystemEntries(_folder).Length);
+        db.Execute("ATTACH ':memory:' AS m; CREATE TABLE m.t (a INTEGER)");
+    }
+
     // ---- Values in .NET
 
     private sealed class Place { public int X { get; set; } public string? Name { get; set; } }

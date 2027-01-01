@@ -155,6 +155,8 @@ internal sealed partial class Parser
     private TableRef DuckTable()
     {
         var position = Current.Start;
+        // 'file.csv'
+        if (Current.Kind == TokenKind.String) _tokens[_i] = Current with { Kind = TokenKind.Quoted };
         var t = TablePrimary(false);
         return Try("TABLESAMPLE") ? new SampledTable(t, DuckSample()) { Pos = position } : t;
     }

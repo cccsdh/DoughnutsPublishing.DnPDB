@@ -38,15 +38,21 @@ public class SqlScriptTests
         db.Open();
         if (before != null && Run(db, File.ReadAllText(Path.Combine(Folder, before))) is var made && made.StartsWith("error")) Assert.Fail(made);
         var failures = new StringBuilder();
-        foreach (var block in Blocks(lines))
+        // Statements can use files in {dir}, a folder of their own
+        var folder = Path.Combine(Path.GetTempPath(), "dnpdb_" + Guid.NewGuid().ToString("N")).Replace('\\', '/');
+        try { foreach (var block in Blocks(lines)) Check(block); }
+        finally { if (Directory.Exists(folder)) Directory.Delete(folder, true); }
+        if (failures.Length > 0) Assert.Fail("\n" + failures);
+
+        void Check(List<string> block)
         {
             var arrow = block.FindIndex(l => l.StartsWith("-->"));
             var sql = string.Join("\n", arrow < 0 ? block : block[..arrow]);
             var expected = arrow < 0 ? "ok" : string.Join("\n", block[arrow..]).Replace("--> ", "").Replace("-->", "").Trim('\n');
-            var actual = Run(db, sql, expected).Trim('\n');
+            if (sql.Contains("{dir}")) Directory.CreateDirectory(folder);
+            var actual = Run(db, sql.Replace("{dir}", folder), expected.Replace("{dir}", folder)).Trim('\n').Replace(folder, "{dir}").Replace(folder.Replace('/', '\\'), "{dir}");
             if (actual != expected) failures.AppendLine($"{sql}\n  expected: {expected.Replace("\n", "\n            ")}\n  actual:   {actual.Replace("\n", "\n            ")}\n");
         }
-        if (failures.Length > 0) Assert.Fail("\n" + failures);
     }
 
     private static IEnumerable<List<string>> Blocks(IEnumerable<string> lines)

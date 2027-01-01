@@ -14,6 +14,11 @@ internal sealed partial class Binder
     private object? LookDuck(ObjectName n, Func<string, string> key)
     {
         var name = key(n.Name);
+        if (DuckNames.Places(root.Temporary?.Catalog, root.Catalog, schema, n) is { } places)
+        {
+            UsesTemporary = true;
+            return (n.Schema == null ? Temporary(name) : null) ?? places.Select(p => root.Temporary!.Catalog.Find(p, name)).FirstOrDefault(o => o != null);
+        }
         if (n.Database is { } database) return IsTemp(database) ? Same(n.Schema, "main") ? Temporary(name) : null : Same(database, root.Catalog.Called) ? root.Catalog.Find(n.Schema!, name) : null;
         if (n.Schema is { } s && !(Same(s, root.Catalog.Called) && root.Catalog.Schema(s) == null)) return IsTemp(s) ? Temporary(name) : (Same(s, "main") ? Temporary(name) : null) ?? root.Catalog.Find(s, name);
         return (n.Schema == null ? Temporary(name) : null) ?? root.Catalog.Find(schema, name) ?? root.Catalog.Find("main", name);
@@ -34,7 +39,7 @@ internal sealed partial class Binder
         if (x is not XConst { Value: { IsNull: false } text }) throw Err.Make("42601", $"Binder Error: The \"sequence_name\" argument in function \"{function}\" must be a constant expression", f.Pos);
         var name = Parser.TryName(text.AsString, _dialect) ?? throw Err.Make("42602", $"Catalog Error: Sequence with name {text.AsString} does not exist!", f.Pos);
         if (LookDuck(name, root.Catalog.SequenceName) is not SequenceDef s) throw Err.Make("42704", $"Catalog Error: Sequence with name {name.Name} does not exist!", f.Pos);
-        var (own, schemaName, key) = (ReferenceEquals(root.Temporary?.Catalog.Find("main", root.Catalog.SequenceName(name.Name)), s), s.Schema, root.Catalog.SequenceName(s.Name));
+        var (own, schemaName, key) = (ReferenceEquals(root.Temporary?.Catalog.Find(s.Schema, root.Catalog.SequenceName(s.Name)), s), s.Schema, root.Catalog.SequenceName(s.Name));
         SequenceDef Now(Ctx c) => (own ? c.Root.Temporary?.Catalog : c.Root.Catalog)?.Find(schemaName, key) as SequenceDef ?? throw Err.Make("42704", $"Catalog Error: Sequence with name {s.Name} does not exist!");
         switch (function)
         {
@@ -167,9 +172,9 @@ internal sealed partial class Binder
         switch (s.Kind)
         {
             case "TABLES":
-                var of = s.Name ?? schema;
-                if (root.Catalog.Schema(of) == null) throw Err.Make("3F000", $"Catalog Error: SHOW TABLES FROM: No catalog + schema named \"{root.Catalog.Called ?? "memory"}.{of}\" found.", s.Pos);
-                return Given("SELECT name FROM (SHOW ALL TABLES) WHERE schema " + (s.Name == null ? $"IN ('main', {DuckDbWriter.Text(of)})" : $"= {DuckDbWriter.Text(of)} AND NOT temporary") + " ORDER BY name");
+                var of = s.Name ?? DuckNames.Shown(schema);
+                if (DuckNames.Split(schema).Database == null && root.Catalog.Schema(of) == null) throw Err.Make("3F000", $"Catalog Error: SHOW TABLES FROM: No catalog + schema named \"{root.Catalog.Called ?? "memory"}.{of}\" found.", s.Pos);
+                return Given("SELECT name FROM (SHOW ALL TABLES) WHERE (database = current_database() OR temporary) AND schema " + (s.Name == null ? $"IN ('main', {DuckDbWriter.Text(of)})" : $"= {DuckDbWriter.Text(of)} AND NOT temporary") + " ORDER BY name");
             case "ALL TABLES":
                 return Given("SELECT database_name AS database, schema_name AS schema, name, column_names, column_types, temporary FROM " +
                     "(SELECT database_name, schema_name, table_name AS name, temporary FROM duckdb_tables() UNION ALL SELECT database_name, schema_name, view_name, temporary FROM duckdb_views() WHERE NOT internal) " +

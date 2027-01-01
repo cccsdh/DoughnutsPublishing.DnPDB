@@ -38,15 +38,36 @@ internal sealed partial class Ddl
 
     // ---- Temporary things live in a catalog of the session, which DuckDB calls temp
 
+    // Statements that say TEMPORARY mean the catalog of the session, also while another database is in use
+    private bool _ownDuck;
+
+    /// <summary>Where a name belongs in attached databases; null if it is not in one.</summary>
+    private string[]? AttachedDuck(ObjectName n) => _ownDuck ? null : DuckNames.Places(temporary != null ? Catalog : c.Root.Temporary?.Catalog, c.Root.Catalog, c.Session.Schema, n);
+
+    private bool IsAttachedDuck(Statement s)
+    {
+        if (c.Root.Temporary == null) return false;
+        ObjectName? target = s switch
+        {
+            CreateSchemaStatement x => new("main", "") { Database = x.Database ?? DuckNames.Split(c.Session.Schema).Database ?? "" }, DropStatement { Kind: "SCHEMA" } x => new("main", "") { Database = x.Name.Schema ?? DuckNames.Split(c.Session.Schema).Database ?? "" },
+            CreateTableStatement x => x.Name, CreateViewStatement x => x.Name, CreateSequenceStatement x => x.Name, CreateDuckStatement x => x.Name, CreateIndexStatement x => x.Table, AlterTableStatement x => x.Name,
+            TruncateStatement x => x.Table, CreateDuckTriggerStatement x => x.Table, RenameStatement x => x.Name, DropStatement x => x.On ?? x.Name, AlterSequenceStatement x => x.Name, CommentDuckStatement x => x.Name, _ => null
+        };
+        if (target == null || AttachedDuck(target) is not [var place, ..]) return false;
+        c.Session.NeedsWritable(place);
+        return true;
+    }
+
     private bool IsTemporaryDuck(Statement s)
     {
         switch (s)
         {
             case CreateTableStatement { OwnSession: true } or CreateViewStatement { OwnSession: true } or CreateSequenceStatement { OwnSession: true } or CreateDuckStatement { OwnSession: true }: return true;
             case CreateTableStatement x when IsTemp(x.Name): throw Err.Make("42601", "Parser Error: Only TEMPORARY table names can use the \"temp\" catalog");
-            case CreateViewStatement or CreateSequenceStatement or CreateDuckStatement: return false;
+            case CreateViewStatement or CreateSequenceStatement or CreateDuckStatement: return IsAttachedDuck(s);
         }
         if (c.Root.Temporary?.Catalog is not { } own) return false;
+        if (IsAttachedDuck(s)) return true;
         return s switch
         {
             CreateIndexStatement x => Has(x.Table), AlterTableStatement x => Has(x.Name), TruncateStatement x => Has(x.Table), CreateDuckTriggerStatement x => Has(x.Table), RenameStatement x => Has(x.Name),
@@ -63,7 +84,7 @@ internal sealed partial class Ddl
     private int RunTemporaryDuck(Statement s)
     {
         var at = new Ctx { Root = _root, Session = c.Session, Params = c.Params, Types = c.Types, Rows = [], Cache = [], Now = c.Now, Cancel = c.Cancel, Deadline = c.Deadline };
-        var (own, rows) = new Ddl(at, (_root.Temporary ?? Root.Empty(Catalog.Dialect)).Inside(_root.With(null))).Run(s);
+        var (own, rows) = new Ddl(at, (_root.Temporary ?? Root.Empty(Catalog.Dialect)).Inside(_root.With(null))) { _ownDuck = s is CreateTableStatement { OwnSession: true } or CreateViewStatement { OwnSession: true } or CreateSequenceStatement { OwnSession: true } or CreateDuckStatement { OwnSession: true } }.Run(s);
         _root = _root.With(own.Inside(null));
         return rows;
     }
@@ -72,6 +93,8 @@ internal sealed partial class Ddl
 
     private string SchemaDuck(ObjectName n)
     {
+        if (temporary != null && AttachedDuck(n) is { } places)
+            return places.Select(Catalog.Schema).FirstOrDefault(p => p != null) ?? throw Err.Make("3F000", $"Catalog Error: Schema with name {DuckNames.Shown(places[0])} does not exist!");
         if (temporary != null) return n.Schema == null || Same(n.Database ?? n.Schema, "temp") ? "main" : throw Err.Make("42601", "Parser Error: TEMPORARY table names can *only* use the \"temp\" catalog");
         if (n.Database != null && !Same(n.Database, Catalog.Called)) throw Err.Make("3F000", $"Catalog Error: Schema with name {n.Database} does not exist!");
         return Catalog.Schema(n.Schema ?? c.Session.Schema) ?? throw Err.Make("3F000", $"Catalog Error: Schema with name {n.Schema} does not exist!");
@@ -79,6 +102,7 @@ internal sealed partial class Ddl
 
     // The schemas in which a name can be
     private string[] PlacesDuck(ObjectName n) =>
+        temporary != null && AttachedDuck(n) is { } places ? n.Schema == null ? ["main", .. places] : places :
         temporary != null ? n.Schema == null || Same(n.Database ?? n.Schema, "temp") ? ["main"] : [] :
         n.Database != null && !Same(n.Database, Catalog.Called) ? [] : n.Schema != null ? [n.Schema] : [c.Session.Schema, "main"];
 
@@ -91,7 +115,7 @@ internal sealed partial class Ddl
     private DnpDbException Missing(char kind, ObjectName n) => Err.Make(kind switch { 'T' or 'V' => "42P01", 'N' => "3F000", 'M' or 'F' => "42883", _ => "42704" },
         n.Schema != null && kind != 'N' && Catalog.Schema(n.Schema) == null ? $"Catalog Error: {Words[kind]} with name \"{n}\" does not exist because schema \"{n.Schema}\" does not exist." : $"Catalog Error: {Words[kind]} with name {n.Name} does not exist!");
 
-    private static DnpDbException Exists(char kind, string name) => Err.Make(kind is 'T' or 'V' ? "42P07" : "42710", $"Catalog Error: {Words[kind]} with name \"{name}\" already exists!");
+    private static DnpDbException Exists(char kind, string name) => Err.Make(kind is 'T' or 'V' ? "42P07" : "42710", $"Catalog Error: {Words[kind]} with name \"{DuckNames.Shown(name)}\" already exists!");
     private static DnpDbException Needed(string verb, string name) => Err.Make("2BP01", $"Dependency Error: Cannot {verb} entry \"{name}\" because there are entries that depend on it.");
 
     // What is known besides the definition: see DuckDef
@@ -123,7 +147,8 @@ internal sealed partial class Ddl
 
     private void CreateSchemaDuck(CreateSchemaStatement s)
     {
-        if (s.Database != null && !Same(s.Database, Catalog.Called)) throw Err.Make("3F000", $"Binder Error: Catalog \"{s.Database}\" does not exist!");
+        if (temporary != null) s = new(DuckNames.Join(s.Database ?? DuckNames.Split(c.Session.Schema).Database!, s.Name), s.IfNotExists);
+        else if (s.Database != null && !Same(s.Database, Catalog.Called)) throw Err.Make("3F000", $"Binder Error: Catalog \"{s.Database}\" does not exist!");
         if (Catalog.Schema(s.Name) != null) { if (s.IfNotExists) return; throw Exists('N', s.Name); }
         if (Same(s.Name, "pg_catalog") || Catalog.IsInformation(s.Name)) throw Exists('N', s.Name);
         _root = _root.WithCatalog(Catalog.WithSchema(s.Name));
@@ -294,7 +319,7 @@ internal sealed partial class Ddl
     {
         var schema = SchemaDuck(s.Name);
         if (!s.Replace && !FreeDuck('V', schema, s.Name.Name, s.IfNotExists, false)) return;
-        var q = new Binder(_root, temporary == null ? schema : c.Session.SearchPath, [], false).Query(s.Query, null, null);
+        var q = new Binder(_root, temporary == null || DuckNames.Split(schema).Database != null ? schema : c.Session.SearchPath, [], false) { Ask = c.Session.Asking(c.Root, [], c.Deadline, c.Cancel) with { Run = null } }.Query(s.Query, null, null);
         if (s.Columns?.Count > q.Cols.Length) throw Err.Make("42601", "Binder Error: More VIEW aliases than columns in query result");
         FreeDuck('V', schema, s.Name.Name, false, s.Replace);
         string[] names = DistinctNames([.. q.Cols.Select((x, i) => s.Columns?.ElementAtOrDefault(i) ?? x.Name)], false);
@@ -496,10 +521,11 @@ internal sealed partial class Ddl
             }
             case "SCHEMA":
             {
+                if (temporary != null) s = s with { Name = new ObjectName(null, DuckNames.Join(s.Name.Schema ?? DuckNames.Split(c.Session.Schema).Database!, s.Name.Name)) };
                 if (Catalog.Schema(s.Name.Name) is not { } schema) { if (s.IfExists) return; throw Missing('N', s.Name); }
-                if (Same(schema, "main")) throw Err.Make("42501", "Catalog Error: Cannot drop entry \"main\" because it is an internal system entry");
+                if (Same(DuckNames.Shown(schema), "main")) throw Err.Make("42501", "Catalog Error: Cannot drop entry \"main\" because it is an internal system entry");
                 var inside = Catalog.Keys(schema).Where(o => o.Definition is not DuckDef { Kind: 'N' }).ToList();
-                if (inside.Count > 0 && !s.Cascade) throw Needed("drop", schema);
+                if (inside.Count > 0 && !s.Cascade) throw Needed("drop", DuckNames.Shown(schema));
                 foreach (var (key, definition) in inside) _root = definition is TableDef t ? _root.WithTable(Catalog.Without(t.Schema, t.Name), t, _ => null) : _root.WithCatalog(Catalog.Without(schema, key));
                 Forget('N', schema, schema);
                 _root = _root.WithCatalog(Catalog.WithoutSchema(schema));

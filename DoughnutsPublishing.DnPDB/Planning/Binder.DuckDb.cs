@@ -43,6 +43,8 @@ internal sealed partial class Binder
         to = KnownDuck(to);
         var from = x.Type;
         if (from == to || to.IsNull) return x;
+        // error('why') has no type, but must run
+        if (from.IsNull && x is XCall) return new XUnary("::" + DuckDbText.NameOf(to), to, x, v => v);
         if (from.IsNull || x is XConst { Value.IsNull: true }) return new XConst(SqlValue.Null, to);
         if (DuckDbText.IsUnknown(to) || DuckDbText.IsLiteral(to)) return PlainDuck(x);
         if (DuckDbText.IsText(from) && DuckDbText.IsText(to) || from.Code == to.Code && from.Variant == to.Variant && from.IsInteger || DuckDbText.IsLiteral(from) && to == SqlType.Integer)

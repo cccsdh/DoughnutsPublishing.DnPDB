@@ -22,6 +22,11 @@ public sealed class DnpServerOptions
     public string? Directory { get; set; }
     /// <summary>Whether each commit to a file waits for the disk. Default false.</summary>
     public bool Sync { get; set; }
+    /// <summary>
+    /// Whether clients may read and write files of this computer, with COPY, read_csv and the like of the DuckDB dialect. Default false,
+    /// because they could then use any file that this process can.
+    /// </summary>
+    public bool AllowFiles { get; set; }
 }
 
 /// <summary>Lets other processes use databases of this one, with <c>Server=localhost;Database=name</c> in their connection string.</summary>
@@ -45,7 +50,7 @@ public sealed class DnpServer : IDisposable
         _password = options.Password ?? "";
         if (!IPAddress.IsLoopback(options.Address) && _password.Length == 0)
             throw new ArgumentException($"A server that listens on {options.Address} can be reached from other computers, so it needs a password.");
-        _options = new DnpServerOptions { Port = options.Port, Address = options.Address, Sync = options.Sync };
+        _options = new DnpServerOptions { Port = options.Port, Address = options.Address, Sync = options.Sync, AllowFiles = options.AllowFiles };
         if (options.Directory is { } directory) System.IO.Directory.CreateDirectory(_directory = Path.GetFullPath(directory));
         if (_password.Length > 0) _key = Wire.KeyOf(_password, _salt);
         _listener = new TcpListener(options.Address, options.Port);
@@ -309,7 +314,7 @@ public sealed class DnpServer : IDisposable
                     var dialect = Wire.ReadDialect(r);
                     End();
                     _entry = server.Acquire(name, create, dialect);
-                    _session = new Session(_entry?.Database ?? Registry.NewPrivate(dialect), lockTimeout, strict);
+                    _session = new Session(_entry?.Database ?? Registry.NewPrivate(dialect), lockTimeout, strict) { FilesAllowed = server._options.AllowFiles };
                     if (strict && _session.Dialect != Dialect.Iso) { var other = _session.Dialect; End(); throw Err.Make("08004", $"The database {name} has the dialect {other.Name}, and Strict=true allows only ISO SQL."); }
                     // The client reads the SQL too
                     w.Write((byte)_session.Dialect.Id);

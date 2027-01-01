@@ -3,6 +3,9 @@ using System.Data;
 
 namespace DoughnutsPublishing.DnPDB.Engine;
 
+/// <summary>What a statement of DuckDB can ask while it is planned. A view has no Run, because what it is must not depend on the data.</summary>
+internal sealed record Asker(Session Session, SqlValue[] Values, Func<Binder, Bound_, List<SqlValue[]>>? Run);
+
 /// <summary>What a session of DuckDB has besides: transactions that an error ends, and settings.</summary>
 internal sealed partial class Session
 {
@@ -30,6 +33,7 @@ internal sealed partial class Session
                     var (name, value) = ((string, SqlValue?))set.Value!;
                     ConfigureDuck(name, value?.AsString);
                     return new StatementResult(-1);
+                case DuckStatement step: return Step(step, values, types, deadline, cancel);
                 default:
                     if (_tx is { ReadOnly: true } && s.Writes) throw Err.Make("25006", $"TransactionContext Error: Cannot write to database \"{DatabaseName}\" - transaction is launched in read-only mode");
                     r = Execute(s, values, types, deadline, cancel);
@@ -45,16 +49,14 @@ internal sealed partial class Session
         catch (OperationCanceledException) { Fail(); throw; }
     }
 
-    /// <summary>Runs a query while another is being planned, for PIVOT.</summary>
-    public Func<Binder, Bound_, List<SqlValue[]>> Asking(Root root, SqlValue[] values, long deadline, CancellationToken cancel) => (b, q) =>
+    /// <summary>Lets a statement ask for what it needs while it is being planned: the rows of a query, for PIVOT, and what the session has.</summary>
+    public Asker Asking(Root root, SqlValue[] values, long deadline, CancellationToken cancel) => new(this, values, (b, q) =>
     {
         var c = new Ctx { Root = root, Session = this, Params = values, Rows = new SqlValue[]?[b.Slots], Cache = new object?[b.Caches], Now = _tx?.Now ?? DateTimeOffset.UtcNow, Cancel = cancel, Deadline = deadline };
         var rows = new List<SqlValue[]>();
         foreach (var _ in q.Op.Run(c)) rows.Add(c.Rows[q.Slot]!);
         return rows;
-    };
-
-    public string DatabaseName => database.InFile ? System.IO.Path.GetFileNameWithoutExtension(database.Name) : "memory";
+    });
 
     private sealed class WatchedDuck(Session session, StatementResult rows) : IEnumerator<SqlValue[]>
     {
@@ -98,7 +100,8 @@ internal sealed partial class Session
     public string? SettingDuck(string name) => name switch
     {
         "timezone" => Zone.HasIanaId ? Zone.Id : TimeZoneInfo.TryConvertWindowsIdToIanaId(Zone.Id, out var iana) ? iana : Zone.Id,
-        "schema" => Schema,
+        "schema" => ShownSchema,
+        "enable_external_access" => FilesAllowed ? "true" : "false",
         _ => _duck.GetValueOrDefault(name) ?? (DuckSettings.TryGetValue(name, out var s) ? s.Value : null)
     };
 
@@ -112,10 +115,12 @@ internal sealed partial class Session
             case "schema" or "search_path":
                 var wanted = (value ?? "main").Split(',')[0].Trim().Trim('"');
                 if (wanted.Length == 0) wanted = "main";
-                if (wanted.Split('.') is [_, var last]) wanted = last;
-                if (wanted.ToLowerInvariant() is "temp" or "system") throw Err.Make("3F000", $"Catalog Error: SET {name} cannot be set to internal schema \"{wanted}\"");
-                Schema = Current.Catalog.Schema(wanted) ?? throw Err.Make("3F000", $"Catalog Error: SET {name}: No catalog + schema named \"{value}\" found.");
+                Schema = PlaceDuck(name, wanted);
                 return;
+            case "enable_external_access" when value?.ToLowerInvariant() is not ("false" or "0" or "off"):
+                if (!FilesAllowed) throw Err.Make("42501", "Invalid Input Error: Cannot enable external access while database is running");
+                return;
+            case "enable_external_access": FilesAllowed = false; return;
             case "default_null_order" or "null_order" when value != null:
                 value = value.ToLowerInvariant().Replace(' ', '_') switch { "nulls_first" or "first" or "null_first" or "sqlite" or "mysql" => "NULLS_FIRST", "nulls_last" or "last" or "null_last" or "postgres" => "NULLS_LAST", _ => throw Err.Make("22023", $"Parser Error: Unrecognized parameter for option NULL_ORDER \"{value}\", expected either NULLS FIRST, NULLS LAST, SQLite, MySQL or Postgres") };
                 break;

@@ -383,3 +383,21 @@ DROP FUNCTION twice(int)
 
 DROP DOMAIN small
 --> error 2BP01
+
+
+## Foreign keys of temporary tables
+CREATE TEMP TABLE tp (id int PRIMARY KEY)
+
+CREATE TEMP TABLE tc (id int REFERENCES tp ON DELETE CASCADE)
+
+INSERT INTO tp VALUES (1), (2)
+
+INSERT INTO tc VALUES (1), (2)
+
+INSERT INTO tc VALUES (3)
+--> error 23503
+
+DELETE FROM tp WHERE id = 1
+
+SELECT * FROM tc
+--> 2

@@ -185,9 +185,9 @@ internal sealed class Writer(Ctx c)
     }
 
     /// <summary>Whether all that a row refers to is there.</summary>
-    public bool HasTargets(TableDef t, SqlValue[] row) => _free || Array.TrueForAll(t.Foreign, f => f.Disabled || Pick(row, f.Columns) is var key && (Array.Exists(key, v => v.IsNull) || f.Target == t.Id && RowComparer.Whole.Equals(key, Pick(row, f.TargetColumns)) || HasKey(c.Root.Catalog.Table(f.Target), f, key)));
+    public bool HasTargets(TableDef t, SqlValue[] row) => _free || Array.TrueForAll(t.Foreign, f => f.Disabled || Pick(row, f.Columns) is var key && (Array.Exists(key, v => v.IsNull) || f.Target == t.Id && RowComparer.Whole.Equals(key, Pick(row, f.TargetColumns)) || HasKey(c.Root.CatalogOf(f.Target).Table(f.Target), f, key)));
     /// <summary>Whether a foreign key keeps a row from being deleted.</summary>
-    public bool IsReferred(TableDef t, SqlValue[] row) => !_free && c.Root.Catalog.ReferencesTo(t.Id).Exists(r => !r.Key.Disabled && r.Key.OnDelete is RefAction.NoAction or RefAction.Restrict && Children(r.Table, r.Key, [Pick(row, r.Key.TargetColumns)]).Count > 0);
+    public bool IsReferred(TableDef t, SqlValue[] row) => !_free && c.Root.CatalogOf(t.Id).ReferencesTo(t.Id).Exists(r => !r.Key.Disabled && r.Key.OnDelete is RefAction.NoAction or RefAction.Restrict && Children(r.Table, r.Key, [Pick(row, r.Key.TargetColumns)]).Count > 0);
 
     // Rows as they are now, without those that are gone
     private List<SqlValue[]> Still(TableDef t, List<SqlValue[]> rows)
@@ -208,7 +208,7 @@ internal sealed class Writer(Ctx c)
             data.Delete(row);
             Log(t, row, true);
         }
-        foreach (var (child, f) in c.Root.Catalog.ReferencesTo(t.Id)) if (!f.Disabled && !_free) After(() => Follow(t, child, f, rows.ConvertAll(r => (r, (SqlValue[]?)null)), f.OnDelete));
+        foreach (var (child, f) in c.Root.CatalogOf(t.Id).ReferencesTo(t.Id)) if (!f.Disabled && !_free) After(() => Follow(t, child, f, rows.ConvertAll(r => (r, (SqlValue[]?)null)), f.OnDelete));
     }
 
     public void Update(TableDef t, List<(SqlValue[] Old, SqlValue[] New)> changes)
@@ -230,7 +230,7 @@ internal sealed class Writer(Ctx c)
             if (moved.Count > 0) Later(f, () => CheckTargets(t, f, moved), w => w.CheckTargets(t, f, w.Still(t, moved)));
         }
         if (Array.Exists(t.Indexes, i => i.Deferrable)) Keys(t, changes.ConvertAll(p => p.New));
-        foreach (var (child, f) in c.Root.Catalog.ReferencesTo(t.Id))
+        foreach (var (child, f) in c.Root.CatalogOf(t.Id).ReferencesTo(t.Id))
         {
             if (f.Disabled || _free) continue;
             var moved = changes.Where(p => Differs(p.Old, p.New, f.TargetColumns)).Select(p => (p.Old, (SqlValue[]?)p.New)).ToList();
@@ -387,7 +387,7 @@ internal sealed class Writer(Ctx c)
 
     private void CheckTargets(TableDef t, ForeignDef f, List<SqlValue[]> rows)
     {
-        var parent = c.Root.Catalog.Table(f.Target);
+        var parent = c.Root.CatalogOf(f.Target).Table(f.Target);
         SqlValue[]? last = null;
         foreach (var row in rows)
         {

@@ -235,6 +235,7 @@ internal static partial class DuckDbFunctions
                 if (a.Length == 0 || a.Length > (down ? 1 : 2) || !a[0].Type.IsNull || a.Length == 1 && f.Name == "ROUND_EVEN") throw NoMatch(name, Array.ConvertAll(a, x => x.Type), f.Pos);
                 return new XConst(SqlValue.Null, down ? SqlType.Double : SqlType.BigInt);
             }
+            case "GETVARIABLE" when a is [XConst { Value: { IsNull: false } variable }]: return b.VariableDuck(variable.AsString);
             case "CURRENT_SETTING" when a is [XConst { Value: { IsNull: false } setting }]:
             {
                 var key = setting.AsString.ToLowerInvariant();
@@ -465,12 +466,12 @@ internal static partial class DuckDbFunctions
     private static void Others()
     {
         Add("txid_current() ubigint", (c, _, _) => SqlValue.Int(c.Session.GetHashCode() & 0xFFFFF | 1), true, true);
-        Add("current_schemas(boolean) varchar[]", (c, v, _) => Strings(v[0].IsTrue ? [c.Session.Schema, "main", "main", "pg_catalog"] : [c.Session.Schema]), true, true);
+        Add("current_schemas(boolean) varchar[]", (c, v, _) => Strings(v[0].IsTrue ? [c.Session.ShownSchema, "main", "main", "pg_catalog"] : [c.Session.ShownSchema]), true, true);
         Add("in_search_path(varchar,varchar) boolean", (c, v, _) => SqlValue.Bool(v[1].AsString is "main" or "pg_catalog" || v[1].AsString == c.Session.Schema), true, true);
                 Add("version() varchar", _ => SqlValue.Str("v2.0.1"));
         Add("current_user session_user user current_role() varchar", _ => SqlValue.Str("duckdb"));
-        Add("current_schema() varchar", (c, _, _) => SqlValue.Str(c.Session.Schema), true, true);
-        Add("current_database current_catalog() varchar", (c, _, _) => SqlValue.Str(c.Session.Database.InFile ? Path.GetFileNameWithoutExtension(c.Session.Database.Name) : "memory"), true, true);
+        Add("current_schema() varchar", (c, _, _) => SqlValue.Str(c.Session.ShownSchema), true, true);
+        Add("current_database current_catalog() varchar", (c, _, _) => SqlValue.Str(c.Session.DatabaseName), true, true);
         Add("uuid gen_random_uuid uuidv4() uuid", (_, _, _) => SqlValue.Uuid(Guid.NewGuid()), true, true);
         Add("uuidv7() uuid", (_, _, _) => SqlValue.Uuid(Guid.CreateVersion7()), true, true);
     }

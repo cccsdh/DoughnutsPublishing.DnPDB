@@ -226,7 +226,7 @@ internal static class Functions
             case "CURRENT_TIMESTAMP":
                 return new XCast(new XCall(f.Name, SqlType.TimestampTz, [], (c, _) => TimeZoneInfo.ConvertTime(c.Now, c.Zone) is var n ? SqlValue.TimestampTz(n.UtcTicks, (int)n.Offset.TotalMinutes) : default), new SqlType(SqlTypeCode.TimestampTz, -1, Digits(6)));
             case "CURRENT_USER" or "SESSION_USER" or "SYSTEM_USER" or "CURRENT_ROLE": return new XConst(SqlValue.Str("PUBLIC"), SqlType.VarChar);
-            case "CURRENT_SCHEMA": return new XCall(f.Name, SqlType.VarChar, [], (c, _) => SqlValue.Str(c.Session.Schema));
+            case "CURRENT_SCHEMA": return new XCall(f.Name, SqlType.VarChar, [], (c, _) => SqlValue.Str(c.Session.ShownSchema));
             case "CURRENT_CATALOG": return new XCall(f.Name, SqlType.VarChar, [], (c, _) => SqlValue.Str(c.Session.Database.Name));
 
             // ---- JSON
