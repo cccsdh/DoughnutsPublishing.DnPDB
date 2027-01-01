@@ -74,7 +74,7 @@ internal static class FirebirdFunctions
             case "ABS":
             {
                 var x = Number();
-                var type = FirebirdText.IsExact(x.Type) ? FirebirdText.Exact(Math.Max(2, FirebirdText.Size(x.Type)), x.Type.Scale, Kin(x.Type)) : Wide(x.Type);
+                var type = x.Type.Code == SqlTypeCode.SmallInt ? SqlType.Integer : FirebirdText.IsExact(x.Type) ? FirebirdText.Exact(Math.Max(2, FirebirdText.Size(x.Type)), x.Type.Scale, Kin(x.Type)) : Wide(x.Type);
                 return new XUnary(f.Name, type, x, v => v.Kind switch
                 {
                     Kind.Null => v, Kind.Double => SqlValue.Dbl(Math.Abs(v.AsDouble)), Kind.Decimal => SqlValue.Dec(Math.Abs(v.AsDecimal)), _ => v.Bits == long.MinValue ? throw FirebirdText.Overflow() : SqlValue.Int(Math.Abs(v.Bits))

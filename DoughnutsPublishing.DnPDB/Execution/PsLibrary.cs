@@ -91,13 +91,26 @@ internal sealed class PsLibrary(Catalog catalog)
         }
     }
 
+    private Dictionary<string, PsUnitCode[]>? _others;
+    /// <summary>In Firebird, the triggers that belong to no table, such as those for CONNECT or DDL.</summary>
+    public PsUnitCode[] TriggersFor(string what)
+    {
+        lock (this)
+        {
+            _others ??= catalog.Units.Where(u => u is { Kind: "TRIGGER", Disabled: false, On: null, IsFb: true }).GroupBy(u => u.Parsed.Trigger!.On!).ToDictionary(g => g.Key, g => Placed(g));
+            return _others.GetValueOrDefault(what) ?? [];
+        }
+    }
+
+    private PsUnitCode[] Placed(IEnumerable<UnitDef> all) => [.. all.OrderBy(u => u.Parsed.Trigger!.Position).ThenBy(u => u.Name, StringComparer.Ordinal).Select(Of)];
+
     private Dictionary<(string, string), PsUnitCode[]>? _triggers;
     /// <summary>The triggers of a table or view that are not switched off, in the order in which they fire.</summary>
     public PsUnitCode[] TriggersOn(string schema, string name)
     {
         lock (this)
         {
-            _triggers ??= catalog.Units.Where(u => u is { Kind: "TRIGGER", Disabled: false, On: not null }).GroupBy(u => u.On!.Value).ToDictionary(g => g.Key, g => Ordered([.. g.OrderByDescending(u => u.Number)]));
+            _triggers ??= catalog.Units.Where(u => u is { Kind: "TRIGGER", Disabled: false, On: not null }).GroupBy(u => u.On!.Value).ToDictionary(g => g.Key, g => g.First().IsFb ? Placed(g) : Ordered([.. g.OrderByDescending(u => u.Number)]));
             return _triggers.GetValueOrDefault((schema, name)) ?? [];
         }
 

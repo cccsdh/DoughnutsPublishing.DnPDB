@@ -312,6 +312,87 @@ public class FirebirdTests
     }
 
     [TestMethod]
+    public void TriggersFireForConnectionsAndTransactions()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"dnpdb-{Guid.NewGuid():N}.db");
+        try
+        {
+            using (var db = new DnpDbConnection($"File={file};Dialect=FIREBIRD"))
+            {
+                db.Open();
+                Scalar(db, "CREATE TABLE log (msg VARCHAR(50))");
+                Scalar(db, "CREATE EXCEPTION e_no 'not now'");
+                Scalar(db, "CREATE TRIGGER tr_in ON CONNECT AS BEGIN INSERT INTO log VALUES ('in'); END");
+                Scalar(db, "CREATE TRIGGER tr_out ON DISCONNECT AS BEGIN INSERT INTO log VALUES ('out'); END");
+            }
+            using (var db = new DnpDbConnection($"File={file}"))
+            {
+                db.Open();
+                Assert.AreEqual("out,in", Scalar(db, "SELECT LIST(msg) FROM log"));
+                Scalar(db, "CREATE TRIGGER tr_start ON TRANSACTION START AS BEGIN INSERT INTO log VALUES ('start'); END");
+                Scalar(db, "CREATE TRIGGER tr_end ON TRANSACTION COMMIT AS BEGIN IF (EXISTS (SELECT 1 FROM log WHERE msg = 'bad')) THEN EXCEPTION e_no; END");
+                Scalar(db, "DELETE FROM log");
+                using (var tx = db.BeginTransaction())
+                {
+                    using var c = db.CreateCommand();
+                    (c.Transaction, c.CommandText) = (tx, "SELECT COUNT(*) FROM log");
+                    Assert.AreEqual(1L, c.ExecuteScalar());
+                    c.CommandText = "INSERT INTO log VALUES ('bad')";
+                    c.ExecuteNonQuery();
+                    StringAssert.Contains(Assert.ThrowsExactly<DnpDbException>(tx.Commit).Message, "not now");
+                    tx.Rollback();
+                }
+                Scalar(db, "DROP TRIGGER tr_start");
+                Scalar(db, "DROP TRIGGER tr_out");
+                Scalar(db, "ALTER TRIGGER tr_in AS BEGIN EXCEPTION e_no; END");
+            }
+            using (var db = new DnpDbConnection($"File={file}"))
+            {
+                StringAssert.Contains(Assert.ThrowsExactly<DnpDbException>(db.Open).Message, "not now");
+                Assert.AreEqual(ConnectionState.Closed, db.State);
+            }
+        }
+        finally { File.Delete(file); }
+    }
+
+    [TestMethod]
+    public void FilesKeepTriggersAndPackages()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"dnpdb-{Guid.NewGuid():N}.db");
+        string[] questions =
+        [
+            "SELECT LIST(TRIM(RDB$TRIGGER_NAME) || RDB$TRIGGER_TYPE || '.' || RDB$TRIGGER_SEQUENCE || RDB$TRIGGER_INACTIVE) FROM RDB$TRIGGERS WHERE RDB$SYSTEM_FLAG = 0", "SELECT RDB$PACKAGE_BODY_SOURCE FROM RDB$PACKAGES",
+            "SELECT LIST(TRIM(RDB$PARAMETER_NAME)) FROM RDB$PROCEDURE_PARAMETERS", "SELECT RDB$DESCRIPTION FROM RDB$TRIGGERS WHERE RDB$TRIGGER_NAME = 'T_BI'", "SELECT k.f(20) FROM RDB$DATABASE"
+        ];
+        try
+        {
+            object?[] before;
+            using (var db = new DnpDbConnection($"File={file};Dialect=FIREBIRD"))
+            {
+                db.Open();
+                foreach (var sql in new[]
+                {
+                    "CREATE TABLE t (id INTEGER, v VARCHAR(10))", "CREATE TRIGGER t_bi FOR t BEFORE INSERT OR UPDATE POSITION 4 AS BEGIN NEW.v = UPPER(NEW.v); END", "CREATE TRIGGER t_ad FOR t INACTIVE AFTER DELETE AS BEGIN DELETE FROM t; END",
+                    "COMMENT ON TRIGGER t_bi IS 'in capitals'", "CREATE PACKAGE k AS BEGIN FUNCTION f (n INTEGER) RETURNS INTEGER; PROCEDURE p (a INTEGER) RETURNS (b INTEGER); END",
+                    "CREATE PACKAGE BODY k AS BEGIN FUNCTION f (n INTEGER) RETURNS INTEGER AS BEGIN RETURN n + 1; END PROCEDURE p (a INTEGER) RETURNS (b INTEGER) AS BEGIN b = f(a); SUSPEND; END END"
+                }) Scalar(db, sql);
+                before = Array.ConvertAll(questions, q => Scalar(db, q));
+            }
+            using (var db = new DnpDbConnection($"File={file}"))
+            {
+                db.Open();
+                CollectionAssert.AreEqual(before, Array.ConvertAll(questions, q => Scalar(db, q)));
+                Scalar(db, "INSERT INTO t VALUES (1, 'abc')");
+                Scalar(db, "INSERT INTO t VALUES (2, 'def')");
+                Scalar(db, "DELETE FROM t WHERE id = 1");
+                Assert.AreEqual("DEF", Scalar(db, "SELECT v FROM t"));
+                Assert.AreEqual(8, Scalar(db, "SELECT b FROM k.p(7)"));
+            }
+        }
+        finally { File.Delete(file); }
+    }
+
+    [TestMethod]
     public void TemporaryTablesBelongToTheirConnection()
     {
         using var db = Open();

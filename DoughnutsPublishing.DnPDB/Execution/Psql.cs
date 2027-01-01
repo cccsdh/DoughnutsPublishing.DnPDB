@@ -14,7 +14,7 @@ internal sealed record FbPlace(string Name, SqlType Type, bool NotNull, int Slot
 internal sealed class FbProc(string name, string shown)
 {
     /// <summary>As deep as Firebird lets procedures call each other.</summary>
-    private const int Deepest = 1000;
+    public const int Deepest = 1000;
 
     public string Name => name;
     /// <summary>What errors call it, such as procedure 'P'.</summary>
@@ -34,7 +34,8 @@ internal sealed class FbProc(string name, string shown)
     /// <summary>Runs it. The frame then has the rows and the values that go out.</summary>
     public PsFrame Call(PsRun run, PsFrame? outer, SqlValue[] given, long most)
     {
-        if (Body == null) throw FirebirdErrors.Wrong($"There is no body for {shown}");
+        if (Body == null)
+            throw Err.Make("2F000", $"Cannot execute {(Returns == null ? "procedure" : "function")} {name} of the unimplemented package {shown[(shown.IndexOf('\'') + 1)..].Split('.')[0]}").As(Returns == null ? 335544996 : 335544995);
         // What it changes is not counted for the block that calls it
         var changed = run.Changed;
         if (++run.Depth > Deepest) { run.Depth--; throw Err.Make("54001", "Too many concurrent executions of the same request").As(335544663); }

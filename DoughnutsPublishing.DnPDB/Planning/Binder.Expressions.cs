@@ -59,7 +59,7 @@ internal sealed partial class Binder
             var x = BindCore(e, scope);
             return _dialect.MySql ? ValueMy(x) : _dialect.Oracle ? ValueOra(x) : _dialect.MarksStrings ? Marked(x, e is FunctionExpr { Name: "LISTAGG" }) : x;
         }
-        catch (DnpDbException ex) when (ex.Position < 0 && e.Pos >= 0) { throw (_dialect.MySql || _dialect.Oracle) && ex.IsNumbered ? Err.Make(ex.SqlState, ex.Message, e.Pos).As(ex.Number) : Err.Make(ex.SqlState, ex.Message, e.Pos); }
+        catch (DnpDbException ex) when (ex.Position < 0 && e.Pos >= 0) { throw (_dialect.MySql || _dialect.Oracle || _dialect.Firebird) && ex.IsNumbered ? Err.Make(ex.SqlState, ex.Message, e.Pos).As(ex.Number) : Err.Make(ex.SqlState, ex.Message, e.Pos); }
     }
 
     /// <summary>

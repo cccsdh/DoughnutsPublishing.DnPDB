@@ -104,13 +104,13 @@ internal sealed class Firing
     private readonly List<(SqlValue[]? Old, SqlValue[]? New)> _all = [];
 
     /// <summary>Whether a table has triggers that fire.</summary>
-    public static bool Has(Ctx c, TableDef t) => t.Triggers.Length > 0 && !c.Session.IsReplica || t.Dialect.Oracle && PsFiring.Has(c.Root, t.Schema, t.Name);
+    public static bool Has(Ctx c, TableDef t) => t.Triggers.Length > 0 && !c.Session.IsReplica || (t.Dialect.Oracle || t.Dialect.Firebird) && PsFiring.Has(c.Root, t.Schema, t.Name);
 
     /// <summary>Begins with the triggers BEFORE ... FOR EACH STATEMENT. An UPDATE has the columns that it sets.</summary>
     public Firing(Ctx c, Writer w, TableDef t, TriggerEvent e, IEnumerable<int>? set = null, bool single = false)
     {
         (_c, _w, _t, _event) = (c, w, t, e);
-        if (t.Dialect.Oracle)
+        if (t.Dialect.Oracle || t.Dialect.Firebird)
         {
             _set = null!;
             _oracle = new PsFiring(c, t, e, set?.Select(i => t.Columns[i].Name).ToHashSet(), false) { IsSingle = single };
@@ -264,7 +264,9 @@ internal sealed class InsteadPlan(TableDef view, TriggerSet? triggers, TriggerEv
             if (what == TriggerEvent.Insert) for (var i = 0; i < columns.Length; i++) after![columns[i]] = Stored(from[i], columns[i]);
             foreach (var (k, value) in set ?? []) after![k] = value == null ? SqlValue.Null : Stored(value.Eval(c), k);
             var goes = true;
-            oracle?.Fire(TriggerTime.InsteadOf, true, before, after);
+            // In Firebird, those before and after do the work
+            oracle?.Fire(Table.Dialect.Firebird ? TriggerTime.Before : TriggerTime.InsteadOf, true, before, after);
+            if (Table.Dialect.Firebird) oracle!.Fire(TriggerTime.After, true, before, after);
             foreach (var g in triggers?.Items ?? [])
             {
                 if (g.Def.Disabled || g.Def.Time != TriggerTime.InsteadOf || (g.Def.Events & what) == 0) continue;

@@ -135,7 +135,9 @@ internal sealed partial class Parser
             {
                 var body = Try("BODY");
                 var name = Name("a package");
+                _definer = null;
                 Security();
+                var definer = _definer;
                 Expect("AS");
                 var at = Current.Start;
                 Expect("BEGIN");
@@ -148,7 +150,7 @@ internal sealed partial class Parser
                     all.Add(FbRoutine(function, start, null));
                     TrySymbol(";");
                 }
-                return new PsUnit(body ? "PACKAGE BODY" : "PACKAGE", name) { Package = new PsPackage(name, all, null, []) { At = at } };
+                return new PsUnit(body ? "PACKAGE BODY" : "PACKAGE", name) { Package = new PsPackage(name, all, null, []) { At = at, Definer = definer } };
             }
         }
         _i--;
@@ -173,8 +175,9 @@ internal sealed partial class Parser
                 same = Try("DETERMINISTIC");
             }
             else if (Try("RETURNS")) parameters = [.. parameters, .. FbParameters(ParameterMode.Out)];
+            _definer = null;
             Security();
-            var head = new PsHead(name, function, parameters, returns, position) { Deterministic = same, ReturnsValue = strict };
+            var head = new PsHead(name, function, parameters, returns, position) { Deterministic = same, ReturnsValue = strict, Definer = _definer };
             if (Is("EXTERNAL")) throw Err.Unsupported("A routine in another language", Current.Start);
             if (whole == false || whole == null && !Is("AS")) return new PsRoutine(head, null);
             var at = Current.Start;
@@ -528,7 +531,7 @@ internal sealed partial class Parser
         var g = Event(name, table, out var what);
         if (Active() is { } late) disabled = !late;
         long position = 0;
-        var from = Current.Start;
+        _definer = null;
         while (true)
         {
             if (Try("POSITION")) position = Whole();
@@ -536,9 +539,10 @@ internal sealed partial class Parser
             else if (!Security()) break;
         }
         if (table == null && what == null) throw Unexpected("ON and a table");
+        var definer = _definer;
         var at = Current.Start;
         var body = InPsql(new FbReading { IsTrigger = true }, FbBody);
-        return g with { Table = table ?? new ObjectName(null, ""), Disabled = disabled, Position = position, On = what, Body = body, BodyAt = at, BodyEnd = Previous.End };
+        return g with { Table = table ?? new ObjectName(null, ""), Disabled = disabled, Position = position, On = what, Body = body, BodyAt = at, BodyEnd = Previous.End, Definer = definer };
     }
 
     private bool? Active() => Try("ACTIVE") ? true : Try("INACTIVE") ? false : null;
@@ -575,7 +579,7 @@ internal sealed partial class Parser
                     var verb = Try("CREATE") ? "CREATE" : Try("ALTER") ? "ALTER" : Try("DROP") ? "DROP" : throw Unexpected("INSERT, UPDATE or DELETE");
                     var of = _tokens[_i++].Text;
                     if (of == "PACKAGE" && Try("BODY")) of = "PACKAGE BODY";
-                    ddl.Add(verb + " " + of);
+                    ddl.Add($"{verb} {(of == "GENERATOR" ? "SEQUENCE" : of)}");
                 }
                 else throw Unexpected("INSERT, UPDATE or DELETE");
             } while (Try("OR"));

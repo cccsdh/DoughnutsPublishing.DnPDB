@@ -51,7 +51,16 @@ public sealed class DnpDbConnection : DbConnection
         _entry = Registry.Acquire(_settings);
         // A private database lives as long as this object, so closing in between does not lose it
         var database = _entry?.Database ?? (_private ??= Registry.NewPrivate(_settings.Dialect));
-        Opened(new Session(database, _settings.LockTimeout < 0 ? -1 : _settings.LockTimeout * 1000, _settings.Strict));
+        var session = new Session(database, _settings.LockTimeout < 0 ? -1 : _settings.LockTimeout * 1000, _settings.Strict);
+        try { session.Connected(); }
+        catch
+        {
+            session.Dispose();
+            if (_entry != null) Registry.Release(_entry);
+            _entry = null;
+            throw;
+        }
+        Opened(session);
     }
 
     private void Opened(ISession session)

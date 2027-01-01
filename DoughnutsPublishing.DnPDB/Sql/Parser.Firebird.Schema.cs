@@ -144,12 +144,14 @@ internal sealed partial class Parser
         return new CreateTableStatement(name, columns, constraints, false) { Global = global, OnCommit = end };
     }
 
-    // SQL SECURITY DEFINER: there are no rights here
+    // SQL SECURITY DEFINER: there are no rights here, and only the catalog shows it
+    private bool? _definer;
     private bool Security()
     {
         if (!Try("SQL")) return false;
         Expect("SECURITY");
-        if (!Try("DEFINER")) Expect("INVOKER");
+        _definer = Try("DEFINER");
+        if (_definer == false) Expect("INVOKER");
         return true;
     }
 
@@ -398,18 +400,21 @@ internal sealed partial class Parser
         var kind = Current.Kind == TokenKind.Word ? _tokens[_i++].Text : throw Unexpected("what the comment is on");
         string name = "";
         string? part = null;
-        if (kind is "PROCEDURE" or "FUNCTION" && Try("PARAMETER")) kind = "PARAMETER";
+        if (kind is "PROCEDURE" or "FUNCTION" && Try("PARAMETER")) kind += " PARAMETER";
         switch (kind)
         {
             case "DATABASE": break;
             case "CHARACTER": Expect("SET"); name = Name(); break;
-            case "COLUMN" or "PARAMETER":
+            case "COLUMN" or "PARAMETER" or "PROCEDURE PARAMETER" or "FUNCTION PARAMETER":
                 name = Name();
                 ExpectSymbol(".");
                 part = Name();
+                // One of a package
+                if (kind != "COLUMN" && TrySymbol(".")) (name, part) = ($"{name}.{part}", Name());
                 break;
             case "TABLE" or "VIEW" or "DOMAIN" or "SEQUENCE" or "GENERATOR" or "INDEX" or "EXCEPTION" or "ROLE" or "USER" or "COLLATION" or "TRIGGER" or "PROCEDURE" or "FUNCTION" or "PACKAGE" or "FILTER" or "MAPPING":
                 name = Name();
+                if (kind is "PROCEDURE" or "FUNCTION" && TrySymbol(".")) name += "." + Name();
                 break;
             default: _i--; throw Unexpected("what the comment is on");
         }

@@ -205,6 +205,7 @@ internal static partial class FirebirdCatalog
                         ("RDB$IDENTITY_TYPE", x.Identity == null ? null : x.Identity.Always ? 0 : 1), ("RDB$DESCRIPTION", Said("COLUMN", $"{t.Name}.{x.Name}"))]);
                 }
             }
+            NumberPrograms(ref last);
             foreach (var (v, _, _) in _views)
             {
                 Col[] cols;
@@ -239,12 +240,12 @@ internal static partial class FirebirdCatalog
             var (code, length, sub, precision) = t.Code switch
             {
                 SqlTypeCode.Boolean => (23, 1, (int?)null, (int?)null),
-                SqlTypeCode.SmallInt or SqlTypeCode.TinyInt => (7, 2, 0, 0),
-                SqlTypeCode.Integer => (8, 4, 0, 0),
+                SqlTypeCode.SmallInt or SqlTypeCode.TinyInt => (7, 2, 0, computed ? 4 : 0),
+                SqlTypeCode.Integer => (8, 4, 0, computed ? 9 : 0),
                 SqlTypeCode.BigInt => (16, 8, 0, computed ? 18 : 0),
                 SqlTypeCode.Numeric when t.Length == 38 && t.Scale == 0 && t.Variant == Variant.Scaled => (26, 16, 0, computed ? 38 : 0),
                 SqlTypeCode.Numeric => (size == 3 ? 26 : size == 2 ? 16 : t.Length is > 0 and <= 4 && t.Variant == Variant.None ? 7 : 8, size == 3 ? 16 : size == 2 ? 8 : t.Length is > 0 and <= 4 && t.Variant == Variant.None ? 2 : 4,
-                    t.Variant == Variant.Decimal ? 2 : t.Scale == 0 && computed ? 0 : 1, computed ? size == 3 ? 38 : size == 2 ? 18 : 9 : t.Length),
+                    t.Variant == Variant.Decimal ? 2 : t.Scale == 0 && computed ? 0 : 1, computed ? size == 3 ? 38 : size == 2 ? 18 : t.Length is > 0 and <= 4 && t.Variant == Variant.None ? 4 : 9 : t.Length),
                 SqlTypeCode.DecFloat => t.Length == 16 ? (24, 8, null, 16) : (25, 16, null, 34),
                 SqlTypeCode.Real => (10, 4, null, null),
                 SqlTypeCode.Double => (27, 8, null, null),
@@ -298,6 +299,7 @@ internal static partial class FirebirdCatalog
             void Table(TableRef t)
             {
                 if (t is NamedTable n) found.Add((n.Name.Name, n.Alias ?? n.Name.Name));
+                else if (t is FunctionTable f) found.Add((f.Name, f.Alias ?? f.Name));
                 else if (t is JoinTable j) { Table(j.L); Table(j.R); }
                 else if (t is DerivedTable d) Body(d.Query.Body);
             }
@@ -331,13 +333,18 @@ internal static partial class FirebirdCatalog
             {
                 ("RDB$TRIGGER_NAME", g.Name), ("RDB$RELATION_NAME", g.Relation), ("RDB$TRIGGER_SEQUENCE", 0), ("RDB$TRIGGER_TYPE", g.Type), ("RDB$TRIGGER_SOURCE", g.Source), ("RDB$TRIGGER_BLR", Compiled), ("RDB$TRIGGER_INACTIVE", 0),
                 ("RDB$SYSTEM_FLAG", g.System), ("RDB$FLAGS", g.System == 4 ? 3 : 1)
-            }),
+            }).Concat(OfTriggers()),
+            "RDB$PROCEDURES" => OfProcedures(),
+            "RDB$PROCEDURE_PARAMETERS" => OfParameters(),
+            "RDB$FUNCTIONS" => OfFunctions(),
+            "RDB$FUNCTION_ARGUMENTS" => OfArguments(),
+            "RDB$PACKAGES" => OfPackages(),
             "RDB$GENERATORS" => Generators(),
             "RDB$EXCEPTIONS" => _c.Ducks('X').Select((d, i) => new (string, object?)[]
                 { ("RDB$EXCEPTION_NAME", d.Name), ("RDB$EXCEPTION_NUMBER", i + 1), ("RDB$MESSAGE", d.Sql), ("RDB$SYSTEM_FLAG", 0), ("RDB$OWNER_NAME", Owner), ("RDB$DESCRIPTION", Said("EXCEPTION", d.Name)) }),
             "RDB$VIEW_RELATIONS" => _views.SelectMany(v => Relations(v.Def).Select((r, i) => new (string, object?)[]
-                { ("RDB$VIEW_NAME", v.Def.Name), ("RDB$RELATION_NAME", r.Name), ("RDB$VIEW_CONTEXT", i + 1), ("RDB$CONTEXT_NAME", r.Alias), ("RDB$CONTEXT_TYPE", 0) })),
-            "RDB$DEPENDENCIES" => Dependencies(),
+                { ("RDB$VIEW_NAME", v.Def.Name), ("RDB$RELATION_NAME", r.Name), ("RDB$VIEW_CONTEXT", i + 1), ("RDB$CONTEXT_NAME", r.Alias), ("RDB$CONTEXT_TYPE", _c.Find(_c.Dialect.DefaultSchema, r.Name) is UnitDef ? 2 : 0) })),
+            "RDB$DEPENDENCIES" => Dependencies().Concat(OfUnits()),
             _ => []
         };
 

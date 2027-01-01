@@ -316,6 +316,8 @@ public sealed class DnpServer : IDisposable
                     _entry = server.Acquire(name, create, dialect);
                     _session = new Session(_entry?.Database ?? Registry.NewPrivate(dialect), lockTimeout, strict) { FilesAllowed = server._options.AllowFiles };
                     if (strict && _session.Dialect != Dialect.Iso) { var other = _session.Dialect; End(); throw Err.Make("08004", $"The database {name} has the dialect {other.Name}, and Strict=true allows only ISO SQL."); }
+                    try { _session.Connected(); }
+                    catch { End(); throw; }
                     // The client reads the SQL too
                     w.Write((byte)_session.Dialect.Id);
                     break;

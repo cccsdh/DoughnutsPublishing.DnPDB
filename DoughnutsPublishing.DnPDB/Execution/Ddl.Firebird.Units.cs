@@ -11,9 +11,11 @@ internal sealed partial class Ddl
         if (old == null && s.Mode == FbMode.Alter) throw Err.Make("42704", $"{Called(s.Kind)} {s.Name} not found");
         if (old == null && s.Kind == "PROCEDURE" && Catalog.Find(Main, s.Name) is TableDef or ViewDef) throw Err.Make("42710", $"Table {s.Name} already exists");
         if (old != null && s.Mode == FbMode.Create || old == null && Catalog.Find(Main, key) != null) throw Err.Make("42710", $"{Called(s.Kind)} {s.Name} already exists");
-        if (s.Mode == FbMode.Recreate && old != null) DropUnitFb(s.Kind, s.Name);
+        if (s.Mode == FbMode.Recreate && old != null) { DropUnitFb(s.Kind, s.Name); ForgetAll(s.Kind, s.Name); }
         var def = new UnitDef(Main, s.Name, s.Kind, s.Sql) { IsFb = true, Number = s.Mode != FbMode.Recreate && old != null ? old.Number : Catalog.Units.Select(u => u.Number).DefaultIfEmpty().Max() + 1 };
         if (s.Unit.Trigger is { } g) def = PlacedFb(def, g);
+        // A new header needs a new body
+        if (s.Kind == "PACKAGE" && old != null) _root = _root.WithCatalog(Catalog.Without(Main, UnitDef.FbKey("PACKAGE BODY", s.Name)));
         PutUnitFb(def);
     }
 
@@ -36,6 +38,8 @@ internal sealed partial class Ddl
 
     private void DropUnitFb(string kind, string name)
     {
+        // Without a body, there is nothing to do
+        if (kind == "PACKAGE BODY" && UnitFb(kind, name) == null && UnitFb("PACKAGE", name) != null) return;
         var old = UnitFb(kind, name) ?? throw Err.Make("42704", $"{Called(kind)} {name} not found");
         var before = _root;
         _root = _root.WithCatalog(Catalog.Without(Main, old.OwnKey));
@@ -61,5 +65,14 @@ internal sealed partial class Ddl
         }
     }
 
-    private UnitDef PlacedFb(UnitDef def, PsTrigger g) => throw Err.Unsupported("A trigger");
+    // PK.P is one of a package
+    private FbProc? RoutineFb(bool function, string name)
+    {
+        var dot = name.IndexOf('.');
+        var unit = dot < 0 ? UnitFb(function ? "FUNCTION" : "PROCEDURE", name) : UnitFb("PACKAGE", name[..dot]);
+        if (unit == null) return null;
+        var code = Catalog.Library.Of(unit);
+        code.Ready(_root);
+        return dot < 0 ? code.Thing as FbProc : (code.Thing as PsScope)?.Names.GetValueOrDefault(PsCompiler.KeyFb(function, name[(dot + 1)..])) as FbProc;
+    }
 }

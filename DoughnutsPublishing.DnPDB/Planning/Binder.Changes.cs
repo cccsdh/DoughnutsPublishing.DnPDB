@@ -221,6 +221,7 @@ internal sealed partial class Binder
 
     private (ChangePlan, TableDef) Merge(MergeStatement s, Cte_? ctes)
     {
+        if (_dialect.Firebird && ViewOf(s.Table) is { } fires && new[] { TriggerEvent.Insert, TriggerEvent.Update, TriggerEvent.Delete }.Any(e => IsInstead(fires, e))) throw Err.Unsupported("MERGE or UPDATE OR INSERT on a view with triggers");
         var written = _dialect.Firebird && ViewOf(s.Table) is { } view ? Written(view, s.Pos) : null;
         var (t, target) = written != null ? (written.Table, ThroughFb(written, s.Alias)) : Target(s.Table, s.Alias, s.Pos, ctes) is var own ? (own.Item1, own.Item2) : default;
         var from = BindFrom(s.Source, null, ctes, []);

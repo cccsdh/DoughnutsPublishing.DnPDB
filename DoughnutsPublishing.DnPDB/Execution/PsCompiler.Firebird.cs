@@ -103,6 +103,7 @@ internal sealed partial class PsCompiler
         _shown = $"trigger '{g.Name}'";
         var row = code.Def.On is { } on ? RowOf(new ObjectName(null, on.Name), 0) : SqlType.Null;
         var made = new PsTriggerCode(g, _level) { Row = row };
+        if (code.Def.On is { } its && _root.Catalog.Find(its.Schema, its.Name) is TableDef t) _computed = [.. t.Columns.Where(x => x.Generated != null).Select(x => x.Name)];
         // In the order of the constants of PsTriggerCode
         foreach (var name in new[] { "NEW", "OLD" })
         {
@@ -129,6 +130,8 @@ internal sealed partial class PsCompiler
         var before = (_level, _scope);
         var level = new PsLevel(parent, null);
         Enter(level, _scope, h.Name);
+        var given = h.Parameters.Where(a => a.Mode == ParameterMode.In).SkipWhile(a => a.Default == null).FirstOrDefault(a => a.Default == null);
+        if (given != null) throw Err.Make("42000", "can not define a not null column with NULL as default value; defaults must be last", given.Pos).As(h.IsFunction ? 336397260 : 336397265);
         var returns = h.Returns == null ? null : TypeFb(h.Returns);
         var all = h.Parameters.ConvertAll(a =>
         {
@@ -259,6 +262,9 @@ internal sealed partial class PsCompiler
         }
     }
 
+    // The columns of a trigger's table that it cannot set
+    private HashSet<string> _computed = [];
+
     private TargetFb TargetOf(Expr e)
     {
         Bind();
@@ -266,7 +272,7 @@ internal sealed partial class PsCompiler
         var name = c.Parts[0][1..];
         if (_level.Binder.VariableFb(name) is not { } v || v.Type.Variant == Variant.Row != (c.Parts.Length == 2)) throw Err.Make("42703", $"Column unknown {string.Join('.', c.Parts).TrimStart(':')}", e.Pos);
         var place = _level.Binder.PlaceFb(v);
-        if (v.Given) throw Err.Make("42809", $"attempted update of read-only column {string.Join('.', c.Parts).TrimStart(':')}", e.Pos).As(335544359);
+        if (v.Given || c.Parts.Length == 2 && _computed.Contains(c.Name)) throw Err.Make("42809", $"attempted update of read-only column {string.Join('.', c.Parts).TrimStart(':')}", e.Pos).As(335544359);
         if (c.Parts.Length == 1) return new TargetFb(place, new FbPlace(name, v.Type, v.NotNull, v.Slot), -1);
         var at = Array.FindIndex(v.Type.Fields!, f => f.Name == c.Name);
         return at >= 0 ? new TargetFb(place, new FbPlace(c.Name, v.Type.Fields![at].Type with { Domain = null }, false, v.Slot), at) : throw Err.Make("42703", $"Column unknown {name}.{c.Name}", e.Pos);
@@ -588,6 +594,7 @@ internal sealed partial class PsCompiler
         var changes = made is ChangeStatement;
         return f =>
         {
+            f.Touched = 0;
             var (count, given, rows) = f.Run.Session.StepFb(made, f, changes ? int.MaxValue : 2);
             f.Touched = count;
             if (changes) f.Run.Changed += count;

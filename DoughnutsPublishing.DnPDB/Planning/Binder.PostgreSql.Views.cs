@@ -9,11 +9,11 @@ internal sealed partial class Binder
     // The view that a change names, if it names one
     private ViewDef? ViewOf(ObjectName name) => (_dialect.Postgres ? FindPg(name) : _dialect.Oracle ? FindOra(name) : _dialect.Firebird ? Find<ViewDef>(name) : null) as ViewDef;
 
-    private bool IsInstead(ViewDef v, TriggerEvent e) => _dialect.Oracle ? IsInsteadOra(v, e) : Array.Exists(v.Triggers, g => !g.Disabled && g.Time == TriggerTime.InsteadOf && (g.Events & e) != 0);
+    private bool IsInstead(ViewDef v, TriggerEvent e) => _dialect.Oracle ? IsInsteadOra(v, e) : _dialect.Firebird ? IsInsteadFb(v, e) : Array.Exists(v.Triggers, g => !g.Disabled && g.Time == TriggerTime.InsteadOf && (g.Events & e) != 0);
 
     // A view stands for a table without any rules while triggers do the work
     private TableDef Standing(ViewDef v) => new(int.MaxValue, v.Schema, v.Name, [.. RowType(v).Fields!.Select(c => new ColumnDef(c.Name, c.Type))]) { Dialect = _dialect };
-    private TriggerSet? TriggersOf(ViewDef v, TableDef standing) => _dialect.Oracle ? null : new(v.Schema, v.Name, v.Triggers, [.. Enumerable.Range(0, standing.Columns.Length)], [.. standing.Columns.Select(c => new Col(c.Name, c.Type))], root);
+    private TriggerSet? TriggersOf(ViewDef v, TableDef standing) => _dialect.Oracle || _dialect.Firebird ? null : new(v.Schema, v.Name, v.Triggers, [.. Enumerable.Range(0, standing.Columns.Length)], [.. standing.Columns.Select(c => new Col(c.Name, c.Type))], root);
 
     private WrittenView Written(ViewDef v, int position)
     {

@@ -38,5 +38,7 @@ internal sealed record FbRunStatement(PsRoutine? Block, FbCall? Call, string Sql
 
 /// <summary>CREATE, ALTER or RECREATE of a procedure, function, trigger, package or the body of one, with its whole text.</summary>
 internal sealed record FbUnitStatement(string Kind, string Name, string Sql, FbMode Mode, PsUnit Unit) : Statement;
+/// <summary>Fires what belongs to CONNECT, DISCONNECT, TRANSACTION START, COMMIT or ROLLBACK. Only the session makes it.</summary>
+internal sealed record FbFireStatement(string What) : Statement;
 /// <summary>ALTER TRIGGER with only some of its parts.</summary>
 internal sealed record FbTriggerStatement(string Name, bool? Active, string? Event, long? Position, string? Body) : Statement;

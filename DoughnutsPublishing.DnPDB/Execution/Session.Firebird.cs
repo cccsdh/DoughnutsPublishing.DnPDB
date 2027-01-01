@@ -28,7 +28,7 @@ internal sealed partial class Session
                 }
             }
             if (_temporary != null || Current.Catalog.HasSessionTables) _temporary = Ddl.SessionTables(Current, _temporary);
-            var r = Execute(s, values, types, deadline, cancel);
+            var r = _tx == null && HasOnTransaction && s is not (TransactionStatement or NoStatement or SetStatement) ? Enclosed(s, values, types, deadline, cancel) : Execute(s, values, types, deadline, cancel);
             // The provider counts 0 rows for what changes none
             return r.Cols == null ? r.Affected < 0 ? new StatementResult(0) { Messages = r.Messages } : r : new StatementResult(r.Affected, r.Cols, new StatedRows(r), r.Extend, r.Watch) { Messages = r.Messages };
         }
@@ -96,7 +96,9 @@ internal sealed partial class Session
         return had;
     }
 
-    public string? GetContext(string space, string name) => ContextOf(space)?.GetValueOrDefault(name);
+    public string? GetContext(string space, string name) => space == "DDL_TRIGGER"
+        ? (_defining ?? throw Err.Make("42000", "Invalid usage of context namespace DDL_TRIGGER").As(335545009)).GetValueOrDefault(name)
+        : ContextOf(space)?.GetValueOrDefault(name);
 
     private Dictionary<string, string>? ContextOf(string space)
     {

@@ -29,7 +29,7 @@ internal sealed partial class Binder
         var code = Ready(p);
         if (code.Thing is not PsScope scope || scope.Names.GetValueOrDefault(key) is not FbProc found) return null;
         // What only the body has is private
-        for (var s = Program; !scope.Public!.Contains(key); s = s.Parent) if (s == null) return null; else if (s == scope) break;
+        for (var s = Program; !scope.Public!.Contains(key); s = s.Parent) if (s == null) throw Err.Make("42000", $"{(function ? "Function" : "Procedure")} {name} is private to package {package}").As(335545018); else if (s == scope) break;
         return found;
 
         PsUnitCode Ready(UnitDef d)
@@ -132,6 +132,9 @@ internal sealed partial class Binder
 
     // ---- FROM
 
+    // Any trigger for an event takes the place of what a view would do by itself
+    private bool IsInsteadFb(ViewDef v, TriggerEvent e) => root.Catalog.HasUnits && Array.Exists(root.Catalog.Library.TriggersOn(v.Schema, v.Name), u => (u.Def.Parsed.Trigger!.Events & e) != 0);
+
     private From? ProcedureFb(ObjectName name, List<X> args, string? alias, List<string>? columns, int position)
     {
         if (FindFb(false, name.Schema, name.Name) is not { } p) return null;
@@ -140,6 +143,6 @@ internal sealed partial class Binder
         Calls = true;
         var slot = NewSlot();
         var shown = alias ?? p.Name;
-        return new From(new LeafRel(slot, null, new ProcedureRows(slot, p, p.Parent == null ? null : PlaceFb(p.Parent, 0), given)), [new Source(shown, null, slot, Rename(p.Cols, columns, shown))], []);
+        return new From(new LeafRel(slot, null, new ProcedureRows(slot, p, p.Parent == null ? null : PlaceFb(p.Parent, 0), given)), [new Source(shown, null, slot, Rename(p.Parent != null ? p.Cols : Array.ConvertAll(p.Cols, x => x with { Origin = (_dialect.DefaultSchema, p.Name, x.Name) }), columns, shown))], []);
     }
 }

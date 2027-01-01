@@ -40,7 +40,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
             case DropStatement x: Drop(x); break;
             case TruncateStatement x: Truncate(x); break;
             case CreateProcedureStatement x: CreateProcedure(x); break;
-            case SeveralStatement x: foreach (var part in x.Parts) Run(part); break;
+            case SeveralStatement x: foreach (var part in x.Parts) Run(part.Text.Length > 0 ? part : part with { Text = x.Text }); break;
             default: throw Err.Internal(s.GetType().Name);
         }
         return (_root, rows);

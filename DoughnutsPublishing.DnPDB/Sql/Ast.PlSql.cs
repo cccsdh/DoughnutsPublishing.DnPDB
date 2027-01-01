@@ -21,6 +21,8 @@ internal sealed record PsHead(string Name, bool IsFunction, List<PsParameter> Pa
     /// <summary>In Firebird, whether it has SUSPEND, and whether its value must not be NULL.</summary>
     public bool Suspends { get; init; }
     public bool ReturnsValue { get; init; }
+    /// <summary>In Firebird, SQL SECURITY DEFINER or INVOKER, if it says so.</summary>
+    public bool? Definer { get; init; }
 }
 
 internal abstract record PsDeclaration(string Name, int Pos);
@@ -156,11 +158,13 @@ internal sealed record PsTrigger(string Name, ObjectName Table, TriggerTime Time
     public string? On { get; init; }
     public HashSet<string>? Ddl { get; init; }
     public string EventText { get; init; } = "";
+    public bool? Definer { get; init; }
 }
 
 internal sealed record PsPackage(string Name, List<PsDeclaration> Declarations, List<PsNode>? Start, List<PsHandler> Handlers)
 {
     public int At { get; init; }
+    public bool? Definer { get; init; }
     public bool AsInvoker { get; init; }
 }
 

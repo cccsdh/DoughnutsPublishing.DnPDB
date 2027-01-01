@@ -5,7 +5,7 @@ internal sealed partial class Ddl
 {
     private string Main => Catalog.Dialect.DefaultSchema;
 
-    private int? RunFb(Statement s)
+    private int? DefineFb(Statement s)
     {
         switch (s)
         {
@@ -21,6 +21,7 @@ internal sealed partial class Ddl
             case CreateDomainStatement x: CreateDomainFb(x); return 0;
             case FbDomainStatement x: foreach (var step in x.Steps) AlterDomainFb(x, step); return 0;
             case FbUnitStatement x: UnitFb(x); return 0;
+            case FbTriggerStatement x: AlterTriggerFb(x); return 0;
             case FbObjectStatement x: PutObject(x); return 0;
             case FbCommentStatement x: CommentFb(x); return 0;
             case DropStatement x: DropFb(x); return 0;
@@ -52,10 +53,14 @@ internal sealed partial class Ddl
         object? thing = s.Kind switch
         {
             "TABLE" => Find<TableDef>(new(null, s.Name)), "VIEW" => Find<ViewDef>(new(null, s.Name)), "SEQUENCE" => SequenceFb(s.Name), "DOMAIN" => Catalog.FindType(Main, s.Name),
-            "INDEX" => Catalog.Tables.FirstOrDefault(t => FindIndex(t, s.Name) != null), "EXCEPTION" => KnownNote('X', s.Name), "COLUMN" => Catalog.Find(Main, s.Name), _ => s
+            "INDEX" => Catalog.Tables.FirstOrDefault(t => FindIndex(t, s.Name) != null), "EXCEPTION" => KnownNote('X', s.Name), "COLUMN" => Catalog.Find(Main, s.Name),
+            "PROCEDURE" or "FUNCTION" => RoutineFb(s.Kind == "FUNCTION", s.Name), "TRIGGER" or "PACKAGE" => UnitFb(s.Kind, s.Name),
+            "PROCEDURE PARAMETER" => HasParameter(false), "FUNCTION PARAMETER" => HasParameter(true), "PARAMETER" => HasParameter(false) ?? HasParameter(true), _ => s
         };
+        FbProc? HasParameter(bool function) => RoutineFb(function, s.Name) is { } p && p.Head.Parameters.Exists(a => a.Name == s.Column) ? p : null;
         if (thing == null) throw Err.Make("42704", $"COMMENT ON {s.Name} failed: {s.Kind} {s.Name} not found");
         if (s.Kind == "COLUMN" && !(thing is TableDef t ? t.Find(s.Column!) >= 0 : thing is ViewDef v && v.Columns!.Contains(s.Column))) throw Err.Make("42703", $"column {s.Column} does not exist in table/view {s.Name}");
+        if (s.Kind.EndsWith("PARAMETER", StringComparison.Ordinal)) s = s with { Kind = ((FbProc)thing).Head.IsFunction ? "FUNCTION PARAMETER" : "PROCEDURE PARAMETER" };
         var key = s.Column == null ? $"{s.Kind}:{s.Name}" : $"{s.Kind}:{s.Name}.{s.Column}";
         if (string.IsNullOrEmpty(s.Comment)) Forget(key); else NoteFb('C', key, s.Comment);
     }
@@ -64,7 +69,8 @@ internal sealed partial class Ddl
     private void ForgetAll(string kind, string name)
     {
         Forget($"{kind}:{name}");
-        foreach (var d in Catalog.Ducks('C').Where(d => d.Name.StartsWith($"COLUMN:{name}.", StringComparison.Ordinal)).ToList()) Forget(d.Name);
+        foreach (var d in Catalog.Ducks('C').Where(d => d.Name.StartsWith($"{(kind is "TABLE" or "VIEW" ? "COLUMN" : kind == "PACKAGE" ? "PROCEDURE" : kind + " PARAMETER")}:{name}.", StringComparison.Ordinal)).ToList()) Forget(d.Name);
+        if (kind == "PACKAGE") foreach (var d in Catalog.Ducks('C').Where(d => d.Name.StartsWith($"FUNCTION:{name}.", StringComparison.Ordinal)).ToList()) Forget(d.Name);
     }
 
     // ---- Domains
@@ -253,7 +259,9 @@ internal sealed partial class Ddl
                 return;
             case RenameColumn a:
                 CheckUnkeyed(t, a.From);
+                var unchanged = _root;
                 Alter(t, a);
+                CheckUsersFb(unchanged, a.From);
                 if (KnownNote('C', $"COLUMN:{t.Name}.{a.From}") is { } comment) { NoteFb('C', $"COLUMN:{t.Name}.{a.To}", comment.Sql); Forget(comment.Name); }
                 return;
             case PlaceColumn a:
@@ -442,12 +450,16 @@ internal sealed partial class Ddl
             case "EXCEPTION" or "COLLATION":
                 var kind = s.Kind == "EXCEPTION" ? 'X' : 'L';
                 if (KnownNote(kind, name) == null) throw Err.Make("42704", $"{s.Kind} not found: {name}");
+                var known = _root;
                 _root = _root.WithCatalog(Catalog.Without(Main, DuckDef.Key(kind, name)));
+                CheckUsersFb(known, name);
                 break;
             case "DOMAIN":
                 var d = Catalog.FindType(Main, name) as DomainDef ?? throw Err.Make("42704", $"Domain not found: {name}");
                 if (Users(d) is [var user, ..]) throw Err.Make("2BP01", $"Domain {name} is used in table {user.Name} and cannot be dropped");
+                var earlier = _root;
                 _root = _root.WithCatalog(Catalog.Without(Main, Catalog.TypeName(name)));
+                CheckUsersFb(earlier, name);
                 break;
             case "INDEX":
                 var owner = Catalog.Tables.FirstOrDefault(t => FindIndex(t, name) != null) ?? throw Err.Make("42704", $"Index not found: {name}");
@@ -458,8 +470,10 @@ internal sealed partial class Ddl
             case "PROCEDURE" or "FUNCTION" or "PACKAGE" or "PACKAGE BODY" or "TRIGGER": DropUnitFb(s.Kind, name); break;
             case "SEQUENCE":
                 if (SequenceFb(name) == null) { if (s.IfExists) return; throw Err.Make("42704", $"Generator not found: {name}"); }
+                var all = _root;
                 _root = _root.WithCatalog(Catalog.Without(Main, Catalog.SequenceName(name)).Without(Main, DuckDef.Key('G', name)));
                 CheckDefaults();
+                CheckUsersFb(all, name);
                 break;
             default:
                 var old = Catalog.Find(Main, name);
@@ -468,6 +482,7 @@ internal sealed partial class Ddl
                 var before = _root;
                 Drop(s);
                 CheckUsersFb(before, name);
+                WithTriggers(Main, name, _ => null);
                 _root = _root.WithCatalog(Catalog.Without(Main, DuckDef.Key('V', name)));
                 break;
         }

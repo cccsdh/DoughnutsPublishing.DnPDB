@@ -409,11 +409,15 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         if (Dialect.Duck) _tx.Now = DateTimeOffset.UtcNow;
         TransactionCount = 1;
         _nextLevel = null;
+        if (!Dialect.Firebird) return;
+        try { FireOn("TRANSACTION START"); }
+        catch { Rollback(); throw; }
     }
 
     public void Commit()
     {
         if (_tx == null) return;
+        if (Dialect.Firebird) FireOn("TRANSACTION COMMIT");
         if (Doomed && (Dialect.Postgres || Dialect.Duck)) { Rollback(); return; }
         if (Dialect.Postgres) FinishPg();
         if (Dialect.Oracle || Dialect.Firebird) FinishOra();
@@ -427,6 +431,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     public void Rollback()
     {
+        if (_tx != null && HasOn("TRANSACTION ROLLBACK")) try { FireOn("TRANSACTION ROLLBACK"); } catch (DnpDbException) { }
         if (_tx != null) _temporary = Restored(_tx.Temporary);
         var before = _tx?.Before;
         End();
@@ -553,12 +558,13 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 return new StatementResult(-1, [new Col("PLAN", SqlType.VarChar, false)], lines.GetEnumerator());
             }
         }
-        if (s is FbRunStatement run && _tx is { ReadOnly: true })
+        if (s is FbFireStatement or FbRunStatement && _tx is { ReadOnly: true })
         {
-            try { return RunPsql(run, Context(Own(Seen), null, values, deadline, cancel, types), values, types); }
+            var c = Context(Own(Seen), null, values, deadline, cancel, types);
+            try { return s is FbFireStatement fire ? FireAll(fire, c) : RunPsql((FbRunStatement)s, c, values, types); }
             catch (NeedsWriting) { throw Err.Make("25006", "The transaction is read only."); }
         }
-        if (s.Writes || s.Temporary || s is FbRunStatement) return Write(s, values, types, deadline, cancel);
+        if (s.Writes || s.Temporary || s is FbRunStatement or FbFireStatement) return Write(s, values, types, deadline, cancel);
         var root = Seen;
         var ask = Dialect.Duck ? Asking(root, values, deadline, cancel) : null;
         if (s is CallRoutineStatement or DoStatement) return CallsWriter(s, root, types) ? Write(s, values, types, deadline, cancel) : CallPg(s, Own(root), values, types, deadline, cancel);
@@ -640,6 +646,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 _shared.Clear();
                 result = RunPsql(block, Context(root, null, values, deadline, cancel, types), values, types);
             }
+            else if (s is FbFireStatement fire) result = FireAll(fire, Context(root, null, [], deadline, cancel));
             else if (s is CallRoutineStatement or DoStatement)
             {
                 if (_tx == null) _committing = root;
@@ -716,6 +723,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     {
         if (Dialect.MySql) LeaveNames();
         Rollback();
+        Disconnected();
         foreach (var name in _names) database.UnlockName(name);
         _names.Clear();
     }

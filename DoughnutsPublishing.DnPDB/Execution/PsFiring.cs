@@ -25,6 +25,7 @@ internal sealed class PsFiring
         _all = [.. c.Root.Catalog.Library.TriggersOn(t.Schema, t.Name).Where(u => Wants(u)).Select(u =>
         {
             u.Ready(c.Root);
+            if (u.Error != null && t.Dialect.Firebird) throw u.Error;
             if (u.Error != null || u.Trigger is not { } code) throw Err.Make("42601", $"trigger '{u.Def.Schema}.{u.Def.Name}' is invalid and failed re-validation{(u.Error == null ? "" : ": " + u.Error.Message)}").As(4098);
             return (u, code, (PsFrame?)null);
         })];
@@ -51,12 +52,13 @@ internal sealed class PsFiring
             {
                 if (part.Time != time || part.Row != row) continue;
                 var at = i;
-                _c.Session.Firing(row && !IsSingle ? _table : null, () =>
+                _c.Session.Firing(row && !IsSingle && !_c.Session.Dialect.Firebird ? _table : null, () =>
                 {
                     var frame = kept;
                     if (frame == null)
                     {
                         frame = new PsFrame(code.Level, null, new PsRun(_c));
+                        if (unit.Def.IsFb && ++frame.Run.Depth > FbProc.Deepest) throw Err.Make("54001", "Too many concurrent executions of the same request").As(335544663);
                         frame.Values[PsTriggerCode.Inserting] = SqlValue.Bool(_event == TriggerEvent.Insert);
                         frame.Values[PsTriggerCode.Updating] = SqlValue.Bool(_event == TriggerEvent.Update);
                         frame.Values[PsTriggerCode.Deleting] = SqlValue.Bool(_event == TriggerEvent.Delete);
@@ -75,7 +77,7 @@ internal sealed class PsFiring
                     }
                     if (code.When != null && !frame.Eval(code.When).IsTrue) return 0;
                     try { _c.Session.Deeper(() => code.Autonomous ? _c.Session.Alone(frame.Run, r => { part.Run(new PsFrame(frame, r)); return SqlValue.Null; }) : Run()); }
-                    catch (DnpDbException ex) { ex.IsSettled = true; throw; }
+                    catch (DnpDbException ex) when (!unit.Def.IsFb) { ex.IsSettled = true; throw; }
                     if (made == null || time == TriggerTime.After) return 0;
                     var values = frame.Values[PsTriggerCode.New].AsArray;
                     for (var k = 0; k < _shown.Length; k++) if (_shown[k] >= 0) made[_shown[k]] = values[k];
