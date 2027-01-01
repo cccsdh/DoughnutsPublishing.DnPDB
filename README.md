@@ -214,4 +214,5 @@ dotnet run -c Release --project DoughnutsPublishing.DnPDB.Benchmarks
 
 ## Roadmap
 
-- Start faster in a new process.
+- ~~Support additional SQL dialects: Oracle, DB2, SQL Server, MySQL, DuckDB, and Firebird.~~
+- Improve benchmarks and performance measurement.
