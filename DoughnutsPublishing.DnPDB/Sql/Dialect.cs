@@ -16,7 +16,9 @@ namespace DoughnutsPublishing.DnPDB
         /// <summary>MySQL.</summary>
         MySql,
         /// <summary>Oracle Database.</summary>
-        Oracle
+        Oracle,
+        /// <summary>DuckDB.</summary>
+        DuckDb
     }
 }
 
@@ -72,7 +74,12 @@ namespace DoughnutsPublishing.DnPDB.Engine
             Oracle = true, DefaultSchema = "MAIN", NullsHigh = true, EmptyIsNull = true, RemembersNumbers = true, IdentityStays = true, Functions = OracleFunctions.Bind, Views = OracleCatalog.Find
         };
 
-        private static readonly Dialect[] All = [Iso, Db2, SqlServer, PostgreSql, MySqlServer, OracleServer];
+        public static readonly Dialect DuckDbServer = new(DnpDialect.DuckDb, "DUCKDB")
+        {
+            Duck = true, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "main", RemembersNumbers = true, IdentityStays = true, Functions = DuckDbFunctions.Bind
+        };
+
+        private static readonly Dialect[] All = [Iso, Db2, SqlServer, PostgreSql, MySqlServer, OracleServer, DuckDbServer];
 
         private Dialect(DnpDialect id, string name) => (Id, Name) = (id, name);
 
@@ -91,6 +98,8 @@ namespace DoughnutsPublishing.DnPDB.Engine
         public bool MySql { get; private init; }
         /// <summary>DUAL, ROWNUM, (+), PL/SQL and the like.</summary>
         public bool Oracle { get; private init; }
+        /// <summary>Lists in brackets, names of columns that are the text of their expression, and much of what PostgreSQL has.</summary>
+        public bool Duck { get; private init; }
         /// <summary>What sql_mode of MySQL says about reading text. Definitions keep it with their text.</summary>
         public LexModes Modes { get; private init; }
         /// <summary>The same dialect that reads text in another way.</summary>
@@ -154,12 +163,12 @@ namespace DoughnutsPublishing.DnPDB.Engine
 
         public SqlValue String(string text) => SqlValue.Str(text).Marked(Strings);
 
-        public SqlValue Own(in SqlValue v) => MarksStrings ? v.Marked(Strings) : EmptyIsNull && v.Kind == Kind.String && v.AsString.Length == 0 ? SqlValue.Null : v;
+        public SqlValue Own(in SqlValue v) => MarksStrings ? v.Marked(Strings) : EmptyIsNull && v.Kind == Kind.String && v.AsString.Length == 0 ? SqlValue.Null : Duck && v.Kind == Kind.Double ? SqlValue.DblHigh(v.AsDouble) : v;
         /// <summary>Marks the strings of a row that comes from a file, so that they compare as the dialect wants.</summary>
         public SqlValue[] Own(SqlValue[] row)
         {
             if (MarksStrings) for (var i = 0; i < row.Length; i++) row[i] = row[i].Marked(Strings);
-            else if (EmptyIsNull) for (var i = 0; i < row.Length; i++) row[i] = Own(row[i]);
+            else if (EmptyIsNull || Duck) for (var i = 0; i < row.Length; i++) row[i] = Own(row[i]);
             return row;
         }
 

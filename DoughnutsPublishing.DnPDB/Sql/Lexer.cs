@@ -37,6 +37,7 @@ internal static partial class Lexer
             }
             if (dialect.TSql && TSql(sql, ref i, tokens)) continue;
             if (dialect.Postgres && Postgres(sql, ref i, tokens)) continue;
+            if (dialect.Duck && Duck(sql, ref i, tokens)) continue;
             if (char.IsLetter(c) || c == '_')
             {
                 if (i + 1 < sql.Length && sql[i + 1] == '\'' && c is 'N' or 'n' or 'X' or 'x' && i + 1 < sql.Length && sql[i + 1] == '\'')

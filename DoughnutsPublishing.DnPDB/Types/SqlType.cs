@@ -57,7 +57,11 @@ internal enum Variant : byte
     /// <summary>A string of Oracle whose length was given in characters, rather than bytes.</summary>
     Characters,
     /// <summary>In PL/SQL, a TABLE or VARRAY, and a variable for a cursor.</summary>
-    Collection, Cursor
+    Collection, Cursor,
+    /// <summary>HUGEINT and UHUGEINT of DuckDB, which are whole numbers, and its BIT, which is a string here.</summary>
+    Hugeint, Uhugeint, BitString,
+    /// <summary>In DuckDB, a whole number in the text, which has the type of what it meets. Its value is in Length.</summary>
+    WholeLiteral
 }
 
 /// <summary>The values of a type made with CREATE TYPE, each with the number by which it sorts. Two are the same type if their names are.</summary>
@@ -161,7 +165,7 @@ internal sealed record SqlType(SqlTypeCode Code, int Length = -1, int Scale = 0,
         _ => Code.ToString().ToUpperInvariant()
     };
 
-    public override string ToString() => Variant >= Variant.Number ? OracleText.NameOf(this) : Variant is not (Variant.None or Variant.National or Variant.Json or Variant.Unknown) ? Variant switch { Variant.Byte => "TINYINT", _ => Variant.ToString().ToUpperInvariant() } : (Variant is Variant.None or Variant.Unknown ? "" : "N") + Plain;
+    public override string ToString() => Variant >= Variant.Hugeint ? DuckDbText.NameOf(this) : Variant >= Variant.Number ? OracleText.NameOf(this) : Variant is not (Variant.None or Variant.National or Variant.Json or Variant.Unknown) ? Variant switch { Variant.Byte => "TINYINT", _ => Variant.ToString().ToUpperInvariant() } : (Variant is Variant.None or Variant.Unknown ? "" : "N") + Plain;
 
     private string Plain => Code switch
     {

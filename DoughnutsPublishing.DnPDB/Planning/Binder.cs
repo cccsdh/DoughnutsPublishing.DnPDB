@@ -97,6 +97,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     public Dialect Dialect => _dialect;
     /// <summary>Whether a column that is not grouped gives the value of the first row, as in MySQL without ONLY_FULL_GROUP_BY.</summary>
     public bool AnyOfGroup { get; init; }
+    /// <summary>In DuckDB, the settings for ORDER BY: \u0003 for NULL first, and \u0004 for DESC.</summary>
+    public string Sorting { get; init; } = "";
     public int Slots => _slots;
     public int Caches => _caches;
     /// <summary>The sizes that join orders were chosen for.</summary>
@@ -131,6 +133,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     public static DnpDbException NoTable(Catalog catalog, ObjectName name, int position = -1)
     {
+        if (catalog.Dialect.Duck) return Err.Make("42P01", name.Schema != null && catalog.Schema(name.Schema) == null ? $"Catalog Error: Table with name \"{name}\" does not exist because schema \"{name.Schema}\" does not exist." : $"Catalog Error: Table with name {name.Name} does not exist!", position);
         if (catalog.Dialect.TSql && name.Name is ['@', ..]) return Err.Make("42P02", $"The table variable {name.Name} is not declared.", position).As(1087);
         var similar = catalog.Tables.Select(t => t.Name).Concat(catalog.Views.Select(v => v.Name)).FirstOrDefault(n => string.Equals(n, name.Name, StringComparison.OrdinalIgnoreCase));
         var hint = similar != null && similar != name.Name ? $" There is one named \"{similar}\"; quote the name to keep its case." : "";
@@ -153,6 +156,12 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 return _depth == 1 && Names == null && Array.Exists(bound.Cols, c => c.Type.Variant == Variant.Row) ? Shape(bound, Array.ConvertAll(bound.Cols, c => c.Type.Variant == Variant.Row ? c with { Type = SqlType.Clob } : c)) : bound;
             }
             finally { _keepsUnknown = false; _depth--; }
+        }
+        if (_dialect.Duck && !_keepsUnknown)
+        {
+            _keepsUnknown = true;
+            try { return SettledDuck(Query(q, outer, ctes)); }
+            finally { _keepsUnknown = false; }
         }
         _keepsUnknown = false;
         foreach (var w in q.With ?? []) ctes = With(w, q.Recursive, outer, ctes);
@@ -178,6 +187,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             var x = Bind(e, scope);
             if (_dialect.Postgres) return AssignedPg(x, SqlType.BigInt) is { } n && !x.Type.IsString | PostgreSqlText.IsUnknown(x.Type) ? n : throw Err.Make("42804", "OFFSET and LIMIT take a number.", e.Pos);
             if (_dialect.MySql) return NumberMy(x);
+            if (_dialect.Duck) return ToDuck(x, SqlType.BigInt);
             return x.Type.IsNumber || x.Type.IsNull ? x : throw Err.Make("42804", "OFFSET and FETCH take a number.", e.Pos);
         }
     }
@@ -186,14 +196,15 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     {
         if (x.Type.Code == SqlTypeCode.Json && x.Type.Variant != Variant.Jsonb && !_dialect.Oracle) throw Err.Make("42883", "JSON values have no order.", item.E.Pos);
         if ((_dialect.MySql || _dialect.Oracle) && x.Type.Code == SqlTypeCode.Json) x = MySqlJson.Comparable(this, x);
+        if (_dialect.Duck) return KeyDuck(item, x);
         // In ISO databases, NULL counts as the smallest value
         return new SortKey(x, item.Descending, item.NullsFirst ?? item.Descending == _dialect.NullsHigh);
     }
 
-    private static int? Ordinal(Expr e, int count)
+    private int? Ordinal(Expr e, int count)
     {
         if (e is not LiteralExpr { Value: { Kind: Kind.Integer, Bits: var n } }) return null;
-        return n >= 1 && n <= count ? (int)n - 1 : throw Err.Make("42P10", $"ORDER BY {n}: the query has {count} column(s).", e.Pos);
+        return n >= 1 && n <= count ? (int)n - 1 : throw Err.Make("42P10", _dialect.Duck ? $"Binder Error: ORDER term out of range - should be between 1 and {count}" : $"ORDER BY {n}: the query has {count} column(s).", e.Pos);
     }
 
     private static Op OrderAndLimit(Op op, List<SortKey>? keys, Limit? limit)
@@ -235,8 +246,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             case ValuesBody v: return Values(v.Rows, outer, ctes, null);
             case SetBody set:
                 var (l, r) = (Body(set.L, outer, ctes), Body(set.R, outer, ctes));
-                if (l.Cols.Length != r.Cols.Length) throw Err.Make("42826", $"{set.Kind.ToString().ToUpperInvariant()} needs the same number of columns on both sides, not {l.Cols.Length} and {r.Cols.Length}.");
-                var cols = l.Cols.Zip(r.Cols, (a, b) => new Col(a.Name, Common(a.Type, b.Type)
+                if (l.Cols.Length != r.Cols.Length) throw Err.Make("42826", _dialect.Duck ? "Binder Error: Set operations can only apply to expressions with the same number of result columns" : $"{set.Kind.ToString().ToUpperInvariant()} needs the same number of columns on both sides, not {l.Cols.Length} and {r.Cols.Length}.");
+                var cols = l.Cols.Zip(r.Cols, (a, b) => new Col(a.Name, (_dialect.Duck ? EitherDuck(a.Type, b.Type) : Common(a.Type, b.Type))
                     ?? throw Err.Make("42804", $"Column {a.Name} is {a.Type} on one side of {set.Kind.ToString().ToUpperInvariant()} and {b.Type} on the other."), a.Nullable || b.Nullable)).ToArray();
                 // Here literals become text, unlike those of a single SELECT
                 if (_dialect.Postgres) cols = Array.ConvertAll(cols, c => c.Type.IsNull || PostgreSqlText.IsUnknown(c.Type) ? c with { Type = SqlType.Clob } : c);
@@ -260,6 +271,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     private Bound_ Values(List<List<Expr>> rows, Scope? outer, Cte_? ctes, SqlType[]? targets)
     {
         var width = rows[0].Count;
+        if (_dialect.Duck && rows.Find(r => r.Count != width) is { } odd) throw Err.Make("42601", $"Parser Error: VALUES lists must all be the same length, expected {width} {(width == 1 ? "entry" : "entries")} but found a list with {odd.Count} {(odd.Count == 1 ? "entry" : "entries")}");
         if (rows.Exists(r => r.Count != width)) throw Err.Make("42826", "The rows of VALUES do not have the same length.");
         var scope = new Scope(outer, ctes) { Place = "VALUES" };
         if (_dialect.Postgres) { rows = rows.ConvertAll(r => Spread(r, scope)); width = rows[0].Count; if (rows.Exists(r => r.Count != width)) throw Err.Make("42601", "The rows of VALUES do not have the same length."); }
@@ -269,7 +281,8 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         {
             var type = targets?[i] ?? bound.Aggregate(SqlType.Null, (t, r) => Common(t, r[i].Type)
                 ?? throw Err.Make("42804", $"Column {i + 1} of VALUES mixes {t} and {r[i].Type}.", rows[0][i].Pos));
-            cols[i] = new Col(_dialect.MySql ? $"column_{i}" : _dialect.Postgres ? $"column{i + 1}" : $"C{i + 1}", type);
+            if (_dialect.Duck) type = DuckDbText.Plain(type);
+            cols[i] = new Col(_dialect.Duck ? $"col{i}" : _dialect.MySql ? $"column_{i}" : _dialect.Postgres ? $"column{i + 1}" : $"C{i + 1}", type);
             if (targets == null) foreach (var r in bound) r[i] = Coerce(r[i], type);
         }
         var slot = NewSlot();
@@ -369,12 +382,13 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             scope.Place = "GROUP BY";
             var members = (s.GroupBy ?? [[]]).ConvertAll(set => set.ConvertAll(e =>
             {
-                if (_dialect.Postgres) e = Selected(e, s, scope);
+                if (_dialect.Postgres || _dialect.Duck) e = Selected(e, s, scope);
                 if (_dialect.MySql) e = SelectedMy(e, s, scope);
                 var x = Bind(e, scope);
                 if (x is XLocal local) x = local.Raw;
                 if (_dialect.Postgres) x = Settled(x);
-                if (x.Type.Code == SqlTypeCode.Json && x.Type.Variant != Variant.Jsonb) throw Err.Make("42883", "JSON values cannot be grouped.", e.Pos);
+                if (_dialect.Duck) x = PlainDuck(x);
+                else if (x.Type.Code == SqlTypeCode.Json && x.Type.Variant != Variant.Jsonb) throw Err.Make("42883", "JSON values cannot be grouped.", e.Pos);
                 var at = texts.IndexOf(x.ToString());
                 if (at >= 0) return at;
                 texts.Add(x.ToString());
@@ -464,7 +478,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 // What groups are made by is as in the table
                 var key = _dialect.Oracle && scope is { Group: { OneSet: true } g } && x is XCol k && k.Slot == g.KeySlot && k.Ordinal < g.Keys.Count && g.Keys[k.Ordinal] is XCol from ? scope.Sources.Find(f => f.Slot == from.Slot)?.Cols[from.Ordinal] : null;
                 items.Add(x);
-                cols.Add(new Col(item.Alias ?? (item.E is ColumnExpr named ? named.Name : _dialect.TSql ? "" : _dialect.Postgres ? NameOfPg(item.E!) : $"C{cols.Count + 1}"), x.Type, (origin ?? key)?.Nullable ?? x is not XConst { Value.IsNull: false }) { Origin = (origin ?? key)?.Origin });
+                cols.Add(new Col(item.Alias ?? (_dialect.Duck ? NameDuck(item.E!, x) : item.E is ColumnExpr named ? named.Name : _dialect.TSql ? "" : _dialect.Postgres ? NameOfPg(item.E!) : $"C{cols.Count + 1}"), x.Type, (origin ?? key)?.Nullable ?? x is not XConst { Value.IsNull: false }) { Origin = (origin ?? key)?.Origin });
                 continue;
             }
             if (scope.Sources.Count == 0) throw Err.Make("42601", "* needs a FROM.", item.Pos);
@@ -491,6 +505,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         scope.Place = place;
         var x = Bind(e, scope);
         if (_dialect.MySql) return TruthMy(x);
+        if (_dialect.Duck) return TruthDuck(x);
         if (_dialect.Postgres && PostgreSqlText.IsUnknown(x.Type)) x = ToPg(x, SqlType.Boolean);
         return x.Type.Code is SqlTypeCode.Boolean or SqlTypeCode.Null ? x : throw Err.Make("42804", $"A condition must be BOOLEAN, not {x.Type}.", e.Pos);
     }
@@ -619,7 +634,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             if (_views.Contains(name)) throw Err.Make("42P19", $"The view {name} refers to itself.", n.Pos);
             _views.Add(name);
             // A view does not depend on the schema of the session
-            var b = new Binder(root, v.Path ?? v.Schema, [], false) { _slots = _slots, _caches = _caches, AnyOfGroup = AnyOfGroup, Tables = Tables }.Of(this, v, n.Pos);
+            var b = new Binder(root, v.Path ?? v.Schema, [], false) { _slots = _slots, _caches = _caches, AnyOfGroup = AnyOfGroup, Sorting = Sorting, Tables = Tables }.Of(this, v, n.Pos);
             _views.RemoveAt(_views.Count - 1);
             var cols = Rename(Rename(b.Cols, v.Columns, v.Name), n.Columns, alias);
             return new From(new LeafRel(b.Slot, null, b.Op), [new Source(alias, n.Alias == null ? v.Schema : null, b.Slot, cols)], []);

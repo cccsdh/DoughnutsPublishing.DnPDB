@@ -230,6 +230,11 @@ internal sealed class TableData
     private DnpDbException Duplicate(IndexDef index, SqlValue[] row)
     {
         var values = string.Join(", ", index.Columns.Select(c => row[c].ToString() is { Length: > 60 } s ? s[..60] + "..." : row[c].ToString()));
+        if (Def.Dialect.Duck)
+        {
+            var texts = index.Columns.Select(c => $"{Def.Columns[c].Name}: {DuckDbText.Write(row[c], Def.Columns[c].Type, null)}");
+            return Err.Make("23505", $"Constraint Error: Duplicate key \"{string.Join(", ", texts)}\" violates {(index.Primary ? "primary key" : "unique")} constraint.").For(Def, index.Name);
+        }
         var what = index.Primary ? "primary key" : index.Constraint ? "unique constraint" : "unique index";
         return Err.Make("23505", $"Duplicate value ({values}) for {what} \"{index.Name}\" of table \"{Def.Name}\".").For(Def, index.Name, Def.Dialect.Oracle ? string.Join(",", index.Columns.Select(c => Def.Columns[c].Name)) : null);
     }

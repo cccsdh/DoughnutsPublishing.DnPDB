@@ -31,7 +31,7 @@ internal sealed partial class Binder
     // ---- What stands for the row as a whole
 
     /// <summary>A value of the rows as they are read; above GROUP BY it must be one of the keys.</summary>
-    private static X Above(X x, Scope s, int position)
+    private X Above(X x, Scope s, int position)
     {
         if (s.Group is not { Below: false } g) return x;
         if (x is XCol c) return Grouped(c, s, position);

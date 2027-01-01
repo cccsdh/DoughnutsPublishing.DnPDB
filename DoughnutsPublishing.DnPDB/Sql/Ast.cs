@@ -11,7 +11,11 @@ internal abstract record Expr
     public virtual IEnumerable<Expr> Kids => [];
 }
 
-internal sealed record LiteralExpr(SqlValue Value, SqlType Type) : Expr;
+internal sealed record LiteralExpr(SqlValue Value, SqlType Type) : Expr
+{
+    /// <summary>In DuckDB, a number as it was written, which is the name of its column.</summary>
+    public string? Text { get; init; }
+}
 internal sealed record ParamExpr(int Index) : Expr
 {
     /// <summary>In MySQL, the variable that it is when the command has no parameter of this name.</summary>
@@ -54,7 +58,7 @@ internal sealed record CaseExpr(Expr? Operand, List<(Expr When, Expr Then)> Bran
     public override IEnumerable<Expr> Kids => [.. Operand == null ? [] : new[] { Operand }, .. Branches.SelectMany(b => new[] { b.When, b.Then }), .. Else == null ? [] : new[] { Else }];
 }
 /// <summary>COLLATE. Exact compares with regard to case, whatever the dialect does.</summary>
-internal sealed record CollateExpr(Expr E, bool Exact) : Expr { public Variant Collation { get; init; } public override IEnumerable<Expr> Kids => [E]; }
+internal sealed record CollateExpr(Expr E, bool Exact) : Expr { public string? Called { get; init; } public Variant Collation { get; init; } public override IEnumerable<Expr> Kids => [E]; }
 internal sealed record CastExpr(Expr E, SqlType Type) : Expr { public override IEnumerable<Expr> Kids => [E]; }
 /// <summary>CONVERT with a style, and TRY_CAST, TRY_CONVERT and TRY_PARSE, which give NULL for what cannot be converted.</summary>
 internal sealed record ConvertExpr(Expr E, SqlType Type, Expr? Style, bool Try) : Expr { public override IEnumerable<Expr> Kids => Style == null ? [E] : [E, Style]; }
@@ -67,7 +71,12 @@ internal sealed record NextValueExpr(ObjectName Sequence) : Expr;
 internal sealed record PreviousValueExpr(ObjectName Sequence) : Expr;
 internal sealed record OverlapsExpr(RowExpr L, RowExpr R) : Expr { public override IEnumerable<Expr> Kids => [L, R]; }
 /// <summary>ARRAY[a, b].</summary>
-internal sealed record ArrayExpr(List<Expr> Items) : Expr { public override IEnumerable<Expr> Kids => Items; }
+internal sealed record ArrayExpr(List<Expr> Items) : Expr
+{
+    /// <summary>Whether DuckDB read it with the word ARRAY in front.</summary>
+    public bool Spelled { get; init; }
+    public override IEnumerable<Expr> Kids => Items;
+}
 /// <summary>ARRAY(SELECT ...).</summary>
 internal sealed record ArrayQueryExpr(Query Query) : Expr;
 /// <summary>a[n], and a[from:to] with Slice, where either side can be missing.</summary>
@@ -77,6 +86,8 @@ internal sealed record AnyArrayExpr(Expr E, string Op, bool All, bool Not, Expr 
 {
     /// <summary>Whether one parameter can stand for a list of one.</summary>
     public bool One { get; init; }
+    /// <summary>In DuckDB, value IN list without parentheses.</summary>
+    public bool In { get; init; }
     public override IEnumerable<Expr> Kids => [E, Array];
 }
 internal sealed record FunctionExpr(string Name, List<Expr> Args) : Expr
@@ -90,6 +101,8 @@ internal sealed record FunctionExpr(string Name, List<Expr> Args) : Expr
     /// <summary>In PL/SQL, the places in a(1 => x, 5 => y).</summary>
     public List<Expr>? Keys { get; init; }
     public bool Variadic { get; init; }
+    /// <summary>In DuckDB, whether it is INTERVAL 1 DAY, which makes a number of whatever is given.</summary>
+    public bool Unit { get; init; }
     public bool Star { get; init; }
     public bool Distinct { get; init; }
     public Expr? Filter { get; init; }
@@ -107,7 +120,11 @@ internal sealed record FunctionExpr(string Name, List<Expr> Args) : Expr
     ];
 }
 
-internal sealed record SortItem(Expr E, bool Descending, bool? NullsFirst);
+internal sealed record SortItem(Expr E, bool Descending, bool? NullsFirst)
+{
+    /// <summary>Without ASC and DESC, which a setting of DuckDB can change.</summary>
+    public bool Bare { get; init; }
+}
 
 internal enum FrameUnit : byte { Rows, Range, Groups }
 internal enum BoundKind : byte { UnboundedPreceding, Preceding, CurrentRow, Following, UnboundedFollowing }

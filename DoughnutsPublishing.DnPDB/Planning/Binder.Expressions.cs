@@ -89,15 +89,16 @@ internal sealed partial class Binder
                 for (var i = 0; i < source.Cols.Length; i++)
                 {
                     if (!Same(source.Cols[i].Name, e.Name)) continue;
-                    if (found != null) throw Ambiguous();
+                    if (found != null) throw _dialect.Duck ? AmbiguousDuck(e, s) : Ambiguous();
                     found = source.Column(i);
                 }
             }
             if (found == null) continue;
             if (_dialect.MySql) return LocalMy(s.Group is not { Below: false } ? found : (found is XLocal local ? local.Raw : found) is XCol k ? GroupedMy(k, s, e.Pos) : throw Err.Unsupported("A merged column with GROUP BY", e.Pos));
             if (s.Group is not { Below: false }) return found;
-            return found is XCol c ? Grouped(c, s, e.Pos) : throw Err.Unsupported("A merged column with GROUP BY", e.Pos);
+            return found is XCol c ? Grouped(c, s, e.Pos, e.Name) : throw Err.Unsupported("A merged column with GROUP BY", e.Pos);
         }
+        if (_dialect.Duck) return WordDuck(e, scope) ?? throw NoColumnDuck(e, scope);
         if (_dialect.Postgres && e.Parts.Length == 1 && WholeRow(e.Name, scope) is { } row) return row;
         // i.f is also f(i)
         if (_dialect.Postgres && e.Parts.Length == 2 && root.Catalog.HasRoutines && WholeRow(e.Parts[0], scope) is { } whole && User(new FunctionExpr(e.Name.ToUpperInvariant(), []) { Called = new ObjectName(null, e.Name), Pos = e.Pos }, [whole]) is { Routine.Head.IsSet: false } call) return Value(call);
@@ -116,18 +117,18 @@ internal sealed partial class Binder
     }
 
     /// <summary>A column above GROUP BY: it must be a key, or depend on the primary key among the keys.</summary>
-    private static XCol Grouped(XCol c, Scope s, int position)
+    private XCol Grouped(XCol c, Scope s, int position, string? written = null)
     {
         var g = s.Group!;
         if (g.Below) return c;
         // Oracle asks for every column
-        if (s.Oracle != null) g.Simple = false;
+        if (s.Oracle != null || _dialect.Duck) g.Simple = false;
         var at = g.Keys.FindIndex(k => k is XCol x && x.Slot == c.Slot && x.Ordinal == c.Ordinal);
         if (at < 0)
         {
             var key = s.Sources.Find(f => f.Slot == c.Slot)?.Table?.PrimaryKey;
             if (key == null || !g.Simple || !Array.TrueForAll(key.Columns, p => g.Keys.Exists(k => k is XCol x && x.Slot == c.Slot && x.Ordinal == p)))
-                throw Err.Make("42803", $"Column {c.Name} must be in GROUP BY or inside an aggregate function.", position);
+                throw Err.Make("42803", _dialect.Duck ? $"Binder Error: column \"{written ?? c.Name}\" must appear in the GROUP BY clause or must be part of an aggregate function." : $"Column {c.Name} must be in GROUP BY or inside an aggregate function.", position);
             at = g.Keys.Count;
             g.Keys.Add(c);
             g.KeyExprs.Add(null);
@@ -141,6 +142,7 @@ internal sealed partial class Binder
     {
         switch (e)
         {
+            case LiteralExpr l when _dialect.Duck: return LiteralDuck(l);
             case LiteralExpr l: return new XConst(l.Value, l.Type);
             case BoundExpr b: return b.X;
             case AssignExpr a:
@@ -156,6 +158,9 @@ internal sealed partial class Binder
             case ParamExpr p when p.Index < parameters.Length && parameters[p.Index].Domain == "@": return VariableMy(p, parameters[p.Index]);
             case ParamExpr p: return new XParam(p.Index, p.Index < parameters.Length ? parameters[p.Index] : throw Err.Make("07001", $"Parameter {p.Index + 1} has no value.", p.Pos));
             case DefaultExpr: throw Err.Syntax("DEFAULT can only stand alone, as a value of INSERT or UPDATE.", e.Pos);
+            case ArrayExpr a when _dialect.Duck: return ListDuck(a, scope);
+            case AnyArrayExpr a when _dialect.Duck: return AnyListDuck(a, scope);
+            case IndexExpr i when _dialect.Duck: return PartDuck(i, scope);
             case ArrayExpr a: return ArrayOf(a, scope);
             case ArrayQueryExpr a: return ArrayOfQuery(a, scope);
             case AnyArrayExpr a: return AnyArray(a, scope);
@@ -163,6 +168,7 @@ internal sealed partial class Binder
             case NegateExpr n:
             {
                 var x = Bind(n.E, scope);
+                if (_dialect.Duck) return NegatedDuck(x, n.Pos);
                 if (_dialect.Postgres) return NegatedPg(x, n.Pos);
                 if (_dialect.MySql) return NegatedMy(x);
                 if (_dialect.Oracle && !x.Type.IsInterval) x = NumberOra(x);
@@ -171,6 +177,7 @@ internal sealed partial class Binder
             }
             case NotExpr n: return XUnary.Not(Truth(n.E, scope));
             case BinaryExpr { Op: BinOp.And or BinOp.Or } b: return new XLogic(b.Op == BinOp.And, Truth(b.L, scope), Truth(b.R, scope));
+            case BinaryExpr { Op: <= BinOp.Concat } b when _dialect.Duck: return ArithmeticDuck(b.Op == BinOp.Concat ? "||" : XArith.Symbol(b.Op), Bind(b.L, scope), Bind(b.R, scope), b.Pos, () => DuckDbWriter.Write(b));
             case BinaryExpr { Op: <= BinOp.Concat } b: return Arithmetic(b.Op, Bind(b.L, scope), Bind(b.R, scope), b.Pos);
             case BinaryExpr b: return Comparison(b.Op, b.L, b.R, scope, b.Pos);
             case IsNullExpr { E: RowExpr row } n:
@@ -181,7 +188,7 @@ internal sealed partial class Binder
                 var (truth, not) = (t.Truth, t.Not);
                 return new XUnary($"IS {(not ? "NOT " : "")}{truth?.ToString() ?? "UNKNOWN"}", SqlType.Boolean, Truth(t.E, scope), v => SqlValue.Bool((truth == null ? v.IsNull : !v.IsNull && v.IsTrue == truth) != not));
             }
-            case IsDistinctExpr { L: RowExpr a, R: RowExpr b } d when (_dialect.Postgres || _dialect.MySql) && a.Items.Count == b.Items.Count:
+            case IsDistinctExpr { L: RowExpr a, R: RowExpr b } d when (_dialect.Postgres || _dialect.MySql || _dialect.Duck) && a.Items.Count == b.Items.Count:
             {
                 var differs = a.Items.Zip(b.Items, (x, y) => Bind(new IsDistinctExpr(x, y, false) { Pos = d.Pos }, scope)).Aggregate((x, y) => new XLogic(false, x, y));
                 return d.Not ? XUnary.Not(differs) : differs;
@@ -222,6 +229,7 @@ internal sealed partial class Binder
                 var cols = new Col[left.Count];
                 for (var k = 0; k < cols.Length; k++)
                 {
+                    if (_dialect.Duck) AlikeDuck(left[k].Type, q.Cols[k].Type, i.Pos);
                     var column = new XCol(q.Slot, k, q.Cols[k].Type, q.Cols[k].Name);
                     var (l, r) = Match(left[k], column, i.Pos);
                     left[k] = l;
@@ -235,6 +243,7 @@ internal sealed partial class Binder
             {
                 var x = Bind(a.E, scope);
                 var q = Single(a.Query, scope, a.Pos);
+                if (_dialect.Duck) AlikeDuck(x.Type, q.Cols[0].Type, a.Pos);
                 var (l, r) = Match(x, new XCol(q.Slot, 0, q.Cols[0].Type, q.Cols[0].Name), a.Pos);
                 q = Shape(q, [q.Cols[0] with { Type = r.Type }]);
                 return new XSubquery(a.All ? SubqueryUse.All : SubqueryUse.Any, q.Op, q.Slot, NewCache(), [l], a.Op, SqlType.Boolean);
@@ -258,12 +267,20 @@ internal sealed partial class Binder
                 var x = TextMy(Bind(c.E, scope));
                 return new XMarked(x, MySqlText.MarkOf(SqlType.VarChar with { Variant = c.Collation }), (x.Type.IsNull ? SqlType.VarChar : x.Type) with { Variant = c.Collation }) { Explicit = true };
             }
+            case CollateExpr c when _dialect.Duck:
+            {
+                var x = Bind(c.E, scope);
+                if (!DuckDbText.IsText(x.Type) && !x.Type.IsNull) throw Err.Make("42804", "Binder Error: collations are only supported for type varchar", c.Pos);
+                return c.Exact ? x : new XMarked(x, SqlValue.NoCase);
+            }
             case CollateExpr c:
             {
                 var x = _dialect.Postgres ? Settled(Bind(c.E, scope)) : Assigned(Bind(c.E, scope), SqlType.VarChar);
                 if (!x.Type.IsString && !x.Type.IsNull) throw Err.Make("42804", $"COLLATE takes a string, not {x.Type}.", c.Pos);
                 return c.Exact ? Exactly(x) : new XMarked(x, _dialect.Strings);
             }
+            case CastExpr c when _dialect.Duck: return ToDuck(Bind(c.E, scope), c.Type);
+            case ConvertExpr c when _dialect.Duck: return ToDuck(Bind(c.E, scope), c.Type, true);
             // The type of the elements goes into the array
             case CastExpr { E: ArrayExpr a, Type.Element: { } element } c:
                 return Cast(a.Items.Count == 0 ? new XConst(SqlValue.Array([]), c.Type) : ArrayOf(a with { Items = [.. a.Items.Select(i => new CastExpr(i, element) { Pos = i.Pos })] }, scope), c.Type, c.Pos);
@@ -277,6 +294,7 @@ internal sealed partial class Binder
                 var field = x.Field;
                 return new XUnary($"EXTRACT {field}", DateMath.ExtractType(field), v, d => DateMath.Extract(field, d, v.Type));
             }
+            case AtZoneExpr z when _dialect.Duck: return AtZoneDuck(z, scope);
             case AtZoneExpr z: return AtZone(z, scope);
             case IntervalOfExpr i: return IntervalOf(i, scope);
             case NextValueExpr n:
@@ -355,6 +373,7 @@ internal sealed partial class Binder
     {
         var x = Bind(e, scope);
         if (_dialect.MySql) return TruthMy(x);
+        if (_dialect.Duck) return TruthDuck(x);
         if (_dialect.Postgres && PostgreSqlText.IsUnknown(x.Type)) x = ToPg(x, SqlType.Boolean);
         return x.Type.Code is SqlTypeCode.Boolean or SqlTypeCode.Null ? x : throw Err.Make("42804", $"Expected a BOOLEAN, not {x.Type}.", e.Pos);
     }
@@ -362,13 +381,13 @@ internal sealed partial class Binder
     private Bound_ Single(Query query, Scope scope, int position)
     {
         var q = Query(query, scope, scope.Ctes);
-        return q.Cols.Length == 1 ? q : throw Err.Make(_dialect.MySql ? "42P10" : "42826", $"The subquery must have one column, not {q.Cols.Length}.", position);
+        return q.Cols.Length == 1 ? q : throw Err.Make(_dialect.MySql ? "42P10" : "42826", _dialect.Duck ? $"Binder Error: Subquery returns {q.Cols.Length} columns - expected 1" : $"The subquery must have one column, not {q.Cols.Length}.", position);
     }
 
     // ---- Types
 
     /// <summary>The type that holds values of both; strings give way to other types where they convert by themselves.</summary>
-    private SqlType? Common(SqlType a, SqlType b) => _dialect.MySql ? MySqlText.Common(a, b) : _dialect.Postgres ? PostgreSqlText.Common(a, b) : _dialect.TSql ? SqlServerTypes.Common(a, b) : _dialect.Oracle ? OracleText.Common(a, b) : SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
+    private SqlType? Common(SqlType a, SqlType b) => _dialect.MySql ? MySqlText.Common(a, b) : _dialect.Postgres ? PostgreSqlText.Common(a, b) : _dialect.TSql ? SqlServerTypes.Common(a, b) : _dialect.Oracle ? OracleText.Common(a, b) : _dialect.Duck ? DuckDbText.Common(a, b) : SqlType.Common(a, b) ?? (!_dialect.ConvertsImplicitly ? null : a.IsString ? Other(b) : b.IsString ? Other(a) : null);
 
     // What a string becomes when it meets a value of another type
     private static SqlType? Other(SqlType t) => t.IsNumber ? SqlType.DecFloat : t.IsDateTime || t.Code is SqlTypeCode.Boolean or SqlTypeCode.Uuid || t.IsBinary ? t : null;
@@ -378,6 +397,7 @@ internal sealed partial class Binder
     {
         var from = x.Type;
         if (from.IsNull || to.IsNull) return x;
+        if (_dialect.Duck) return ToDuck(x, to);
         if (_dialect.TSql) return AssignedTSql(x, to);
         if (_dialect.MySql) return AssignedMy(x, to);
         if (_dialect.Postgres) return AssignedPg(x, to) ?? x;
@@ -417,6 +437,7 @@ internal sealed partial class Binder
         if (x.Type.IsString || x.Type.IsNull) return x;
         if (_dialect.TSql) return To(x, SqlType.VarChar);
         if (_dialect.Oracle) return ToOra(x, SqlType.VarChar, false);
+        if (_dialect.Duck) return ToDuck(x, SqlType.VarChar);
         if (_dialect.WritesText is not { } write) return new XCast(x, SqlType.VarChar);
         var from = x.Type;
         return Marked(Constant(new XCall("TEXT", SqlType.VarChar, [x], (_, v) => SqlValue.Str(write(v[0], from)))));
@@ -428,6 +449,7 @@ internal sealed partial class Binder
         if (_dialect.Postgres) return ToPg(x, type);
         if (_dialect.MySql) return ToMy(x, type);
         if (_dialect.Oracle) return CoerceOra(x, type);
+        if (_dialect.Duck) return ToDuck(x, type);
         if (_dialect.TSql && !x.Type.IsNull && !type.IsNull && type.Code != SqlTypeCode.Json) return To(x, type.IsBinary || type.IsString && x.Type.IsString ? type with { Length = -1, Code = type.IsBinary ? SqlTypeCode.VarBinary : SqlTypeCode.VarChar } : type);
         if (_dialect.ConvertsImplicitly && x.Type.IsString != type.IsString && x is not XConst { Value.IsNull: true } && !x.Type.IsNull && !type.IsNull) return Assigned(x, type);
         if (x is XConst { Value.IsNull: true }) return new XConst(SqlValue.Null, type);
@@ -440,6 +462,7 @@ internal sealed partial class Binder
         type = SqlType.Null;
         foreach (var x in xs) type = Common(type, x.Type) ?? throw Err.Make("42804", $"{type} and {x.Type} do not go together. Add a CAST.", position);
         if (_dialect.Postgres && PostgreSqlText.IsUnknown(type)) type = SqlType.Clob;
+        if (_dialect.Duck) type = DuckDbText.Plain(type);
         var t = type;
         return Array.ConvertAll(xs, x => Coerce(x, t));
     }
@@ -449,6 +472,7 @@ internal sealed partial class Binder
         if (_dialect.Postgres) return CastPg(x, type, position);
         if (_dialect.MySql) return CastMy(x, type);
         if (_dialect.Oracle) return ToOra(x, type, true);
+        if (_dialect.Duck) return ToDuck(x, type);
         if (_dialect.TSql) return CastTSql(x, type, null, false, position);
         if (_dialect.ConvertsImplicitly && !x.Type.IsNull)
         {
@@ -478,6 +502,7 @@ internal sealed partial class Binder
         if (_dialect.Postgres) return MatchPg(l, r, position);
         if (_dialect.MySql) return MatchMy(l, r, position);
         if (_dialect.Oracle) return MatchOra(l, r, position);
+        if (_dialect.Duck) return MatchDuck(l, r, position);
         if (_dialect.TSql) (l, r) = MatchTSql(l, r, position);
         if (_dialect is { ConvertsImplicitly: true, TSql: false } && !SqlType.Comparable(l.Type, r.Type))
         {
@@ -564,7 +589,7 @@ internal sealed partial class Binder
         {
             var e = Bind(i.E, scope);
             var items = i.Items.Select(x => Bind(x, scope)).ToArray();
-            var plain = e.Type.Code != SqlTypeCode.Char || _dialect.PadsStrings || _dialect.Postgres || _dialect.MySql || _dialect.Oracle;
+            var plain = e.Type.Code != SqlTypeCode.Char || _dialect.PadsStrings || _dialect.Postgres || _dialect.MySql || _dialect.Oracle || _dialect.Duck;
             for (var k = 0; k < items.Length; k++)
             {
                 var (l, r) = Match(e, items[k], i.Pos);
@@ -579,6 +604,7 @@ internal sealed partial class Binder
 
     private XCase Case(CaseExpr c, Scope scope)
     {
+        if (_dialect.Duck) return CaseDuck(c, scope);
         var whens = c.Branches.ConvertAll(b => c.Operand == null ? Truth(b.When, scope) : Comparison(BinOp.Eq, c.Operand, b.When, scope, b.When.Pos));
         List<X> values = [.. c.Branches.Select(b => Bind(b.Then, scope)), .. c.Else == null ? [] : new[] { Bind(c.Else, scope) }];
         var unified = Unify([.. values], c.Pos, out var type);
@@ -598,6 +624,7 @@ internal sealed partial class Binder
 
     private X Arithmetic(BinOp op, X l, X r, int position)
     {
+        if (_dialect.Duck) return ArithmeticDuck(op == BinOp.Concat ? "||" : XArith.Symbol(op), l, r, position, () => "");
         if (_dialect.Postgres) return ArithmeticPg(op, l, r, position);
         if (_dialect.MySql) return ArithmeticMy(XArith.Symbol(op), l, r);
         if (_dialect.TSql && op != BinOp.Concat && ArithmeticTSql(XArith.Symbol(op), l, r, position) is { } own) return own;
@@ -765,7 +792,7 @@ internal sealed partial class Binder
             if (owner.Group == null) throw Err.Make("42803", $"{f.Name} belongs to an outer query, which has no grouping{(owner.Place == null ? "" : $" in {owner.Place}")}.", f.Pos);
             scope = owner;
         }
-        if (scope.Group is not { } g) throw Err.Make("42803", $"{f.Name} is an aggregate function, and cannot be used in {scope.Place ?? "this place"}.", f.Pos);
+        if (scope.Group is not { } g) throw Err.Make("42803", _dialect.Duck ? $"Binder Error: {(scope.Place ?? "SELECT")} clause cannot contain aggregates!" : $"{f.Name} is an aggregate function, and cannot be used in {scope.Place ?? "this place"}.", f.Pos);
         if (g.Below) throw Err.Make("42803", "Aggregate functions cannot be nested.", f.Pos);
         g.Below = true;
         AggCall call;
@@ -791,6 +818,7 @@ internal sealed partial class Binder
 
     private AggCall Aggregate(FunctionExpr f, Scope scope)
     {
+        if (_dialect.Duck) return AggregateDuck(f, scope);
         if (_dialect.Postgres) return AggregatePg(f, scope);
         if (_dialect.MySql) return AggregateMy(f, scope);
         var args = f.Args.Select(a => Bind(a, scope)).ToArray();
@@ -884,6 +912,7 @@ internal sealed partial class Binder
                 if (!WindowNames.Contains(f.Name)) throw Err.Make("42809", $"{f.Name} is not a window function.", f.Pos);
                 if (f.Distinct || f.Filter != null || f.Star) throw Err.Make("42809", $"{f.Name} does not take DISTINCT, FILTER or *.", f.Pos);
                 var args = f.Args.Select(a => Bind(a, scope)).ToArray();
+                if (_dialect.Duck) args = Array.ConvertAll(args, PlainDuck);
                 var (min, max) = f.Name switch { "NTILE" or "FIRST_VALUE" or "LAST_VALUE" => (1, 1), "LAG" or "LEAD" => (1, 3), "NTH_VALUE" => (2, 2), _ => (0, 0) };
                 if (args.Length < min || args.Length > max) throw Err.Make("42883", $"{f.Name} takes {(min == max ? $"{min}" : $"{min} to {max}")} argument(s).", f.Pos);
                 var type = f.Name switch { "PERCENT_RANK" or "CUME_DIST" => _dialect.Oracle ? SqlType.Number : SqlType.Double, "NTILE" when _dialect.Postgres => SqlType.Integer, _ when min == 0 || f.Name == "NTILE" => SqlType.BigInt, _ => args[0].Type };

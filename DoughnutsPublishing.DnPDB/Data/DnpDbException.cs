@@ -75,6 +75,10 @@ public sealed class DnpDbException : DbException
     public override bool IsTransient => SqlState is "HYT00" or "40001" or "08001" or "08003" or "08006";
 
     /// <summary>The same error with the line and column in its message.</summary>
+    /// <summary>The same error in other words.</summary>
+    internal DnpDbException Said(string message) =>
+        new(SqlState, message, Position, this) { _located = _located, Detail = Detail, Hint = Hint, _number = _number, About = About };
+
     internal DnpDbException Locate(string sql)
     {
         if (_located || Position < 0 || Position > sql.Length) return this;

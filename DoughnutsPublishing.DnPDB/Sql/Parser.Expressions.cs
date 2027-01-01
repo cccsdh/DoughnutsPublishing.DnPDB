@@ -31,7 +31,7 @@ internal sealed partial class Parser
 
     private Expr ParsePredicate()
     {
-        if (_dialect.Postgres) return PgPredicate();
+        if (LikePg) return PgPredicate();
         var left = ParseAdditive();
         while (true)
         {
@@ -127,7 +127,7 @@ internal sealed partial class Parser
     private Expr ParseAdditive()
     {
         if (_dialect.MySql) return MyBits();
-        if (_dialect.Postgres) return PgOther();
+        if (LikePg) return PgOther();
         var left = ParseMultiplicative();
         // 1 DAY + d; without the +, DAY would be a name
         if (_dialect.Db2Syntax && IsSymbolAt(1, "+") && Db2Duration(left) is { } first) left = first;
@@ -197,7 +197,7 @@ internal sealed partial class Parser
         return result;
     }
 
-    private Expr ParsePrimary() => _dialect.Postgres ? PgPostfix() : _dialect.Oracle ? PsSuffix(PrimaryOf()) : PrimaryOf();
+    private Expr ParsePrimary() => LikePg ? PgPostfix() : _dialect.Oracle ? PsSuffix(PrimaryOf()) : PrimaryOf();
 
     private Expr PrimaryOf()
     {
@@ -343,7 +343,9 @@ internal sealed partial class Parser
         var items = Separated(ParseExpr);
         ExpectSymbol(")");
         if (items.Count > 1) return new RowExpr(items) { Pos = position };
-        if (IsIntervalField() && _dialect.Postgres) { PostgresInterval(); return new FunctionExpr("ISO_INTERVAL", items) { Pos = position }; }
+        // Without more of ISO SQL, it is the name of a column
+        if (_dialect.Duck && !(IsIntervalField() && (IsSymbolAt(1, "(") || IsAt(1, "TO")))) return items[0];
+        if (IsIntervalField() && LikePg) { PostgresInterval(); return new FunctionExpr("ISO_INTERVAL", items) { Pos = position }; }
         return IsIntervalField() && !_dialect.MySql ? new IntervalOfExpr(items[0], IntervalQualifier()) { Pos = position } : items[0];
     }
 

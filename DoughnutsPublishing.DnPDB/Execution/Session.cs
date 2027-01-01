@@ -206,11 +206,11 @@ internal sealed class Database(string name, Store? store, Root root)
         }
     }
 
-    public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict, string? typeKey = null, bool anyOfGroup = false)
+    public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict, string? typeKey = null, bool anyOfGroup = false, string order = "")
     {
-        var key = new PlanKey(s, schema + (root.Temporary == null ? "\0" : "\u0001") + (typeKey ?? KeyOf(types)) + (anyOfGroup ? "\u0002" : ""));
+        var key = new PlanKey(s, schema + (root.Temporary == null ? "\0" : "\u0001") + (typeKey ?? KeyOf(types)) + (anyOfGroup ? "\u0002" : "") + order);
         if (_plans.TryGetValue(key, out var known) && known.Fits(root)) return known;
-        var plan = Plan.Make(s, root, schema, types, strict, anyOfGroup);
+        var plan = Plan.Make(s, root, schema, types, strict, anyOfGroup, order);
         if (_plans.Count > 2000) _plans.Clear();
         _plans[key] = plan;
         return plan;
@@ -280,9 +280,9 @@ internal sealed class Plan
     private Catalog? _temporary;
     private KeyValuePair<int, int>[] _sizes = [];
 
-    public static Plan Make(Statement s, Root root, string schema, SqlType[] types, bool strict, bool anyOfGroup = false)
+    public static Plan Make(Statement s, Root root, string schema, SqlType[] types, bool strict, bool anyOfGroup = false, string order = "")
     {
-        var b = new Binder(root, schema, types, strict) { Names = s.Names, AnyOfGroup = anyOfGroup, Program = s is QueryStatement { Locals: { } own } ? PsCompiler.Locals(own, root, schema) : s.Scope };
+        var b = new Binder(root, schema, types, strict) { Names = s.Names, AnyOfGroup = anyOfGroup, Sorting = order, Program = s is QueryStatement { Locals: { } own } ? PsCompiler.Locals(own, root, schema) : s.Scope };
         try
         {
             if (s is QueryStatement q)
@@ -402,6 +402,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         if (_tx != null) throw Err.Make("25001", "A transaction is active already.");
         _tx = new Tx { Level = level ?? _nextLevel ?? _level, Temporary = _temporary };
         if (Dialect.Postgres) (_tx.Now, _tx.Before, _tx.After) = (DateTimeOffset.UtcNow, _settings, _settings);
+        if (Dialect.Duck) _tx.Now = DateTimeOffset.UtcNow;
         TransactionCount = 1;
         _nextLevel = null;
     }
@@ -409,7 +410,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     public void Commit()
     {
         if (_tx == null) return;
-        if (Doomed && Dialect.Postgres) { Rollback(); return; }
+        if (Doomed && (Dialect.Postgres || Dialect.Duck)) { Rollback(); return; }
         if (Dialect.Postgres) FinishPg();
         if (Dialect.Oracle) FinishOra();
         try
@@ -457,7 +458,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     {
         var i = Savepoint(name);
         var s = _tx!.Savepoints[i];
-        if (Dialect.Postgres) Doomed = false;
+        if (Dialect.Postgres || Dialect.Duck) Doomed = false;
         _tx.Savepoints.RemoveRange(i + 1, _tx.Savepoints.Count - i - 1);
         _tx.Work = s.Work;
         _temporary = Restored(s.Temporary);
@@ -519,7 +520,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     }
 
     public StatementResult Execute(Script script, int index, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel) =>
-        Dialect.Postgres ? ExecutePg(script, index, values, types, deadline, cancel) : Dialect.MySql ? ExecuteMy(script, index, values, types, deadline, cancel) : Dialect.Oracle ? ExecuteOra(script.Statements[index], values, types, deadline, cancel) : Dialect.TSql ? ExecuteTSql(script.Statements[index], values, types, deadline, cancel) : Execute(script.Statements[index], values, types, deadline, cancel);
+        Dialect.Postgres ? ExecutePg(script, index, values, types, deadline, cancel) : Dialect.MySql ? ExecuteMy(script, index, values, types, deadline, cancel) : Dialect.Oracle ? ExecuteOra(script.Statements[index], values, types, deadline, cancel) : Dialect.Duck ? ExecuteDuck(script.Statements[index], values, types, deadline, cancel) : Dialect.TSql ? ExecuteTSql(script.Statements[index], values, types, deadline, cancel) : Execute(script.Statements[index], values, types, deadline, cancel);
 
     public StatementResult Execute(Statement s, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel)
     {
@@ -551,7 +552,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         if (s.Writes || s.Temporary) return Write(s, values, types, deadline, cancel);
         var root = Seen;
         if (s is CallRoutineStatement or DoStatement) return CallsWriter(s, root, types) ? Write(s, values, types, deadline, cancel) : CallPg(s, Own(root), values, types, deadline, cancel);
-        var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy);
+        var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy, _order);
         if (plan.Writes) return Write(s, values, types, deadline, cancel);
         if (plan.Calls) root = Own(root);
         var context = Context(root, plan, values, deadline, cancel);
@@ -571,7 +572,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
 
     private StatementResult Changed(Statement s, Root root, SqlValue[] values, SqlType[] types, long deadline, CancellationToken cancel, Root? before = null)
     {
-        var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy);
+        var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy, _order);
         var c = Context(root, plan, values, deadline, cancel);
         if (Dialect.MySql) c.Fit = !IsStrict || s is ChangeStatement { Ignores: true } ? Fit.Nearest : Fit.Strict;
         // Functions change data while the statement reads it

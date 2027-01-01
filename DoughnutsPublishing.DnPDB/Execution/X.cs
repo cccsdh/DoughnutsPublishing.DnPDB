@@ -283,6 +283,7 @@ internal sealed class XMarked : X
     public XMarked(X e, short how) => (_e, _how, Type, Slots, Volatile, HasSubquery) = (e, how, e.Type, e.Slots, e.Volatile, e.HasSubquery);
     /// <summary>Whether COLLATE asked for another comparison than the dialect's.</summary>
     public bool Exact => (_how & SqlValue.Exact) != 0;
+    public short Mark => _how;
     public override SqlValue Eval(Ctx c) => _e.Eval(c).Marked(_how);
     public override string ToString() => Exact ? $"{_e} COLLATE exact" : Type.Variant != _e.Type.Variant || Explicit ? $"{_e} COLLATE {MySqlText.CollationName(Type)}" : _e.ToString();
 }
@@ -657,7 +658,7 @@ internal sealed class XSubquery : X
         var v = SqlValue.Null;
         foreach (var _ in Plan.Run(c))
         {
-            if (found) throw Err.Make("21000", "A subquery used as a value returned more than one row.");
+            if (found) throw Err.Make("21000", c.Session.Dialect.Duck ? "Invalid Input Error: More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row." : "A subquery used as a value returned more than one row.");
             found = true;
             v = c.Rows[_slot]![0];
         }

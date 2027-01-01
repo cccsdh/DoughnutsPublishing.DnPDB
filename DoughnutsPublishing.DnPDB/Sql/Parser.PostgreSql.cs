@@ -191,7 +191,9 @@ internal sealed partial class Parser
         // Comparisons cannot be chained
         if (Current.Kind != TokenKind.Symbol || !Comparisons.TryGetValue(Current.Text, out var op)) return left;
         var position = _tokens[_i++].Start;
-        return PgAnyAll(left, XArith.Symbol(op), false, position) ?? new BinaryExpr(op, left, PgRange()) { Pos = position };
+        var compared = PgAnyAll(left, XArith.Symbol(op), false, position) ?? new BinaryExpr(op, left, PgRange()) { Pos = position };
+        if (_dialect.Duck && Current.Kind == TokenKind.Symbol && Comparisons.ContainsKey(Current.Text)) throw Err.Syntax("Chained comparisons are not supported, use AND to combine comparisons", Current.Start);
+        return compared;
     }
 
     // = ANY (array) and = ANY (SELECT ...)
@@ -219,7 +221,7 @@ internal sealed partial class Parser
         while (true)
         {
             var position = Current.Start;
-            var not = Is("NOT") && Peek() is { Kind: TokenKind.Word, Text: "BETWEEN" or "IN" or "LIKE" or "ILIKE" or "LIKE_REGEX" or "SIMILAR" };
+            var not = Is("NOT") && Peek() is { Kind: TokenKind.Word, Text: "BETWEEN" or "IN" or "LIKE" or "ILIKE" or "LIKE_REGEX" or "SIMILAR" or "GLOB" } && (_dialect.Duck || !IsAt(1, "GLOB"));
             if (not) _i++;
             if (Try("LIKE_REGEX"))
             {
@@ -238,18 +240,21 @@ internal sealed partial class Parser
             else if (Try("IN"))
             {
                 if (IsSymbol("(") && StartsQuery(1) || StartsNestedQuery() && !ScalarList()) { left = new InQueryExpr(left, ParenthesizedQuery(), not) { Pos = position }; continue; }
+                // IN a list: x IN [1, 2], x IN names
+                if (_dialect.Duck && !IsSymbol("(")) { left = new AnyArrayExpr(left, not ? "<>" : "=", not, false, PgOther()) { Pos = position, In = true }; continue; }
                 ExpectSymbol("(");
                 var items = Separated(ParseExpr);
                 ExpectSymbol(")");
                 left = new InListExpr(left, items, not) { Pos = position };
             }
             // substring(a SIMILAR b ESCAPE c) has no TO
-            else if (Is("LIKE") || Is("ILIKE") || Is("SIMILAR") && IsAt(1, "TO"))
+            else if (Is("LIKE") || Is("ILIKE") || Is("SIMILAR") && IsAt(1, "TO") || _dialect.Duck && Is("GLOB"))
             {
                 var how = _tokens[_i++].Text;
                 if (how == "SIMILAR") Expect("TO");
                 if (PgAnyAll(left, how, not, position) is { } any) { left = any; continue; }
                 var pattern = PgOther();
+                if (_dialect.Duck) { left = DuckLike(left, how, not, pattern, Try("ESCAPE") ? PgOther() : null, position); continue; }
                 List<Expr> args = Try("ESCAPE") ? [left, pattern, PgOther()] : [left, pattern];
                 left = new FunctionExpr(how, args) { Pos = position };
                 if (not) left = new NotExpr(left) { Pos = position };
@@ -264,7 +269,7 @@ internal sealed partial class Parser
     }
 
     // Symbols that are not operators of this level
-    private bool IsOtherOperator => Current.Kind == TokenKind.Symbol && Current.Text is not ("+" or "-" or "*" or "/" or "%" or "^" or "<" or ">" or "=" or "<=" or ">=" or "<>" or "=>" or ":=" or "::" or ":" or "(" or ")" or "[" or "]" or "," or "." or ".." or ";" or "{" or "}");
+    private bool IsOtherOperator => Current.Kind == TokenKind.Symbol && Current.Text is not ("+" or "-" or "*" or "/" or "%" or "^" or "<" or ">" or "=" or "<=" or ">=" or "<>" or "=>" or ":=" or "::" or ":" or "(" or ")" or "[" or "]" or "," or "." or ".." or ";" or "{" or "}") && !(_dialect.Duck && Current.Text is "//" or "**" or "!");
 
     // An operator, also as OPERATOR(pg_catalog.~)
     private string? PgOperator()
@@ -313,11 +318,11 @@ internal sealed partial class Parser
     private Expr PgMultiplicative()
     {
         var left = PgPower();
-        while (IsSymbol("*") || IsSymbol("/") || IsSymbol("%"))
+        while (IsSymbol("*") || IsSymbol("/") || IsSymbol("%") || _dialect.Duck && IsSymbol("//"))
         {
             var t = _tokens[_i++];
             var right = PgPower();
-            left = t.Text == "%" ? new FunctionExpr("%", [left, right]) { Pos = t.Start } : new BinaryExpr(t.Text == "*" ? BinOp.Mul : BinOp.Div, left, right) { Pos = t.Start };
+            left = t.Text is "%" or "//" ? new FunctionExpr(t.Text, [left, right]) { Pos = t.Start } : new BinaryExpr(t.Text == "*" ? BinOp.Mul : BinOp.Div, left, right) { Pos = t.Start };
         }
         return left;
     }
@@ -325,10 +330,10 @@ internal sealed partial class Parser
     private Expr PgPower()
     {
         var left = PgZone();
-        while (IsSymbol("^"))
+        while (IsSymbol("^") || _dialect.Duck && IsSymbol("**"))
         {
             var t = _tokens[_i++];
-            left = new FunctionExpr("^", [left, PgZone()]) { Pos = t.Start };
+            left = new FunctionExpr(t.Text, [left, PgZone()]) { Pos = t.Start };
         }
         return left;
     }
@@ -344,9 +349,12 @@ internal sealed partial class Parser
             else if (Try("COLLATE"))
             {
                 var name = QualifiedName("a collation").Name;
-                left = new CollateExpr(left, name.ToUpperInvariant() is "C" or "POSIX" or "UCS_BASIC" or "C.UTF-8" or "PG_C_UTF8") { Pos = position };
+                left = _dialect.Duck ? new CollateExpr(left, !DuckCollation().Contains("NOCASE")) { Pos = position, Called = DuckCollation() } : new CollateExpr(left, name.ToUpperInvariant() is "C" or "POSIX" or "UCS_BASIC" or "C.UTF-8" or "PG_C_UTF8") { Pos = position };
             }
             else return left;
+
+            // de.nocase
+            string DuckCollation() => (_tokens[_i - 2] is { Kind: TokenKind.Symbol, Text: "." } ? NameOf(_tokens[_i - 3]) + "." : "") + NameOf(Previous).ToUpperInvariant();
         }
     }
 
@@ -354,11 +362,12 @@ internal sealed partial class Parser
     {
         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
         var position = Current.Start;
-        if (TrySymbol("+")) return PgSigned();
+        if (TrySymbol("+")) return _dialect.Duck ? new FunctionExpr("+", [PgSigned()]) { Pos = position } : PgSigned();
         if (!TrySymbol("-")) return PgPostfix();
-        if (Current is { Kind: TokenKind.Number, Text: "9223372036854775808" } && !IsSymbolAt(1, "::")) { _i++; return new LiteralExpr(SqlValue.Int(long.MinValue), SqlType.BigInt) { Pos = position }; }
+        if (!_dialect.Duck && Current is { Kind: TokenKind.Number, Text: "9223372036854775808" } && !IsSymbolAt(1, "::")) { _i++; return new LiteralExpr(SqlValue.Int(long.MinValue), SqlType.BigInt) { Pos = position }; }
         var e = PgSigned();
         if (e is not LiteralExpr { Type.IsNumber: true } n) return new NegateExpr(e) { Pos = position };
+        if (_dialect.Duck) return DuckNegated(n, position);
         var v = n.Value.Kind == Kind.Integer ? SqlValue.Int(-n.Value.Bits) : SqlValue.Dec(-n.Value.AsDecimal);
         return new LiteralExpr(v, v.Kind == Kind.Integer && v.Bits == int.MinValue ? SqlType.Integer : n.Type) { Pos = position };
     }
@@ -372,7 +381,8 @@ internal sealed partial class Parser
             var position = Current.Start;
             if (TrySymbol("::")) { e = new CastExpr(e, ParseType()) { Pos = position }; continue; }
             // A value that is made here must stand in parentheses to be taken apart
-            if (IsSymbol("[") && (e is ColumnExpr or ParamExpr or IndexExpr || first is { Kind: TokenKind.Symbol, Text: "(" }))
+            if (_dialect.Duck && TrySymbol("!")) { e = new FunctionExpr("FACTORIAL", [e]) { Pos = position }; continue; }
+            if (IsSymbol("[") && (_dialect.Duck || e is ColumnExpr or ParamExpr or IndexExpr || first is { Kind: TokenKind.Symbol, Text: "(" }))
             {
                 _i++;
                 var from = IsSymbol(":") ? null : ParseExpr();
@@ -414,6 +424,7 @@ internal sealed partial class Parser
     private Expr PgPrimary()
     {
         var t = Current;
+        if (_dialect.Duck && DuckPrimary() is { } special) return special;
         switch (t.Kind)
         {
             case TokenKind.Number:
@@ -428,8 +439,8 @@ internal sealed partial class Parser
                 return new ParamExpr((int)t.Value.Bits - 1) { Pos = t.Start };
             case TokenKind.Parameter:
                 _i++;
-                var index = _parameters.FindIndex(p => string.Equals(p, t.Text, StringComparison.OrdinalIgnoreCase));
-                if (index < 0) { index = _parameters.Count; _parameters.Add(t.Text); }
+                var index = t.Text.Length == 0 ? -1 : _parameters.FindIndex(p => string.Equals(p, t.Text, StringComparison.OrdinalIgnoreCase));
+                if (index < 0) { index = _parameters.Count; _parameters.Add(t.Text.Length == 0 ? null : t.Text); }
                 return new ParamExpr(index) { Pos = t.Start };
             case TokenKind.Symbol when t.Text == "(": return ParseParenthesis();
             case TokenKind.Quoted: return PgNameOrCall();
@@ -480,7 +491,7 @@ internal sealed partial class Parser
                 var elements = IsSymbol("]") ? [] : Separated(() => IsSymbol("[") ? throw Err.Unsupported("An array with more than one dimension", Current.Start) : ParseExpr());
                 ExpectSymbol("]");
                 return new ArrayExpr(elements) { Pos = t.Start };
-            case "CURRENT_DATE" or "CURRENT_TIME" or "CURRENT_TIMESTAMP" or "LOCALTIME" or "LOCALTIMESTAMP":
+            case "CURRENT_DATE" or "CURRENT_TIME" or "CURRENT_TIMESTAMP" or "LOCALTIME" or "LOCALTIMESTAMP" when !_dialect.Duck:
             {
                 _i++;
                 var args = new List<Expr>();
@@ -491,10 +502,10 @@ internal sealed partial class Parser
                 }
                 return new FunctionExpr(t.Text, args) { Pos = t.Start };
             }
-            case "CURRENT_USER" or "SESSION_USER" or "SYSTEM_USER" or "CURRENT_ROLE" or "USER" or "CURRENT_CATALOG":
+            case "CURRENT_USER" or "SESSION_USER" or "SYSTEM_USER" or "CURRENT_ROLE" or "USER" or "CURRENT_CATALOG" when !_dialect.Duck:
                 _i++;
                 return new FunctionExpr(t.Text, []) { Pos = t.Start };
-            case "CURRENT_SCHEMA":
+            case "CURRENT_SCHEMA" when !_dialect.Duck:
                 _i++;
                 if (TrySymbol("(")) ExpectSymbol(")");
                 return new FunctionExpr(t.Text, []) { Pos = t.Start };
@@ -570,8 +581,8 @@ internal sealed partial class Parser
             }
             case "TRIM":
             {
-                var side = Try("LEADING") ? "LTRIM" : Try("TRAILING") ? "RTRIM" : "BTRIM";
-                if (side == "BTRIM") Try("BOTH");
+                var side = Try("LEADING") ? "LTRIM" : Try("TRAILING") ? "RTRIM" : _dialect.Duck ? "TRIM" : "BTRIM";
+                if (side is "BTRIM" or "TRIM") Try("BOTH");
                 List<Expr> args;
                 if (Try("FROM")) args = Separated(ParseExpr);
                 else
@@ -608,7 +619,7 @@ internal sealed partial class Parser
             {
                 var what = PgOther();
                 Expect("IN");
-                call = new FunctionExpr("POSITION", [what, ParseExpr()]) { Pos = position };
+                call = new FunctionExpr("POSITION", _dialect.Duck ? [ParseExpr(), what] : [what, ParseExpr()]) { Pos = position };
                 break;
             }
             case "OVERLAY":
@@ -625,7 +636,7 @@ internal sealed partial class Parser
                 call = new FunctionExpr("OVERLAY", args) { Pos = position };
                 break;
             }
-            case "JSON_VALUE" or "JSON_QUERY" or "JSON_EXISTS" or "JSON_OBJECTAGG" or "JSON_ARRAYAGG" or "JSON_ARRAY":
+            case "JSON_VALUE" or "JSON_QUERY" or "JSON_EXISTS" or "JSON_OBJECTAGG" or "JSON_ARRAYAGG" or "JSON_ARRAY" when !_dialect.Duck || name.EndsWith("AGG"):
                 return ParseTail(ParseJsonCall(new Token(TokenKind.Word, name, position, position)));
             default:
             {

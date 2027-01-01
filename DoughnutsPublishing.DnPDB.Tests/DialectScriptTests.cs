@@ -89,6 +89,21 @@ public class OracleScriptTests
 [TestClass]
 public class OracleScriptThroughServerTests : OracleScriptTests { protected override string Memory => SharedServer.Through("Database=:memory:;Dialect=ORACLE"); }
 
+[TestClass]
+public class DuckDbScriptTests
+{
+    public static IEnumerable<object[]> Cases() => SqlScriptTests.CasesIn("duckdb");
+
+    protected virtual string Memory => "Database=:memory:;Dialect=DUCKDB";
+
+    [TestMethod]
+    [DynamicData(nameof(Cases))]
+    public void Script(string file, string name) => SqlScriptTests.RunCase(Memory, file, name);
+}
+
+[TestClass]
+public class DuckDbScriptThroughServerTests : DuckDbScriptTests { protected override string Memory => SharedServer.Through("Database=:memory:;Dialect=DUCKDB"); }
+
 /// <summary>What EF Core writes is ISO SQL, which a database with a dialect understands too.</summary>
 [TestClass]
 public class EntityFrameworkOnDb2Tests : EntityFrameworkTests { protected override DnpDialect Dialect => DnpDialect.Db2; }

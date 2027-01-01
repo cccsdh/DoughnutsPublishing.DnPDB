@@ -56,8 +56,8 @@ public sealed class DnpDbCommand : DbCommand
         catch (DnpDbException ex)
         {
             // There, any error ends the transaction
-            if (session.Dialect.Postgres && session is { InTransaction: true, Broken: false }) session.Fail();
-            throw (session.Dialect.MySql ? MySqlErrors.Translated(ex) : session.Dialect.Oracle ? OracleErrors.Translated(ex) : ex).Locate(text);
+            if ((session.Dialect.Postgres || session.Dialect.Duck) && session is { InTransaction: true, Broken: false }) session.Fail();
+            throw (session.Dialect.MySql ? MySqlErrors.Translated(ex) : session.Dialect.Oracle ? OracleErrors.Translated(ex) : session.Dialect.Duck ? DuckDbText.Translated(ex) : ex).Locate(text);
         }
     }
 

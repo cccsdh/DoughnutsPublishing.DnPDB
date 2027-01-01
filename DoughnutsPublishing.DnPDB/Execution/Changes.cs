@@ -46,7 +46,7 @@ internal sealed class TableRules
         {
             if (dialect.Postgres) return Plain(b.AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"The {what} of column {c.Name} is {PostgreSqlText.NameOf(x.Type)}, but the column is {PostgreSqlText.NameOf(c.Type)}."));
             x = b.Assigned(x, c.Type);
-            if (dialect.MySql || dialect.Oracle) return Plain(x);
+            if (dialect.MySql || dialect.Oracle || dialect.Duck) return Plain(x);
             if (!Convert.CanAssign(x.Type, c.Type)) throw Err.Make("42804", $"The {what} of column {c.Name} is {x.Type}, but the column is {c.Type}.");
             return Plain(x);
         }
@@ -61,6 +61,7 @@ internal sealed class TableRules
     {
         var b = new Binder(root ?? Root.Empty(t.Dialect), t.Schema, [], false) { Hints = t };
         var x = b.Bind(Parser.ParseExpression(sql, t.Dialect), RowOf(t, b.NewSlot()));
+        if (t.Dialect.Duck) return DuckDbText.Plain(x.Type);
         if (!t.Dialect.Postgres) return x.Type;
         if (x.Volatile) throw Err.Make("42P17", "An index can only be on what is always the same for a row.");
         return PostgreSqlText.IsUnknown(x.Type) ? SqlType.Clob : x.Type;
@@ -99,7 +100,7 @@ internal sealed class TableRules
     }
 
     /// <summary>A value on its way into a column. In MySQL, the binder has converted it already.</summary>
-    public static SqlValue Stored(in SqlValue v, ColumnDef c, Ctx rules) => rules.Root.Catalog.Dialect is { MySql: true } or { Oracle: true } ? v : Convert.Store(v, c.Type, c.Name, rules.Zone);
+    public static SqlValue Stored(in SqlValue v, ColumnDef c, Ctx rules) => rules.Root.Catalog.Dialect is { MySql: true } or { Oracle: true } or { Duck: true } ? v : Convert.Store(v, c.Type, c.Name, rules.Zone);
 
     /// <summary>Fills in generated columns and tests the row.</summary>
     public void Finish(Ctx rules, TableDef t, SqlValue[] row)
@@ -110,10 +111,10 @@ internal sealed class TableRules
         t.Own(row);
         for (var i = 0; i < t.Columns.Length; i++)
             if (!t.Columns[i].Nullable && row[i].IsNull && t.Dialect.MySql && rules.Fit == Fit.Nearest) row[i] = MySqlText.Implicit(t.Columns[i]);
-            else if (!t.Columns[i].Nullable && row[i].IsNull) throw Err.Make("23502", $"Column \"{t.Columns[i].Name}\" of table \"{t.Name}\" cannot be NULL.").For(t, null, t.Columns[i].Name);
+            else if (!t.Columns[i].Nullable && row[i].IsNull) throw Err.Make("23502", t.Dialect.Duck ? $"Constraint Error: NOT NULL constraint failed: {t.Name}.{t.Columns[i].Name}" : $"Column \"{t.Columns[i].Name}\" of table \"{t.Name}\" cannot be NULL.").For(t, null, t.Columns[i].Name);
         foreach (var (column, domain) in _domains) domain.Check(rules, row[column]);
         foreach (var (name, x) in _checks)
-            if (x.Eval(rules).IsFalse) throw Err.Make("23513", $"The row violates check constraint \"{name}\" of table \"{t.Name}\".").For(t, name);
+            if (x.Eval(rules).IsFalse) throw Err.Make("23513", t.Dialect.Duck ? $"Constraint Error: CHECK constraint failed on table \"{t.Name}\" with expression CHECK({DuckDbWriter.Write(Parser.ParseExpression(Array.Find(t.Checks, k => k.Name == name)!.Sql, t.Dialect))})" : $"The row violates check constraint \"{name}\" of table \"{t.Name}\".").For(t, name);
     }
 }
 

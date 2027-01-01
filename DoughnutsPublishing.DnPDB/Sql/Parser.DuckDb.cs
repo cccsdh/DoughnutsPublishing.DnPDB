@@ -1,0 +1,322 @@
+using System.Data;
+
+namespace DoughnutsPublishing.DnPDB.Engine;
+
+/// <summary>What DuckDB adds to types, expressions and statements. Most operators are read as those of PostgreSQL are.</summary>
+internal sealed partial class Parser
+{
+    private static readonly HashSet<string> DuckReserved = new(
+        ("ALL ANALYSE ANALYZE AND ANTI ANY ARRAY AS ASC ASOF ASYMMETRIC AUTHORIZATION BINARY BOTH CASE CAST CHECK COLLATE COLLATION COLUMN CONCURRENTLY CONSTRAINT CREATE CROSS DEFAULT DEFERRABLE DESC DESCRIBE DISTINCT " +
+         "DO ELSE END EXCEPT FALSE FETCH FOR FOREIGN FREEZE FROM FULL GENERATED GLOB GROUP HAVING ILIKE IN INITIALLY INNER INTERSECT INTO IS ISNULL JOIN LAMBDA LATERAL LEADING LEFT LIKE LIMIT NATURAL NOT NOTNULL " +
+         "NULL OFFSET ON ONLY OR ORDER OUTER OVERLAPS PIVOT PIVOT_LONGER PIVOT_WIDER PLACING POSITIONAL PRIMARY QUALIFY REFERENCES RETURNING RIGHT SELECT SEMI SHOW SIMILAR SOME SUMMARIZE SYMMETRIC TABLE " +
+         "TABLESAMPLE THEN TO TRAILING TRUE TRY_CAST UNION UNIQUE UNPIVOT USING VARIADIC VERBOSE WHEN WHERE WINDOW WITH").Split(' '));
+
+    // These can be the name of a function
+    private static readonly HashSet<string> DuckCallable = ["LEFT", "RIGHT", "GLOB", "ANTI", "SEMI", "ASOF", "POSITIONAL", "GENERATED", "COLLATION", "BINARY", "OVERLAPS", "ANY", "SOME"];
+
+    public static bool IsDuckReserved(string word) => DuckReserved.Contains(word.ToUpperInvariant());
+
+    // ---- Types
+
+    /// <summary>-5 is one literal. It keeps the type of the number without its sign, except for the smallest BIGINT.</summary>
+    private static LiteralExpr DuckNegated(LiteralExpr n, int position)
+    {
+        var was = n.Text ?? "";
+        var text = was.StartsWith('-') ? was[1..] : "-" + was;
+        if (n.Value is { Kind: Kind.Decimal, AsDecimal: 9223372036854775808m } && n.Type.Variant == Variant.Hugeint) return new LiteralExpr(SqlValue.Int(long.MinValue), SqlType.BigInt) { Text = text, Pos = position };
+        var v = n.Value.Kind switch { Kind.Integer => SqlValue.Int(-n.Value.Bits), Kind.Double => SqlValue.Dbl(-n.Value.AsDouble), Kind.Null => n.Value, _ => SqlValue.Dec(-n.Value.AsDecimal) };
+        return n with { Value = v, Text = text, Pos = position };
+    }
+
+    private SqlType DuckType()
+    {
+        var position = Current.Start;
+        if (Current.Kind is not (TokenKind.Word or TokenKind.Quoted)) throw Unexpected("a type");
+        SqlType type;
+        if (IsSymbolAt(1, ".") && Peek(2).Kind is TokenKind.Word or TokenKind.Quoted)
+        {
+            var schema = NameOf(Current);
+            _i += 3;
+            type = SqlType.Null with { Wanted = new WantedType(new ObjectName(schema, NameOf(Previous)), null, position) };
+        }
+        else
+        {
+            var t = _tokens[_i++];
+            type = DuckType(t.Text.ToUpperInvariant(), position) ?? SqlType.Null with { Wanted = new WantedType(new ObjectName(null, NameOf(t)), null, position) };
+        }
+        while (true)
+        {
+            if (TrySymbol("["))
+            {
+                var size = IsSymbol("]") ? -1 : Size();
+                ExpectSymbol("]");
+                type = SqlType.ArrayOf(type) with { Length = size };
+            }
+            else if (Try("ARRAY")) { var size = -1; if (TrySymbol("[")) { size = Size(); ExpectSymbol("]"); } type = SqlType.ArrayOf(type) with { Length = size }; }
+            else return type;
+        }
+    }
+
+    private SqlType? DuckType(string name, int position)
+    {
+        switch (name)
+        {
+            case "BOOLEAN" or "BOOL" or "LOGICAL": return SqlType.Boolean;
+            case "TINYINT" or "INT1": return SqlType.TinyInt;
+            case "SMALLINT" or "INT2" or "INT16" or "SHORT": return SqlType.SmallInt;
+            case "INTEGER" or "INT" or "INT4" or "INT32" or "SIGNED" or "INTEGRAL": return SqlType.Integer;
+            case "BIGINT" or "INT8" or "INT64" or "LONG" or "OID": return SqlType.BigInt;
+            case "HUGEINT" or "INT128": return DuckDbText.Hugeint;
+            case "UHUGEINT" or "UINT128": return DuckDbText.Uhugeint;
+            case "UTINYINT" or "UINT8": return DuckDbText.Utinyint;
+            case "USMALLINT" or "UINT16": return DuckDbText.Usmallint;
+            case "UINTEGER" or "UINT32": return DuckDbText.Uinteger;
+            case "UBIGINT" or "UINT64": return DuckDbText.Ubigint;
+            case "REAL" or "FLOAT4" or "FLOAT":
+                if (TrySymbol("(")) { var bits = Size(); ExpectSymbol(")"); if (bits > 24) return SqlType.Double; }
+                return SqlType.Real;
+            case "DOUBLE" or "FLOAT8": Try("PRECISION"); return SqlType.Double;
+            case "DECIMAL" or "NUMERIC" or "DEC":
+            {
+                if (!TrySymbol("(")) return DuckDbText.Decimal(18, 3);
+                int width = Size(), scale = 0;
+                if (TrySymbol(",")) scale = Size();
+                ExpectSymbol(")");
+                if (width is < 1 or > 38) throw Err.Make("42611", "Binder Error: DECIMAL type width must be between 1 and 38", position);
+                if (scale > width) throw Err.Make("42611", "Binder Error: DECIMAL type scale cannot be greater than width", position);
+                return DuckDbText.Decimal(width, scale);
+            }
+            case "VARCHAR" or "TEXT" or "STRING" or "CHAR" or "CHARACTER" or "BPCHAR" or "NVARCHAR" or "NCHAR" or "NATIONAL" or "CLOB":
+                if (name == "NATIONAL" && !Try("CHARACTER")) Expect("CHAR");
+                if (!Try("VARYING") && Try("LARGE")) Expect("OBJECT");
+                // The length is read, and means nothing
+                Skip();
+                if (Try("COLLATE")) QualifiedName("a collation");
+                return SqlType.VarChar;
+            case "BLOB" or "BYTEA" or "VARBINARY" or "BINARY":
+                if (!Try("VARYING") && Try("LARGE")) Expect("OBJECT");
+                Skip();
+                return SqlType.Blob;
+            case "BIT" or "BITSTRING": Skip(); return DuckDbText.Bit;
+            case "DATE": return SqlType.Date;
+            case "TIME" or "TIMETZ":
+                Skip();
+                if (name == "TIMETZ" | Zoned()) throw Err.Unsupported("TIME WITH TIME ZONE", position);
+                return DuckDbText.Time;
+            case "TIMESTAMP" or "DATETIME" or "TIMESTAMPTZ":
+            {
+                var digits = 6;
+                if (TrySymbol("(")) { digits = Size(); ExpectSymbol(")"); }
+                if (name == "TIMESTAMPTZ" | Zoned()) return DuckDbText.TimestampTz;
+                return DuckDbText.TimestampOf(digits switch { 0 => 0, <= 3 => 3, <= 6 => 6, _ => 7 });
+            }
+            case "TIMESTAMP_S": return DuckDbText.TimestampOf(0);
+            case "TIMESTAMP_MS": return DuckDbText.TimestampOf(3);
+            case "TIMESTAMP_US": return DuckDbText.TimestampOf(6);
+            case "TIMESTAMP_NS": return DuckDbText.TimestampOf(7);
+            case "INTERVAL":
+                // What ISO SQL writes behind it, and so EF Core
+                if (IsIntervalField()) IntervalQualifier();
+                return SqlType.Interval;
+            case "UUID" or "GUID": return SqlType.Uuid;
+            case "JSON": return SqlType.Json;
+            case "DECFLOAT": return SqlType.Double;
+            case "GEOMETRY" or "BIGNUM" or "VARINT": throw Err.Unsupported("The type " + name, position);
+            default: return null;
+        }
+
+        void Skip() { if (TrySymbol("(")) { Size(); ExpectSymbol(")"); } }
+
+        bool Zoned()
+        {
+            if (!(Is("WITH") || Is("WITHOUT")) || !IsAt(1, "TIME")) return false;
+            var with = Is("WITH");
+            _i += 2;
+            Expect("ZONE");
+            return with;
+        }
+    }
+
+    // ---- Expressions
+
+    private Expr? DuckPrimary()
+    {
+        var t = Current;
+        switch (t.Kind)
+        {
+            case TokenKind.Number:
+                _i++;
+                return new LiteralExpr(t.Value, DuckDbText.OfLiteral(t.Text, t.Value)) { Pos = t.Start, Text = _sql[t.Start..t.End] };
+            case TokenKind.Binary when t.Text.StartsWith('B') && t.Value.IsNull:
+                _i++;
+                return new LiteralExpr(DuckDbText.Read(t.Text[1..], DuckDbText.Bit, null), DuckDbText.Bit) { Pos = t.Start, Text = $"B'{t.Text[1..]}'" };
+            case TokenKind.Binary:
+                _i++;
+                return new LiteralExpr(t.Value, SqlType.Blob) { Pos = t.Start, Text = $"X'{t.Text}'" };
+            case TokenKind.Symbol when t.Text == "[":
+                _i++;
+                return new ArrayExpr(DuckItems()) { Pos = t.Start };
+            case TokenKind.Symbol when t.Text == "{": throw Err.Unsupported("STRUCT", t.Start);
+            case TokenKind.Word: break;
+            default: return null;
+        }
+        switch (t.Text)
+        {
+            case "ARRAY" when IsSymbolAt(1, "["):
+                _i += 2;
+                return new ArrayExpr(DuckItems()) { Pos = t.Start, Spelled = true };
+            case "TRY_CAST" when IsSymbolAt(1, "("):
+            {
+                _i += 2;
+                var e = ParseExpr();
+                Expect("AS");
+                var type = ParseType();
+                ExpectSymbol(")");
+                return new ConvertExpr(e, type, null, true) { Pos = t.Start };
+            }
+            case "INTERVAL" when Peek().Kind is TokenKind.Number or TokenKind.Parameter || IsSymbolAt(1, "("):
+            {
+                // INTERVAL 1 DAY, INTERVAL (n + 1) DAY
+                _i++;
+                var n = PgPrimary();
+                if (DuckUnit() is not { } unit) throw Unexpected("a unit such as DAY");
+                return Unit(n, unit);
+            }
+            case "INTERVAL" when Peek().Kind == TokenKind.String:
+            {
+                _i += 2;
+                var text = Previous;
+                if (IsIntervalField() && (IsSymbolAt(1, "(") || IsAt(1, "TO")))
+                {
+                    // The fields of ISO SQL, which DuckDB does not know and EF Core writes
+                    var iso = text.Text.StartsWith('-');
+                    Expr whole = new CastExpr(new LiteralExpr(SqlValue.Str(iso ? text.Text[1..] : text.Text), SqlType.Unknown) { Pos = text.Start }, PostgresInterval()) { Pos = t.Start };
+                    return iso ? new NegateExpr(whole) { Pos = t.Start } : whole;
+                }
+                Expr literal = new LiteralExpr(SqlValue.Str(text.Text), SqlType.Unknown) { Pos = text.Start };
+                return DuckUnit() is { } unit ? Unit(literal, unit) : new CastExpr(literal, SqlType.Interval) { Pos = t.Start };
+            }
+        }
+        if (IsReserved(t.Text) && DuckCallable.Contains(t.Text) && IsSymbolAt(1, "(")) return PgNameOrCall();
+        return null;
+
+        Expr Unit(Expr n, string unit) => new FunctionExpr("TO_" + unit, [n]) { Pos = t.Start, Unit = true };
+    }
+
+    private string? DuckUnit()
+    {
+        if (Current.Kind != TokenKind.Word) return null;
+        var unit = Current.Text switch
+        {
+            "YEAR" or "YEARS" => "YEARS", "MONTH" or "MONTHS" => "MONTHS", "DAY" or "DAYS" => "DAYS", "HOUR" or "HOURS" => "HOURS", "MINUTE" or "MINUTES" => "MINUTES", "SECOND" or "SECONDS" => "SECONDS",
+            "MILLISECOND" or "MILLISECONDS" => "MILLISECONDS", "MICROSECOND" or "MICROSECONDS" => "MICROSECONDS", "WEEK" or "WEEKS" => "WEEKS", "QUARTER" or "QUARTERS" => "QUARTERS", "DECADE" or "DECADES" => "DECADES",
+            "CENTURY" or "CENTURIES" => "CENTURIES", "MILLENNIUM" or "MILLENNIA" => "MILLENNIA", _ => null
+        };
+        if (unit != null) _i++;
+        return unit;
+    }
+
+    private List<Expr> DuckItems()
+    {
+        var items = new List<Expr>();
+        while (!IsSymbol("]"))
+        {
+            items.Add(ParseExpr());
+            if (!TrySymbol(",")) break;
+        }
+        ExpectSymbol("]");
+        return items;
+    }
+
+    // LIKE and its kind are operators, whose names show up as names of columns
+    private Expr DuckLike(Expr left, string how, bool not, Expr pattern, Expr? escape, int position) => escape != null
+        ? new FunctionExpr((not ? "NOT_" : "") + (how == "ILIKE" ? "ILIKE_ESCAPE" : "LIKE_ESCAPE"), [left, pattern, escape]) { Pos = position }
+        : how == "SIMILAR" ? not ? new NotExpr(new FunctionExpr("REGEXP_FULL_MATCH", [left, pattern]) { Pos = position }) { Pos = position } : new FunctionExpr("REGEXP_FULL_MATCH", [left, pattern]) { Pos = position }
+        : how == "GLOB" ? not ? new NotExpr(new FunctionExpr("~~~", [left, pattern]) { Pos = position }) { Pos = position } : new FunctionExpr("~~~", [left, pattern]) { Pos = position }
+        : new FunctionExpr((not ? "!" : "") + (how == "ILIKE" ? "~~*" : "~~"), [left, pattern]) { Pos = position };
+
+    // ---- Statements
+
+    private Statement? DuckStatement()
+    {
+        if (Current.Kind != TokenKind.Word) return null;
+        var t = Current;
+        switch (t.Text)
+        {
+            case "BEGIN" or "START":
+            {
+                _i++;
+                if (t.Text == "START") Expect("TRANSACTION");
+                else if (!Try("TRANSACTION")) Try("WORK");
+                var (_, readOnly) = PgModes();
+                return new SetStatement("BEGIN", readOnly);
+            }
+            case "COMMIT" or "END" or "ROLLBACK" or "ABORT":
+                _i++;
+                if (!Try("WORK")) Try("TRANSACTION");
+                // EF Core makes savepoints, which DuckDB does not have
+                if (t.Text == "ROLLBACK" && Try("TO")) { Try("SAVEPOINT"); return new TransactionStatement(TxAction.RollbackTo, Name(), null); }
+                return new TransactionStatement(t.Text is "COMMIT" or "END" ? TxAction.Commit : TxAction.Rollback, null, null);
+            case "SET":
+            {
+                _i++;
+                if (Is("LOCAL") && !IsSymbolAt(1, "=")) throw Err.Make("0A000", "Not implemented Error: SET LOCAL is not implemented.", Current.Start);
+                var local = Try("SESSION");
+                if (!local) Try("GLOBAL");
+                if (Try("SCHEMA")) { TrySymbol("="); return new SetStatement("SETTING", ("schema", (SqlValue?)DuckSetting())); }
+                var name = Setting();
+                if (local && name is "threads" or "worker_threads" or "memory_limit" or "max_memory" or "access_mode" && local) throw Err.Make("42704", $"Catalog Error: option \"{name}\" cannot be set locally", t.Start);
+                if (name != "timezone" || IsSymbol("=") || Is("TO")) { if (!TrySymbol("=")) Expect("TO"); }
+                return new SetStatement("SETTING", (name, Try("DEFAULT") ? null : (SqlValue?)DuckSetting()));
+            }
+            case "RESET":
+                _i++;
+                if (!Try("SESSION")) Try("GLOBAL");
+                return new SetStatement("SETTING", (Setting(), (SqlValue?)null));
+            case "PRAGMA":
+            {
+                _i++;
+                var position = Current.Start;
+                var name = Name("the name of a pragma");
+                if (TrySymbol("=")) return new SetStatement("SETTING", (name.ToLowerInvariant(), (SqlValue?)DuckSetting()));
+                return DuckPragma(name, position);
+            }
+            case "CHECKPOINT" or "VACUUM" or "ANALYZE" or "INSTALL" or "LOAD" or "FORCE":
+                // Nothing of it changes a result here
+                while (Current.Kind != TokenKind.End && !IsSymbol(";")) _i++;
+                return new NoStatement();
+        }
+        return null;
+    }
+
+    private SqlValue DuckSetting()
+    {
+        var minus = TrySymbol("-");
+        if (Current.Kind is not (TokenKind.Word or TokenKind.Quoted or TokenKind.String or TokenKind.Number)) throw Unexpected("a value");
+        var v = _tokens[_i++];
+        return v.Kind == TokenKind.Number ? SqlValue.Str((minus ? "-" : "") + v.Text) : SqlValue.Str(v.Kind == TokenKind.Word ? _sql[v.Start..v.End] : v.Text);
+    }
+
+    private Statement DuckPragma(string name, int position)
+    {
+        var call = name.ToUpperInvariant();
+        switch (call)
+        {
+            case "VERSION":
+                return new QueryStatement(new Query(new SelectBody { Items = [Item("v2.0.1", "library_version"), Item("DnPDB", "source_id"), Item("Cyanoptera", "codename")] }));
+            case "ENABLE_CHECKPOINT_ON_SHUTDOWN" or "DISABLE_CHECKPOINT_ON_SHUTDOWN" or "ENABLE_PROGRESS_BAR" or "DISABLE_PROGRESS_BAR" or "ENABLE_PROFILING" or "DISABLE_PROFILING" or "ENABLE_VERIFICATION" or "DISABLE_VERIFICATION" or "ENABLE_OBJECT_CACHE" or "FORCE_CHECKPOINT"
+                or "ENABLE_OPTIMIZER" or "DISABLE_OPTIMIZER" or "ENABLE_PRINT_PROGRESS_BAR" or "DISABLE_PRINT_PROGRESS_BAR":
+                return new NoStatement();
+        }
+        throw Err.Make("42704", $"Catalog Error: Pragma Function with name {name.ToLowerInvariant()} does not exist!", position);
+
+        SelectItem Item(string value, string alias) => new(new LiteralExpr(SqlValue.Str(value), SqlType.VarChar) { Pos = position }, alias, false, null, position);
+    }
+
+    // syntax error at or near "x"
+    private DnpDbException DuckUnexpected()
+    {
+        var t = Current.Kind == TokenKind.End && _i > 0 ? Previous : Current;
+        return Err.Make("42601", $"Parser Error: syntax error at or near \"{_sql[t.Start..t.End]}\"", t.Start);
+    }
+}

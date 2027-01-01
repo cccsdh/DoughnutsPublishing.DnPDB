@@ -149,7 +149,7 @@ internal readonly struct SqlValue
                 case Kind.Decimal:
                     if (a._extra == b._extra && a._ref == null && b._ref == null) return a._bits.CompareTo(b._bits);
                     return a.AsDecimal.CompareTo(b.AsDecimal);
-                case Kind.Double: return a.AsDouble.CompareTo(b.AsDouble);
+                case Kind.Double: return CompareDoubles(a.AsDouble, b.AsDouble);
                 case Kind.Binary: return a.AsBytes.AsSpan().SequenceCompareTo(b.AsBytes);
                 case Kind.Uuid: return (a._extra | b._extra) == 0 ? a.AsGuid.CompareTo(b.AsGuid) : new System.Data.SqlTypes.SqlGuid(a.AsGuid).CompareTo(new System.Data.SqlTypes.SqlGuid(b.AsGuid));
                 case Kind.Interval: return a.Length.CompareTo(b.Length);
@@ -157,9 +157,17 @@ internal readonly struct SqlValue
                 default: return a._bits.CompareTo(b._bits);
             }
         }
-        if (a.Kind == Kind.Double || b.Kind == Kind.Double) return a.AsDouble.CompareTo(b.AsDouble);
+        if (a.Kind == Kind.Double || b.Kind == Kind.Double) return CompareDoubles(a.AsDouble, b.AsDouble);
         return a.AsDecimal.CompareTo(b.AsDecimal);
     }
+
+    private static int CompareDoubles(double a, double b) => a < b ? -1 : a > b ? 1 : a == b ? 0 : IsGreatest(a) ? double.IsNaN(b) ? 0 : 1 : IsGreatest(b) ? double.IsNaN(a) ? 0 : -1 : a.CompareTo(b);
+
+    // A NaN with this mark is more than all numbers, as in DuckDB
+    private const long Top = 1L << 50;
+    private static bool IsGreatest(double d) => double.IsNaN(d) && (BitConverter.DoubleToInt64Bits(d) & Top) != 0;
+    /// <summary>A number whose NaN is more than all numbers.</summary>
+    public static SqlValue DblHigh(double d) => Dbl(double.IsNaN(d) ? BitConverter.Int64BitsToDouble(BitConverter.DoubleToInt64Bits(d) | Top) : d);
 
     private static int CompareArrays(SqlValue[] a, SqlValue[] b)
     {

@@ -690,12 +690,12 @@ internal sealed record Limit(X? Offset, X? Fetch, bool Percent, bool Ties)
     {
         if (x == null) return normal;
         var v = x.Eval(c);
-        if (v.IsNull && c.Session.Dialect.Postgres) return normal;
+        if (v.IsNull && (c.Session.Dialect.Postgres || c.Session.Dialect.Duck)) return normal;
         if (v.IsNull) throw Err.Make("22004", $"The number of rows for {what} cannot be NULL.");
         // LIMIT 18446744073709551615 is how MySQL says that there is no limit
         if (v.Kind == Kind.Decimal && c.Session.Dialect.MySql && v.AsDecimal > long.MaxValue) return long.MaxValue;
         var n = Convert.Cast(v, SqlType.BigInt).Bits;
-        return n >= 0 ? n : throw Err.Make(state, $"The number of rows for {what} cannot be negative.");
+        return n >= 0 ? n : throw Err.Make(state, c.Session.Dialect.Duck ? "Binder Error: LIMIT/OFFSET cannot be negative" : $"The number of rows for {what} cannot be negative.");
     }
 
     public long OfPercent(Ctx c, int rows)

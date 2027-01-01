@@ -74,6 +74,9 @@ internal sealed partial class Parser
 
     // ---- Tokens
 
+    /// <summary>Whether expressions are read as PostgreSQL does, which DuckDB took over.</summary>
+    private bool LikePg => _dialect.Postgres || _dialect.Duck;
+
     private Token Current => _tokens[_i];
     private Token Previous => _tokens[_i - 1];
     private Token Peek(int n = 1) => _tokens[Math.Min(_i + n, _tokens.Count - 1)];
@@ -108,6 +111,7 @@ internal sealed partial class Parser
 
     private DnpDbException Unexpected(string? wanted = null)
     {
+        if (_dialect.Duck) return DuckUnexpected();
         var t = Current;
         var shown = t.Kind == TokenKind.End ? "the end" : $"'{_sql[t.Start..t.End]}'";
         var hint = t.Kind != TokenKind.Word ? null : t.Text switch
@@ -128,7 +132,7 @@ internal sealed partial class Parser
         if (_strict) throw Err.Make("0A000", $"{what} is not ISO SQL, and Strict=true allows nothing else.", position);
     }
 
-    private bool IsReserved(string word) => (_ps is { InSql: false } ? PlSqlReserved : _dialect.TSql ? TSqlReserved : _dialect.Postgres ? PostgresReserved : _dialect.MySql ? MySqlReserved : _dialect.Oracle ? OracleReserved : Reserved).Contains(word);
+    private bool IsReserved(string word) => (_ps is { InSql: false } ? PlSqlReserved : _dialect.TSql ? TSqlReserved : _dialect.Postgres ? PostgresReserved : _dialect.MySql ? MySqlReserved : _dialect.Oracle ? OracleReserved : _dialect.Duck ? DuckReserved : Reserved).Contains(word);
     private bool IsName => Current.Kind == TokenKind.Quoted || Current.Kind == TokenKind.Word && !IsReserved(Current.Text) && !(_dialect.Db2Syntax && StartsDb2Clause) && !(_variables != null && Current.Text == "LOOP");
     /// <summary>Whether an alias without AS follows.</summary>
     private bool IsAlias => IsName && !(_dialect.TSql && StartsTSqlClause) && !(_dialect.Oracle && StartsOracleClause);
@@ -195,6 +199,7 @@ internal sealed partial class Parser
         if (_dialect.Postgres) return PostgresType();
         if (_dialect.MySql) return MySqlType();
         if (_dialect.Oracle) return OracleType();
+        if (_dialect.Duck) return DuckType();
         if (Current.Kind != TokenKind.Word) throw Unexpected("a type");
         var word = _tokens[_i++].Text;
         if (_dialect.Db2Syntax && Db2Type(word, position) is { } special) return special;
@@ -361,7 +366,7 @@ internal sealed partial class Parser
                 var name = Name();
                 var columns = IsSymbol("(") ? NameList() : null;
                 Expect("AS");
-                if (_dialect.Postgres && (Try("MATERIALIZED") || Try("NOT", "MATERIALIZED"))) { }
+                if (LikePg && (Try("MATERIALIZED") || Try("NOT", "MATERIALIZED"))) { }
                 ExpectSymbol("(");
                 if (_dialect.Postgres && StartsChange)
                 {
@@ -376,7 +381,7 @@ internal sealed partial class Parser
             });
         }
         // The rest is not a query, but a change that uses it
-        if ((_dialect.TSql || _dialect.Postgres || _dialect.MySql) && with != null && !StartsQuery() && !IsSymbol("(")) return new Query(new ValuesBody([])) { With = with };
+        if ((_dialect.TSql || LikePg || _dialect.MySql) && with != null && !StartsQuery() && !IsSymbol("(")) return new Query(new ValuesBody([])) { With = with };
         var body = ParseSetOperation();
         var order = Try("ORDER", "BY") ? ParseSortList() : null;
         Expr? offset = null, fetch = null;
@@ -390,7 +395,7 @@ internal sealed partial class Parser
             Db2QueryEnd();
             return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch };
         }
-        if (_dialect.Postgres)
+        if (LikePg)
         {
             (offset, fetch, ties) = PgQueryEnd();
             if (ties && order == null) throw Err.Syntax("WITH TIES needs ORDER BY.", Previous.Start);
@@ -498,13 +503,14 @@ internal sealed partial class Parser
         if (!distinct) Try("ALL");
         if (_dialect.TSql) top = ParseTop();
         List<Expr>? distinctOn = null;
-        if (distinct && _dialect.Postgres && Try("ON"))
+        if (distinct && LikePg && Try("ON"))
         {
             ExpectSymbol("(");
             distinctOn = Separated(ParseExpr);
             ExpectSymbol(")");
             distinct = false;
         }
+        if (_dialect.Duck && (Is("FROM") || Current.Kind == TokenKind.End || IsSymbol(")") || IsSymbol(";"))) throw Err.Syntax("Parser Error: SELECT clause without selection list", Current.Start);
         // PostgreSQL allows no columns at all, which EXISTS (SELECT FROM t) uses
         var items = _dialect.Postgres && Is("FROM") ? [new SelectItem(new LiteralExpr(SqlValue.Null, SqlType.Null), null, false, null, Current.Start)] : Separated(ParseSelectItem);
         ObjectName? into = null;
@@ -591,7 +597,7 @@ internal sealed partial class Parser
         var first = _i;
         var e = ParseExpr();
         if (_dialect.MySql) return MySelectItem(e, position);
-        if (_dialect.TSql && (Current.Kind == TokenKind.String || Is("AS") && Peek().Kind == TokenKind.String)) { Try("AS"); alias = _tokens[_i++].Text; }
+        if ((_dialect.TSql || _dialect.Duck) && (Current.Kind == TokenKind.String || Is("AS") && Peek().Kind == TokenKind.String)) { Try("AS"); alias = _tokens[_i++].Text; }
         else if (Try("AS")) alias = Current.Kind == TokenKind.Word ? NameOf(_tokens[_i++]) : Name("a column name");
         else if (IsAlias) alias = Name();
         else if (_dialect.Oracle && e is not ColumnExpr) return new SelectItem(e, Unnamed(first), false, null, position) { Unnamed = true };
@@ -786,14 +792,14 @@ internal sealed partial class Parser
     {
         var e = ParseExpr();
         var descending = Try("DESC");
-        if (!descending) Try("ASC");
+        var bare = !descending && !Try("ASC");
         bool? nullsFirst = null;
         if (Try("NULLS"))
         {
             nullsFirst = Try("FIRST");
             if (nullsFirst == false) Expect("LAST");
         }
-        return new SortItem(e, descending, nullsFirst);
+        return new SortItem(e, descending, nullsFirst) { Bare = bare };
     });
 
     private WindowSpec ParseWindow()

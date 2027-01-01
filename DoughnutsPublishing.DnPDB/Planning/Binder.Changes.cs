@@ -15,6 +15,7 @@ internal sealed partial class Binder
     {
         var i = t.Find(name);
         if (i >= 0) return i;
+        if (t.Dialect.Duck) throw Err.Make("42703", $"Binder Error: Table \"{t.Name}\" does not have a column with name \"{name}\"", position);
         var similar = Array.Find(t.Columns, c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
         throw Err.Make("42703", $"Table {t.Name} has no column {name}.{(similar == null ? "" : $" There is one named \"{similar.Name}\"; quote the name to keep its case.")}", position);
     }
@@ -30,6 +31,7 @@ internal sealed partial class Binder
     private X Assignable(X x, ColumnDef c, int position, TableDef? t = null)
     {
         if (_dialect.Oracle) return IntoOra(x, c, t);
+        if (_dialect.Duck) return ToDuck(x, c.Type);
         if (c.Type.Variant == Variant.RowVersion && x.Type.Code != SqlTypeCode.Null) throw Err.Make("428C9", $"Column {c.Name} is a ROWVERSION, which fills itself.", position);
         if (_dialect.Postgres) return AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"Column {c.Name} is {PostgreSqlText.NameOf(c.Type)}, but the value is {PostgreSqlText.NameOf(x.Type)}. Add a cast.", position);
         x = Assigned(x, c.Type);
@@ -118,6 +120,7 @@ internal sealed partial class Binder
         {
             // Without names, the columns that are left get their defaults
             if (_dialect.Postgres && s.Columns == null && n < columns.Length) columns = columns[..n];
+            if (_dialect.Duck && n != columns.Length) throw Err.Make("42601", s.Columns == null ? $"Binder Error: table \"{t.Name}\" has {columns.Length} columns but {n} values were supplied" : $"Binder Error: Column name/value mismatch for insert on \"{t.Name}\": expected {columns.Length} columns but {n} values were supplied", s.Pos);
             if (n != columns.Length) throw _dialect.MySql ? Miscounted(columns.Length, n, s.Pos) : _dialect.Oracle ? Err.Make("42601", $"INSERT has {columns.Length} column(s) and {n} value(s).", s.Pos).As(n < columns.Length ? 947 : 913) : Err.Make("42601", $"INSERT has {columns.Length} column(s) and {n} value(s).", s.Pos);
             if (Array.IndexOf(columns, -1) is >= 0 and var computed) throw Err.Make("0A000", $"Column {written!.Cols[computed].Name} of the view {view!.Name} is computed, and cannot be set.", s.Pos);
         }
