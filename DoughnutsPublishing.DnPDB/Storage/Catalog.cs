@@ -17,6 +17,8 @@ internal sealed record ColumnDef(string Name, SqlType Type)
     /// <summary>Whether SHOW says that a generated value is stored. In Oracle, whether NULL gives the default, too.</summary>
     public bool Stored { get; init; }
     public string? Comment { get; init; }
+    /// <summary>In DuckDB, such as NOCASE.</summary>
+    public string? Collation { get; init; }
     /// <summary>In Oracle, whether only statements that name it see it.</summary>
     public bool Invisible { get; init; }
 }
@@ -85,10 +87,17 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
     public StringComparer Names => Dialect.Names;
     // How the strings of each column compare, where the columns differ
     private short[]? _marks;
+    private bool? _collated;
     /// <summary>Marks the strings of a row so that they compare as the dialect and the columns want.</summary>
     public SqlValue[] Own(SqlValue[] row)
     {
-        if (!Dialect.MySql) return Dialect.Own(row);
+        if (!Dialect.MySql)
+        {
+            row = Dialect.Own(row);
+            if (Dialect.Duck && (_collated ??= Array.Exists(Columns, c => c.Collation != null)) == true)
+                for (var i = 0; i < Columns.Length; i++) if (Columns[i].Collation?.Contains("NOCASE", StringComparison.OrdinalIgnoreCase) == true) row[i] = row[i].Marked(SqlValue.NoCase);
+            return row;
+        }
         var marks = _marks ??= Array.ConvertAll(Columns, c => MySqlText.MarkOf(c.Type));
         for (var i = 0; i < marks.Length; i++) row[i] = row[i].Marked(marks[i]);
         return row;
@@ -197,6 +206,22 @@ internal sealed record RoutineDef(string Schema, string Name, string Sql)
     public Routine In(Root root) => _known is { } r && r.IsOf(root) ? r : _known = new Routine(this, root);
 
     private RoutineDef(RoutineDef other) => (Schema, Name, Sql, Path) = (other.Schema, other.Name, other.Sql, other.Path);
+}
+
+/// <summary>
+/// What DuckDB knows besides tables, views and sequences: types (Y) and macros (M, and F for those with rows), with their text. For everything else,
+/// by the kinds T, V, I, S, N and G, there is one of these too, with its comment, the number of its creation, and for a table the types it uses.
+/// </summary>
+internal sealed record DuckDef(string Schema, char Kind, string Name, string Sql, string? Comment, long Made)
+{
+    public static string Key(char kind, string name) => $"\0{kind}:{name}";
+
+    private SqlType? _type;
+    public SqlType Type => _type ??= Parser.ParseType(Sql, Dialect.DuckDbServer);
+    private DuckMacro[]? _forms;
+    public DuckMacro[] Forms => _forms ??= Parser.ParseMacros(Sql, Dialect.DuckDbServer).Forms;
+
+    private DuckDef(DuckDef other) => (Schema, Kind, Name, Sql, Comment, Made) = (other.Schema, other.Kind, other.Name, other.Sql, other.Comment, other.Made);
 }
 
 /// <summary>All functions and procedures with one name.</summary>
@@ -347,6 +372,17 @@ internal sealed class Catalog
     private bool? _hasRoutines;
     public bool HasRoutines => _hasRoutines ??= _objects.Values.Any(o => o is RoutineSet);
     public IEnumerable<RoutineDef> AllRoutines => _objects.Values.OfType<RoutineSet>().OrderBy(r => (r.Schema, r.Name)).SelectMany(r => r.All);
+
+    /// <summary>In DuckDB, a sequence can have the name of a table.</summary>
+    public string SequenceName(string name) => Dialect.Duck ? "\0q:" + name : name;
+    public DuckDef? Duck(char kind, string schema, string name) => Find(schema, DuckDef.Key(kind, name)) as DuckDef;
+    public IEnumerable<DuckDef> Ducks(char kind) => _objects.Values.OfType<DuckDef>().Where(d => d.Kind == kind).OrderBy(d => d.Made);
+    private long? _lastMade;
+    public long LastMade => _lastMade ??= _objects.Values.OfType<DuckDef>().Select(d => d.Made).DefaultIfEmpty().Max();
+    private bool? _hasMacros;
+    public bool HasMacros => _hasMacros ??= _objects.Values.Any(o => o is DuckDef { Kind: 'M' });
+    private bool? _hasTriggers;
+    public bool HasDuckTriggers => _hasTriggers ??= _objects.Values.Any(o => o is TableDef { Triggers.Length: > 0 });
 
     public ProgramDef? Program(string schema, string name, char kind) => Find(schema, ProgramDef.Key(kind, name)) as ProgramDef;
     public IEnumerable<ProgramDef> Programs => _objects.Values.OfType<ProgramDef>().OrderBy(p => (p.Schema, p.Kind, p.Name));

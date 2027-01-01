@@ -15,6 +15,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
         if (IsPg && RunPg(s) is { } done) return (_root, done);
         if (Catalog.Dialect.MySql && RunMy(s) is { } own) return (_root, own);
         if (Catalog.Dialect.Oracle && RunOra(s) is { } theirs) return (_root, theirs);
+        if (Catalog.Dialect.Duck && RunDuck(s) is { } duck) return (_root, duck);
         switch (s)
         {
             case CreateSchemaStatement x:
@@ -125,7 +126,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
     private void CheckViews(bool cascade)
     {
         // Here a view may refer to what is not there, and a temporary table is in no view
-        if (Catalog.Dialect.TSql || Catalog.Dialect.MySql || Catalog.Dialect.Oracle || IsPg && temporary != null) return;
+        if (Catalog.Dialect.TSql || Catalog.Dialect.MySql || Catalog.Dialect.Oracle || Catalog.Dialect.Duck || IsPg && temporary != null) return;
         var broken = true;
         while (broken)
         {

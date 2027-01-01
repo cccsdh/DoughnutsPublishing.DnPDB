@@ -54,6 +54,69 @@ public class DuckDbTests
         for (var i = 0; i < 2; i++) using (var db = Open($"File={File_};Close Delay=0")) Works(db);
     }
 
+    private const string Schema = """
+        CREATE TYPE mood AS ENUM ('sad', 'ok');
+        CREATE SCHEMA app;
+        CREATE SEQUENCE ids START 10;
+        CREATE TABLE app.person (id INTEGER DEFAULT nextval('ids') PRIMARY KEY, name VARCHAR COLLATE NOCASE NOT NULL, twice AS (id * 2), feels mood DEFAULT 'ok', CHECK (id > 0));
+        CREATE TABLE app.pet (id INTEGER, owner INTEGER REFERENCES app.person(id));
+        CREATE TABLE seen (name VARCHAR);
+        CREATE UNIQUE INDEX pet_id ON app.pet (id);
+        CREATE VIEW app.names AS SELECT name FROM app.person;
+        CREATE MACRO plus(a, b := 1) AS a + b;
+        CREATE MACRO top_people(n) AS TABLE SELECT * FROM app.person ORDER BY id LIMIT n;
+        CREATE TRIGGER note AFTER INSERT ON app.person REFERENCING NEW TABLE AS n FOR EACH STATEMENT INSERT INTO seen SELECT name FROM n;
+        COMMENT ON TABLE app.person IS 'who';
+        COMMENT ON COLUMN app.person.name IS 'what we call them';
+        COMMENT ON COLUMN app.names.name IS 'of the view';
+        CREATE TEMP TABLE mine (a INTEGER);
+        CREATE TEMP MACRO only_here() AS 1;
+        INSERT INTO app.person (name) VALUES ('Ann');
+        """;
+
+    private const string Shown = "SELECT string_agg(sql, ' ' ORDER BY sql) FROM (SELECT sql FROM duckdb_tables() UNION ALL SELECT sql FROM duckdb_indexes() UNION ALL SELECT sql FROM duckdb_views() WHERE NOT internal UNION ALL SELECT sql FROM duckdb_triggers())";
+
+    [TestMethod]
+    public void Definitions_SurviveReopening()
+    {
+        string before;
+        using (var db = Open($"File={File_};Close Delay=0;Dialect=DUCKDB"))
+        {
+            db.Execute(Schema);
+            Assert.AreEqual("1", Run(db, "SELECT only_here()"));
+            db.Execute("DROP TABLE mine");
+            before = Run(db, Shown);
+        }
+        // From the log, and then from the file that the first time wrote
+        for (var i = 0; i < 2; i++)
+            using (var db = Open($"File={File_};Close Delay=0"))
+            {
+                Assert.AreEqual(before, Run(db, Shown));
+                Assert.AreEqual("who | what we call them | of the view", Run(db, "SELECT (SELECT comment FROM duckdb_tables() WHERE table_name = 'person'), (SELECT comment FROM duckdb_columns() WHERE table_name = 'person' AND column_name = 'name'), (SELECT comment FROM duckdb_columns() WHERE table_name = 'names')"));
+                db.Execute($"INSERT INTO app.person (name) VALUES ('Bob{i}')");
+                Assert.AreEqual($"{11 + i} | {22 + 2 * i} | ok", Run(db, $"SELECT id, twice, feels FROM app.person WHERE name = 'BOB{i}'"));
+                Assert.AreEqual($"{2 + i} | 6 | 10", Run(db, "SELECT (SELECT count(*) FROM seen), plus(5), (SELECT id FROM top_people(1))"));
+                StringAssert.StartsWith(Assert.ThrowsExactly<DnpDbException>(() => db.Execute("SELECT only_here()")).Message, "Catalog Error");
+                Assert.ThrowsExactly<DnpDbException>(() => db.Execute("SELECT * FROM mine"));
+                Assert.ThrowsExactly<DnpDbException>(() => db.Execute("INSERT INTO app.pet VALUES (1, 99)"));
+                Assert.ThrowsExactly<DnpDbException>(() => db.Execute("DROP TYPE mood"));
+            }
+    }
+
+    [TestMethod]
+    public void TemporaryObjects_BelongToOneConnection()
+    {
+        var name = "duck" + Guid.NewGuid().ToString("N");
+        var text = Memory.Replace(":memory:", name);
+        using var one = Open(text);
+        using var two = Open(text);
+        one.Execute("CREATE TABLE shared (a INTEGER); CREATE TEMP TABLE own (a INTEGER); INSERT INTO own VALUES (1); CREATE TEMP MACRO m() AS 7");
+        Assert.AreEqual("1 | 7", Run(one, "SELECT a, m() FROM own"));
+        Assert.AreEqual("0", Run(two, "SELECT count(*) FROM shared"));
+        StringAssert.StartsWith(Assert.ThrowsExactly<DnpDbException>(() => two.Execute("SELECT * FROM own")).Message, "Catalog Error: Table with name own does not exist!");
+        Assert.ThrowsExactly<DnpDbException>(() => two.Execute("SELECT m()"));
+    }
+
     // ---- Values in .NET
 
     private sealed class Place { public int X { get; set; } public string? Name { get; set; } }

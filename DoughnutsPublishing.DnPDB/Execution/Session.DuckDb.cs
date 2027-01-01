@@ -113,6 +113,7 @@ internal sealed partial class Session
                 var wanted = (value ?? "main").Split(',')[0].Trim().Trim('"');
                 if (wanted.Length == 0) wanted = "main";
                 if (wanted.Split('.') is [_, var last]) wanted = last;
+                if (wanted.ToLowerInvariant() is "temp" or "system") throw Err.Make("3F000", $"Catalog Error: SET {name} cannot be set to internal schema \"{wanted}\"");
                 Schema = Current.Catalog.Schema(wanted) ?? throw Err.Make("3F000", $"Catalog Error: SET {name}: No catalog + schema named \"{value}\" found.");
                 return;
             case "default_null_order" or "null_order" when value != null:
@@ -135,4 +136,5 @@ internal sealed partial class Session
     }
 
     private string _order = "";
+    public string SortingDuck => _order;
 }

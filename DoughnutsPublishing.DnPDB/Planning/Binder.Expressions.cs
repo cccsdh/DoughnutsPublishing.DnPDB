@@ -152,6 +152,7 @@ internal sealed partial class Binder
             case LiteralExpr l when _dialect.Duck: return LiteralDuck(l);
             case LiteralExpr l: return new XConst(l.Value, l.Type);
             case BoundExpr b: return _dialect.Duck ? StandingDuck(b, scope) : b.X;
+            case ParameterExpr p: return ParameterDuck(p, scope);
             case AssignExpr a:
             {
                 var x = Bind(a.E, scope);

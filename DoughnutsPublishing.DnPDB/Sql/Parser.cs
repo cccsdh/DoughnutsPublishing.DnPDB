@@ -742,6 +742,13 @@ internal sealed partial class Parser
         var lateral = apply || Try("LATERAL") || _dialect.Db2Syntax && IsSymbolAt(1, "(") && Try("TABLE");
         if (IsSymbol("("))
         {
+            if (_dialect.Duck && StartsShow(1))
+            {
+                _i++;
+                var shown = DuckShown();
+                ExpectSymbol(")");
+                return shown with { Alias = Correlation().Item1 };
+            }
             if (StartsQuery(1) || lateral)
             {
                 _i++;

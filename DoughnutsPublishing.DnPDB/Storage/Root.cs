@@ -232,7 +232,7 @@ internal sealed class TableData
         var values = string.Join(", ", index.Columns.Select(c => row[c].ToString() is { Length: > 60 } s ? s[..60] + "..." : row[c].ToString()));
         if (Def.Dialect.Duck)
         {
-            var texts = index.Columns.Select(c => $"{Def.Columns[c].Name}: {DuckDbText.Write(row[c], Def.Columns[c].Type, null)}");
+            var texts = index.Columns.Select(c => $"{(Def.Columns[c] is { Hidden: true, Generated: { } sql } ? DuckDbWriter.Write(Parser.ParseExpression(sql, Def.Dialect)) : Def.Columns[c].Name)}: {DuckDbText.Write(row[c], Def.Columns[c].Type, null)}");
             return Err.Make("23505", $"Constraint Error: Duplicate key \"{string.Join(", ", texts)}\" violates {(index.Primary ? "primary key" : "unique")} constraint.").For(Def, index.Name);
         }
         var what = index.Primary ? "primary key" : index.Constraint ? "unique constraint" : "unique index";

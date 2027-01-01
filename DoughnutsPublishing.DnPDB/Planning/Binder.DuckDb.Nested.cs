@@ -136,6 +136,8 @@ internal sealed partial class Binder
             return FunctionOf(f with { Name = f.Called.Name.ToUpperInvariant(), Called = new ObjectName(null, f.Called.Name), Args = [value, .. f.Args], Names = f.Names == null ? null : [null, .. f.Names] }, scope);
         }
         if (f.Over != null) return null;
+        if (MacroDuck(f, scope) is { } macro) return macro;
+        if (f.Name is "NEXTVAL" or "CURRVAL" or "SETVAL") return SequenceDuck(f, scope);
         if (DuckEach.TryGetValue(f.Name, out var each)) return EachDuck(f, each.Use, each.Name, scope);
         switch (f.Name)
         {
@@ -321,6 +323,7 @@ internal sealed partial class Binder
     {
         var scope = new Scope(outer, ctes) { Sources = [.. before.SelectMany(b => b.Sources)], Merged = [.. before.SelectMany(b => b.Merged)], Place = "FROM" };
         if (f.Call is not FunctionExpr call) throw Err.Syntax("syntax error", f.Pos);
+        if (CatalogDuck(f, call, outer, ctes, before) is { } catalog) return catalog;
         Col[] cols;
         X[] args;
         RowsOf rows;

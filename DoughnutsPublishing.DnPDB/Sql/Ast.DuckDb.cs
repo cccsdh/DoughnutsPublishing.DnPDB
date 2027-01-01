@@ -36,3 +36,38 @@ internal sealed record PivotKey(List<Expr> Keys, List<(List<Expr> Values, string
     public bool Tuple { get; init; }
 }
 internal sealed record DuckUnpivot(TableRef Source, bool Nulls, List<(List<Expr> Items, string? Alias)> On, string Name, List<string> Values, string? Alias, List<string>? Columns) : TableRef;
+
+// ---- Definitions
+
+/// <summary>NOT NULL, in its place among the constraints of a column.</summary>
+internal sealed record NotNullSpec : ConstraintSpec;
+
+/// <summary>A type ('Y') or macro ('M' gives a value, 'F' rows) of DuckDB. A macro is kept as its text from the first parenthesis on.</summary>
+internal sealed record CreateDuckStatement(char Kind, ObjectName Name, string Sql) : Statement
+{
+    public bool Replace { get; init; }
+    public bool IfNotExists { get; init; }
+    public bool OwnSession { get; init; }
+    public SqlType? Type { get; init; }
+    /// <summary>The query whose rows are the values of an ENUM.</summary>
+    public Query? Labels { get; init; }
+}
+
+/// <summary>A trigger of DuckDB: one change, which sees the rows that fired it.</summary>
+internal sealed record CreateDuckTriggerStatement(string Name, ObjectName Table, TriggerDef Def) : Statement
+{
+    public bool Replace { get; init; }
+    public bool IfNotExists { get; init; }
+}
+
+/// <summary>COMMENT ON in DuckDB. Without a text, the comment goes away.</summary>
+internal sealed record CommentDuckStatement(string Kind, ObjectName Name, string? Column, string? Comment) : Statement;
+
+/// <summary>One of the forms of a macro: its parameters, and the text of an expression or query.</summary>
+internal sealed record DuckMacro(List<(string Name, SqlType? Type, string? Default)> Params, string Body);
+
+/// <summary>The parameter of a macro, while the macro is being defined.</summary>
+internal sealed record ParameterExpr(string Name) : Expr;
+
+/// <summary>DESCRIBE, SHOW and SUMMARIZE, as statements and in FROM.</summary>
+internal sealed record DuckShow(string Kind, string? Name, Query? Query, string? Alias) : TableRef;

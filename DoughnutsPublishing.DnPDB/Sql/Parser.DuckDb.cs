@@ -37,7 +37,9 @@ internal sealed partial class Parser
         {
             var schema = NameOf(Current);
             _i += 3;
-            type = SqlType.Null with { Wanted = new WantedType(new ObjectName(schema, NameOf(Previous)), null, position) };
+            var wanted = new ObjectName(schema, NameOf(Previous));
+            if (TrySymbol(".")) wanted = new ObjectName(wanted.Name, Name("a type")) { Database = schema };
+            type = SqlType.Null with { Wanted = new WantedType(wanted, null, position) };
         }
         else
         {
@@ -93,7 +95,7 @@ internal sealed partial class Parser
                 if (!Try("VARYING") && Try("LARGE")) Expect("OBJECT");
                 // The length is read, and means nothing
                 Skip();
-                if (Try("COLLATE")) QualifiedName("a collation");
+                if (Try("COLLATE")) _collation = DuckCollationName();
                 return SqlType.VarChar;
             case "BLOB" or "BYTEA" or "VARBINARY" or "BINARY":
                 if (!Try("VARYING") && Try("LARGE")) Expect("OBJECT");
@@ -253,7 +255,16 @@ internal sealed partial class Parser
                 _i++;
                 var names = Separated(() => Name("the name of a parameter"));
                 ExpectSymbol(":");
-                return new LambdaExpr(names, ParseExpr()) { Pos = t.Start };
+                // Its own parameters come before those of a macro
+                var given = _given;
+                if (given != null && names.Exists(given.ContainsKey))
+                {
+                    _given = new(given, given.Comparer);
+                    foreach (var n in names) _given.Remove(n);
+                }
+                var body = ParseExpr();
+                _given = given;
+                return new LambdaExpr(names, body) { Pos = t.Start };
             }
             case "INTERVAL" when Peek().Kind is TokenKind.Number or TokenKind.Parameter || IsSymbolAt(1, "("):
             {
@@ -367,6 +378,7 @@ internal sealed partial class Parser
             var q = ParseQueryExpression();
             return q.Body is ValuesBody { Rows.Count: 0 } ? StartsChange ? DuckChange(q.With) : throw DuckUnexpected() : OfQuery(q);
         }
+        if (DuckDefinition() is { } definition) return definition;
         switch (t.Text)
         {
             case "BEGIN" or "START":
@@ -433,6 +445,13 @@ internal sealed partial class Parser
             case "ENABLE_CHECKPOINT_ON_SHUTDOWN" or "DISABLE_CHECKPOINT_ON_SHUTDOWN" or "ENABLE_PROGRESS_BAR" or "DISABLE_PROGRESS_BAR" or "ENABLE_PROFILING" or "DISABLE_PROFILING" or "ENABLE_VERIFICATION" or "DISABLE_VERIFICATION" or "ENABLE_OBJECT_CACHE" or "FORCE_CHECKPOINT"
                 or "ENABLE_OPTIMIZER" or "DISABLE_OPTIMIZER" or "ENABLE_PRINT_PROGRESS_BAR" or "DISABLE_PRINT_PROGRESS_BAR":
                 return new NoStatement();
+        }
+        if (DuckDbCatalog.Pragma(call.ToLowerInvariant()) != null)
+        {
+            var given = new List<Expr>();
+            if (TrySymbol("(")) { if (!IsSymbol(")")) given = Separated(ParseExpr); ExpectSymbol(")"); }
+            var f = new FunctionExpr("PRAGMA_" + call, given) { Pos = position, Called = new ObjectName(null, "pragma_" + call.ToLowerInvariant()) };
+            return OfQuery(new Query(new SelectBody { Items = [new SelectItem(null, null, true, null, position)], From = [new FunctionTable(f.Called.Name, [], null, null, null) { Call = f, Pos = position }] }));
         }
         throw Err.Make("42704", $"Catalog Error: Pragma Function with name {name.ToLowerInvariant()} does not exist!", position);
 

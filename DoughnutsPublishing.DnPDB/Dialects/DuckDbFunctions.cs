@@ -36,6 +36,9 @@ internal static partial class DuckDbFunctions
         Jsons();
     }
 
+    public static IEnumerable<(string Name, string Type)> Listed => All.Keys.Select(n => (n.ToLowerInvariant(), "scalar")).Concat(Binder.AggregatesOfDuck.Select(n => (n.ToLowerInvariant(), "aggregate")))
+        .Concat(new[] { "range", "generate_series", "unnest", "repeat", "repeat_row", "json_each", "json_tree" }.Select(n => (n, "table"))).OrderBy(f => f.Item1, StringComparer.Ordinal);
+
     public static bool Has(string name) => All.ContainsKey(name);
 
     // name/other name(type, type|optional, ...variadic) result

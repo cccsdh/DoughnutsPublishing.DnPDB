@@ -21,6 +21,7 @@ internal sealed class TableRules
         _defaults = Array.ConvertAll(t.Columns, c => c.Default == null ? null : Valued(Normal(Parser.ParseExpression(c.Default, dialect)), c, "default"));
         b.Refused = 3763;
         _generated = [.. t.Columns.Select((c, i) => (c, i)).Where(p => p.c.Generated != null).Select(p => (p.i, Valued(b.Bind(Parser.ParseExpression(p.c.Generated!, dialect), row), p.c, "expression")))];
+        if (dialect.Duck && _generated.Length > 1) _generated = InOrder(t, _generated);
         b.Refused = 3814;
         _checks = Array.ConvertAll(Array.FindAll(t.Checks, k => !k.Disabled), k =>
         {
@@ -51,6 +52,20 @@ internal sealed class TableRules
             return Plain(x);
         }
         static X Plain(X x) => x.HasSubquery ? throw Err.Unsupported("A subquery in a definition") : x;
+    }
+
+    // In DuckDB, a generated column can use others, which come first then
+    private static (int Column, X Value)[] InOrder(TableDef t, (int Column, X Value)[] all)
+    {
+        var (waiting, ordered) = (all.ToList(), new List<(int, X)>());
+        var words = all.ToDictionary(g => g.Column, g => Lexer.Read(t.Columns[g.Column].Generated!, t.Dialect));
+        while (waiting.Count > 0)
+        {
+            var ready = Math.Max(0, waiting.FindIndex(g => !waiting.Exists(o => o.Column != g.Column && words[g.Column].Exists(k => k.Kind is TokenKind.Word or TokenKind.Quoted && t.Names.Equals(k.Text, t.Columns[o.Column].Name)))));
+            ordered.Add(waiting[ready]);
+            waiting.RemoveAt(ready);
+        }
+        return [.. ordered];
     }
 
     private static Scope RowOf(TableDef t, int slot) =>
@@ -311,9 +326,14 @@ internal sealed class Writer(Ctx c)
 
     private void RefuseLost(TableDef parent, TableDef child, ForeignDef f, List<SqlValue[]> lost)
     {
+        if (lost.Count > 0 && Children(child, f, lost) is { Count: > 0 } still && parent.Dialect.Duck)
+            throw Err.Make("23503", $"Constraint Error: Violates foreign key constraint because key \"{KeyDuck(parent, f.TargetColumns, Pick(still[0], f.Columns))}\" is still referenced by a foreign key in a different table. If this is an unexpected constraint violation, please refer to our foreign key limitations in the documentation").For(child, f.Name);
         if (lost.Count > 0 && Children(child, f, lost) is { Count: > 0 } left)
             throw Err.Make("23503", $"Rows of table \"{child.Name}\" still refer to ({string.Join(", ", Pick(left[0], f.Columns))}) in table \"{parent.Name}\" (foreign key \"{f.Name}\").").For(child, f.Name);
     }
+
+    // x: 1, y: 2
+    private static string KeyDuck(TableDef t, int[] columns, SqlValue[] key) => string.Join(", ", columns.Select((i, k) => $"{t.Columns[i].Name}: {DuckDbText.Write(key[k], t.Columns[i].Type, null)}"));
 
     private List<SqlValue[]> Children(TableDef child, ForeignDef f, ICollection<SqlValue[]> keys)
     {
@@ -373,6 +393,8 @@ internal sealed class Writer(Ctx c)
         {
             var key = Pick(row, f.Columns);
             if (Array.Exists(key, v => v.IsNull) || last != null && RowComparer.Whole.Equals(last, key)) continue;
+            if (!HasKey(parent, f, key) && t.Dialect.Duck)
+                throw Err.Make("23503", $"Constraint Error: Violates foreign key constraint because key \"{KeyDuck(parent, f.TargetColumns, key)}\" does not exist in the referenced table").For(t, f.Name);
             if (!HasKey(parent, f, key))
                 throw Err.Make("23503", $"Table \"{parent.Name}\" has no row ({string.Join(", ", key)}) that \"{t.Name}\" refers to (foreign key \"{f.Name}\").").For(t, f.Name);
             last = key;

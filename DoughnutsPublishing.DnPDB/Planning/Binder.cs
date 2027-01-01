@@ -130,6 +130,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     public bool UsesTemporary { get; private set; }
 
     public T? Find<T>(ObjectName name) where T : class =>
+        _dialect.Duck ? FindDuck(name) as T :
         name.Database != null && !Same(name.Database, root.Catalog.Called) ? null :
         _dialect.Oracle ? FindOra(name) as T : _dialect.Postgres ? FindPg(name) as T : _dialect.MySql && root.Temporary != null && (name.Schema == null || root.Catalog.SameSchema(name.Schema, _dialect.DefaultSchema)) && Temporary(name.Name) is T own ? own : _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
         (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? (_dialect.MySql || _dialect.Oracle ? null : root.Catalog.Find(_dialect.DefaultSchema, name.Name))) as T;
@@ -143,6 +144,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
 
     public static DnpDbException NoTable(Catalog catalog, ObjectName name, int position = -1)
     {
+        if (catalog.Dialect.Duck && (name.Database ?? name.Schema)?.ToLowerInvariant() is "temp" or "information_schema" or "pg_catalog" or "system" && catalog.Dialect.Duck) return Err.Make("42P01", $"Catalog Error: Table with name {name.Name} does not exist!", position);
         if (catalog.Dialect.Duck && name.Database != null && !catalog.Dialect.Same(name.Database, catalog.Called)) return Err.Make("42P01", $"Catalog Error: Table with name \"{name.Database}.{name}\" does not exist because schema \"{name.Database}.{name.Schema}\" does not exist.", position);
         if (catalog.Dialect.Duck) return Err.Make("42P01", name.Schema != null && catalog.Schema(name.Schema) == null && !catalog.Dialect.Same(name.Schema, catalog.Called) ? $"Catalog Error: Table with name \"{name}\" does not exist because schema \"{name.Schema}\" does not exist." : $"Catalog Error: Table with name {name.Name} does not exist!", position);
         if (catalog.Dialect.TSql && name.Name is ['@', ..]) return Err.Make("42P02", $"The table variable {name.Name} is not declared.", position).As(1087);
@@ -568,6 +570,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
         switch (t)
         {
             case FunctionTable f: return OfFunction(f, outer, ctes, before);
+            case DuckShow shown: return ShownDuck(shown, outer, ctes, before);
             case ShowTable s:
             {
                 var info = MySqlCatalog.Show(this, root.Catalog, schema, s);
@@ -666,6 +669,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
                 return new From(new LeafRel(slot, null, op), [new Source(alias, null, slot, Rename(w.Cols, n.Columns, alias))], []);
             }
         }
+        if (_dialect.Duck && n.Name.Schema == null && RowsDuck.TryGetValue(n.Name.Name, out var changes)) return new From(new LeafRel(slot, null, new Computed(slot, n.Name.Name, _ => changes.Rows)), [new Source(alias, null, slot, RenameDuck(changes.Cols, n.Columns, alias))], []);
         if (Transition(n) is { } changed) return changed;
         if (Find<TableDef>(n.Name) is { } t)
         {
@@ -684,7 +688,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             var cols = Rename(Rename(b.Cols, v.Columns, v.Name), n.Columns, alias);
             return new From(new LeafRel(b.Slot, null, b.Op), [new Source(alias, n.Alias == null ? v.Schema : null, b.Slot, cols)], []);
         }
-        if (root.Catalog.IsInformation(n.Name.Schema ?? schema) && Information.Find(n.Name.Name, _dialect) is { } view)
+        if (!_dialect.Duck && root.Catalog.IsInformation(n.Name.Schema ?? schema) && Information.Find(n.Name.Name, _dialect) is { } view)
             return new From(new LeafRel(slot, null, new Computed(slot, view.Name, RowsOf(view))), [new Source(alias, n.Alias == null ? Catalog.Information : null, slot, Rename(view.Cols, n.Columns, alias))], []);
         var system = _dialect.Oracle ? Meant(n.Name) : n.Name;
         if (_dialect.Views?.Invoke(system.Schema ?? (_dialect.Postgres ? "pg_catalog" : schema), system.Name) is { } own)

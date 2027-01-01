@@ -22,7 +22,7 @@ internal sealed partial class Binder
 
     private static int[] Targets(TableDef t, List<string>? names, int position)
     {
-        if (names == null) return [.. Enumerable.Range(0, t.Columns.Length).Where(i => !t.Columns[i].Hidden && !t.Columns[i].Invisible)];
+        if (names == null) return [.. Enumerable.Range(0, t.Columns.Length).Where(i => !t.Columns[i].Hidden && !t.Columns[i].Invisible && !(t.Dialect.Duck && t.Columns[i].Generated != null))];
         var columns = names.Select(n => ColumnOf(t, n, position)).ToArray();
         if (columns.Distinct().Count() != columns.Length) throw t.Dialect.Duck ? Err.Make("42701", $"Binder Error: Duplicate column name \"{names.GroupBy(n => n, StringComparer.OrdinalIgnoreCase).First(g => g.Count() > 1).Last()}\" in INSERT", position) : t.Dialect.MySql ? Err.Make("42000", "A column is named twice.", position).As(1110) : Err.Make("42701", "A column is named twice.", position);
         return columns;
@@ -49,9 +49,10 @@ internal sealed partial class Binder
         new($"DEFAULT OF {t.Columns[column].Name}", t.Columns[column].Type, [], (c, _) => TableRules.Default(t.Rules(c.Root).Begin(c), c.Root.Table(t.Id), column), true, true);
 
     /// <summary>Whether values may be given for identity and generated columns.</summary>
-    private void CheckGiven(ColumnDef c, bool isDefault, bool? overridingSystem, int position)
+    private void CheckGiven(ColumnDef c, bool isDefault, bool? overridingSystem, int position, bool updates = false)
     {
-        if (isDefault) return;
+        if (isDefault && !(_dialect.Duck && c.Generated != null)) return;
+        if (c.Generated != null && _dialect.Duck) throw Err.Make("428C9", updates ? $"Binder Error: Cant update column \"{c.Name}\" because it is a generated column!" : "Binder Error: Cannot insert into a generated column", position);
         if (c.Generated != null) throw Err.Make("428C9", $"Column {c.Name} is generated, and only takes DEFAULT.", position) is var no && _dialect.Oracle ? no.As(54013) : no;
         // SET IDENTITY_INSERT is looked at when the statement runs
         if (c.Identity is { Always: true } && overridingSystem == null && !_dialect.TSql) throw Err.Make("428C9", $"Column {c.Name} is GENERATED ALWAYS. Use OVERRIDING SYSTEM VALUE to give a value.", position);
@@ -177,7 +178,7 @@ internal sealed partial class Binder
         {
             if (_dialect.Duck && result.Exists(r => r.Column == column)) throw Err.Make("42701", $"Binder Error: Multiple assignments to same column \"{t.Columns[column].Name}\"", a.Pos);
             if (result.Exists(r => r.Column == column)) throw Err.Make("42701", $"Column {t.Columns[column].Name} is set twice.", a.Pos);
-            CheckGiven(t.Columns[column], x == null, null, a.Pos);
+            CheckGiven(t.Columns[column], x == null, null, a.Pos, true);
             if (_dialect.TSql && t.Columns[column].Identity is { Always: true }) throw Err.Make("428C9", $"Column {t.Columns[column].Name} is an identity column, and cannot be changed.", a.Pos);
             if (x != null) x = Assignable(x, t.Columns[column], a.Pos, t);
             result.Add(new Assign(column, x));

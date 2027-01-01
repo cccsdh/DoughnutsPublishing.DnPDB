@@ -100,6 +100,7 @@ internal sealed class Firing
     // Those of MySQL, which run for each row, as soon as it is their turn
     private readonly TriggerDef[]? _programs;
     private readonly PsFiring? _oracle;
+    private readonly TriggerDef[]? _duck;
     private readonly List<(SqlValue[]? Old, SqlValue[]? New)> _all = [];
 
     /// <summary>Whether a table has triggers that fire.</summary>
@@ -117,6 +118,14 @@ internal sealed class Firing
             return;
         }
         if (t.Dialect.MySql) { _programs = Array.FindAll(t.Triggers, g => g.Events == e); _set = null!; return; }
+        if (t.Dialect.Duck)
+        {
+            _set = null!;
+            var names = set?.Select(i => t.Columns[i].Name).ToHashSet(t.Names);
+            _duck = [.. t.Triggers.Where(g => g.Events == e && (g.Columns.Length == 0 || names == null || Array.Exists(g.Columns, names.Contains))).OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase)];
+            foreach (var g in _duck) if (g.Time == TriggerTime.Before) DuckTriggers.Fire(c, t, g, []);
+            return;
+        }
         _set = t.Fires(c.Root);
         _columns = set?.Select(i => t.Columns[i].Name).ToHashSet();
         w.Waits = true;
@@ -130,6 +139,7 @@ internal sealed class Firing
     private SqlValue[]? Before(SqlValue[]? old, SqlValue[]? made, RowMaker? maker = null)
     {
         if (_oracle != null) { _oracle.Fire(TriggerTime.Before, true, old, made); return made ?? old; }
+        if (_duck != null) return made ?? old;
         if (_programs != null)
         {
             foreach (var g in _programs) if (g.Time == TriggerTime.Before && ProgramRun.Fire(g.Program!, _t, _c, old, made, maker?.Last != null)) maker!.Renumbered(made!);
@@ -155,6 +165,7 @@ internal sealed class Firing
             return;
         }
         _all.Add((old, made));
+        if (_duck != null) return;
         foreach (var g in Of(TriggerTime.After, true))
         {
             if (!_set.Holds(g, _c, old, made)) continue;
@@ -167,6 +178,7 @@ internal sealed class Firing
     public void End()
     {
         if (_programs != null) return;
+        if (_duck != null) { foreach (var g in _duck) if (g.Time == TriggerTime.After) _w.Queue(() => DuckTriggers.Fire(_c, _t, g, _all)); return; }
         if (_oracle != null) { _w.Queue(() => _oracle.Fire(TriggerTime.After, false)); return; }
         foreach (var g in Of(TriggerTime.After, false)) if (_set.Holds(g, _c, null, null)) _w.Queue(() => _set.Call(g, _c, _event, null, null, _all));
     }

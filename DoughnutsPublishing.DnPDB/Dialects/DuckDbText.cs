@@ -481,7 +481,7 @@ internal static partial class DuckDbText
 
     // ---- Errors
 
-    private static readonly string[] Categories = ["Binder", "Catalog", "Parser", "Conversion", "Constraint", "Out of Range", "Invalid Input", "TransactionContext", "Not implemented", "IO", "Dependency", "INTERNAL", "Permission", "Syntax", "Interrupt", "Invalid", "Parameter Not Allowed"];
+    private static readonly string[] Categories = ["Binder", "Catalog", "Sequence", "Parser", "Conversion", "Constraint", "Out of Range", "Invalid Input", "TransactionContext", "Not implemented", "IO", "Dependency", "INTERNAL", "Permission", "Syntax", "Interrupt", "Invalid", "Parameter Not Allowed"];
 
     /// <summary>The error with DuckDB's category in front, which is all that it has in place of a state.</summary>
     public static DnpDbException Translated(DnpDbException ex)

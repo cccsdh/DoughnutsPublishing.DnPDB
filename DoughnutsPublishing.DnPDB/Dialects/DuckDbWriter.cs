@@ -25,6 +25,21 @@ internal static class DuckDbWriter
          "join left like map national natural nchar none notnull nullif numeric out outer overlaps overlay position positional precision real right row semi setof similar smallint struct substring tablesample time timestamp " +
          "treat trim try_cast tuple unpack values varchar verbose xmlattributes xmlconcat xmlelement xmlexists xmlforest xmlnamespaces xmlparse xmlpi xmlroot xmlserialize xmltable").Split(' '));
 
+    // The words above stand in this order
+    public static IEnumerable<(string Name, string Category)> AllKeywords
+    {
+        get
+        {
+            var category = "reserved";
+            foreach (var k in Keywords)
+            {
+                if (k == "anti") category = "column_name";
+                yield return (k, category);
+                if (k == "with") category = "unreserved";
+            }
+        }
+    }
+
     public static bool IsKeyword(string name) => Keywords.Contains(name);
 
     public static string Quoted(string name) => "\"" + name.Replace("\"", "\"\"") + "\"";
@@ -36,7 +51,7 @@ internal static class DuckDbWriter
     public static string Text(string s) => "'" + s.Replace("'", "''") + "'";
 
     /// <summary>A type behind AS in CAST, which has a blank after the comma.</summary>
-    public static string Type(SqlType t) => t.Wanted is { } w ? (w.Name.Schema == null ? "" : Name(w.Name.Schema) + ".") + Name(w.Name.Name) : t.Element is { } e && t.Code == SqlTypeCode.Array && t.Variant == Variant.None ? Type(e) + "[" + (t.Length < 0 ? "" : t.Length) + "]"
+    public static string Type(SqlType t) => t.Wanted is { } w ? (w.Name.Database == null ? "" : Name(w.Name.Database) + ".") + (w.Name.Schema == null ? "" : Name(w.Name.Schema) + ".") + Name(w.Name.Name) : t.Element is { } e && t.Code == SqlTypeCode.Array && t.Variant == Variant.None ? Type(e) + "[" + (t.Length < 0 ? "" : t.Length) + "]"
         : t.Code == SqlTypeCode.Json ? t.Variant == Variant.Dynamic ? "VARIANT" : "\"JSON\"" : t.Code == SqlTypeCode.TimestampTz ? "TIMESTAMPTZ" : DuckDbText.IsDecimal(t) && t.Length >= 0 ? $"DECIMAL({t.Length}, {t.Scale})" : DuckDbText.NameOf(t);
 
     private static string List(IEnumerable<Expr> items) => string.Join(", ", items.Select(Write));

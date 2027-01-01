@@ -168,6 +168,7 @@ internal sealed partial class Binder
             s = s with { Items = s.Items.ConvertAll(i => i.E == null ? i : i with { E = Opened(i.E) }), Qualify = s.Qualify == null ? null : Opened(s.Qualify) };
             order = order.ConvertAll(o => o with { E = Opened(o.E) });
         }
+        s = ExpandedDuck(s, ref order);
         var items = new List<SelectItem>();
         foreach (var item in s.Items)
         {

@@ -376,6 +376,7 @@ internal sealed record SourceExpr(Expr E, string Sql);
 
 internal sealed record ColumnSpec(string Name, SqlType Type)
 {
+    public string? Collation { get; init; }
     public bool NotNull { get; init; }
     public SourceExpr? Default { get; init; }
     public string? DefaultName { get; init; }
@@ -440,6 +441,8 @@ internal sealed record CreateTableStatement(ObjectName Name, List<ColumnSpec> Co
     public string OnCommit { get; init; } = "PRESERVE";
     /// <summary>Whether the definition is for everybody, but the rows for one session.</summary>
     public bool Global { get; init; }
+    /// <summary>OR REPLACE of DuckDB.</summary>
+    public bool Replace { get; init; }
     public TableOptions? Options { get; init; }
     /// <summary>The table whose columns and indexes it gets.</summary>
     public ObjectName? Like { get; init; }
@@ -448,6 +451,7 @@ internal sealed record CreateViewStatement(ObjectName Name, List<string>? Column
 {
     public bool MustExist { get; init; }
     public bool IfNotExists { get; init; }
+    public bool OwnSession { get; init; }
     /// <summary>Whether it may refer to what is not there, and what it says about changes: CHECK or READ, and a name for that.</summary>
     public bool Force { get; init; }
     public string? Check { get; init; }
@@ -476,6 +480,7 @@ internal sealed record CreateSequenceStatement(ObjectName Name, SequenceOptions 
 {
     public (ObjectName Table, string Column)? Owner { get; init; }
     public bool OwnSession { get; init; }
+    public bool Replace { get; init; }
 }
 internal sealed record AlterSequenceStatement(ObjectName Name, SequenceOptions Options, HashSet<string> Given) : Statement
 {
@@ -483,7 +488,7 @@ internal sealed record AlterSequenceStatement(ObjectName Name, SequenceOptions O
     /// <summary>OWNED BY, or null for NONE.</summary>
     public (ObjectName Table, string Column)? Owner { get; init; }
 }
-internal sealed record CreateSchemaStatement(string Name, bool IfNotExists) : Statement;
+internal sealed record CreateSchemaStatement(string Name, bool IfNotExists) : Statement { public string? Database { get; init; } }
 internal sealed record DropStatement(string Kind, ObjectName Name, bool IfExists, bool Cascade) : Statement
 {
     public ObjectName? On { get; init; }

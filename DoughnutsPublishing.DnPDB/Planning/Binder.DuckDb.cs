@@ -70,8 +70,7 @@ internal sealed partial class Binder
         if (t.Element is { } e && t.Code == SqlTypeCode.Array) return KnownDuck(e) is var known && ReferenceEquals(known, e) ? t : SqlType.ArrayOf(known) with { Length = t.Length };
         if (t.Fields is { } fields && DuckDbText.IsNested(t)) return DuckDbText.IsWanted(t) ? DuckDbText.WithFields(t, fields.Select(f => KnownDuck(f.Type))) : t;
         if (t.Wanted is not { } w) return t;
-        foreach (var s in w.Name.Schema != null ? [w.Name.Schema] : PathDuck)
-            if (root.Catalog.FindType(s, w.Name.Name) is EnumDef d) return new SqlType(SqlTypeCode.Enum) { Enum = d };
+        if (NoteDuck('Y', w.Name) is { } known1) return known1.Type;
         throw Err.Make("42704", $"Catalog Error: Type with name {w.Name} does not exist!", w.Pos);
     }
 

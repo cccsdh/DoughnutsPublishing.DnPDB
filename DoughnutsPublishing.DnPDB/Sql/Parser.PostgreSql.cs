@@ -573,6 +573,7 @@ internal sealed partial class Parser
             if (Current.Kind is not (TokenKind.Word or TokenKind.Quoted)) throw Unexpected("a name");
             parts.Add(NameOf(_tokens[_i++]));
         }
+        if (_given != null && DuckGiven(parts, first.Start) is { } given) return given;
         if (IsSymbol("(")) return PgCall(new ObjectName(parts.Count > 1 ? parts[^2] : null, parts[^1]), first.Start);
         if (parts.Count == 4 && !_dialect.Duck) parts.RemoveAt(0);
         return new ColumnExpr([.. parts]) { Pos = first.Start };

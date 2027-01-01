@@ -3,6 +3,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 /// <summary>The aggregate functions of DuckDB.</summary>
 internal sealed partial class Binder
 {
+    public static IEnumerable<string> AggregatesOfDuck => DuckAggregates;
     private static readonly HashSet<string> DuckAggregates =
     [
         "COUNT", "COUNT_STAR", "SUM", "AVG", "MEAN", "MIN", "MAX", "BOOL_AND", "BOOL_OR", "ANY_VALUE", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP", "COVAR_POP", "COVAR_SAMP", "CORR",
@@ -211,12 +212,15 @@ internal sealed partial class Binder
                 if (smooth) (args[0], type) = Between(args[0]);
                 args = [args[0]];
                 var inner = type;
-                if (name == "APPROX_QUANTILE") type = was;
+                var near = name == "APPROX_QUANTILE";
+                if (near) type = was;
+                // There, each value stands in the middle of its place
+                static double Centred(double p, int n) => n < 2 ? 0 : Math.Clamp(p * n - 0.5, 0, n - 1) / (n - 1);
                 var result = type;
                 own = () => new DuckAll(r =>
                 {
                     SqlValue[] values = [.. r.Select(v => v[0])];
-                    var found = Array.ConvertAll(parts, p => DuckDbFunctions.Quantile(values, p < 0 ? 1 + p : p, smooth, inner) is var x && inner != result ? DuckDbText.Cast(x, inner, result, null) : x);
+                    var found = Array.ConvertAll(parts, p => DuckDbFunctions.Quantile(values, near ? Centred(p, values.Length) : p < 0 ? 1 + p : p, smooth, inner) is var x && inner != result ? DuckDbText.Cast(x, inner, result, null) : x);
                     return q.Kind == Kind.Array ? SqlValue.Array(found) : found[0];
                 });
                 if (q.Kind == Kind.Array) type = SqlType.ArrayOf(type);

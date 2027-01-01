@@ -549,7 +549,7 @@ internal sealed class Store : IDisposable
             if (record.ReadBoolean()) change(table, record.ReadInt64(), null);
             else
             {
-                var row = root.Catalog.Dialect.MySql ? root.Table(table).Def.Own(ReadRow(record)) : root.Catalog.Dialect.Own(ReadRow(record));
+                var row = root.Catalog.Dialect.MySql || root.Catalog.Dialect.Duck ? root.Table(table).Def.Own(ReadRow(record)) : root.Catalog.Dialect.Own(ReadRow(record));
                 change(table, row[^1].Bits, row);
             }
         }
@@ -600,6 +600,7 @@ internal sealed class Store : IDisposable
         var my = catalog.Dialect.MySql;
         var ora = catalog.Dialect.Oracle;
         var extra = my || ora;
+        var duck = catalog.Dialect.Duck;
         Many(w, [.. catalog.Schemas.Where(s => s != catalog.Dialect.DefaultSchema)], w.Write);
         Many(w, [.. catalog.Sequences], s =>
         {
@@ -627,6 +628,7 @@ internal sealed class Store : IDisposable
                 Text(w, c.Generated);
                 if (more) Text(w, c.DefaultName);
                 if (pg) { Text(w, c.Domain); w.Write(c.Hidden); }
+                if (duck) { w.Write(c.Hidden); Text(w, c.Comment); Text(w, c.Collation); }
                 if (extra) { w.Write(c.Hidden); w.Write(c.Stored); Text(w, c.OnUpdate); Text(w, c.Comment); }
                 if (ora) w.Write(c.Invisible);
                 w.Write(c.Identity != null);
@@ -664,6 +666,7 @@ internal sealed class Store : IDisposable
                 w.Write(f.Missing != null);
                 if (f.Missing is { } gone) { w.Write(gone.Schema); w.Write(gone.Name); Many(w, gone.Columns, w.Write); }
             });
+            if (duck) WriteTriggers(w, t.Triggers);
             if (pg) { Text(w, t.Materialized); WriteTriggers(w, t.Triggers); }
             if (extra) Text(w, t.Comment);
             if (ora) { Text(w, t.Materialized); Text(w, t.OnCommit); w.Write(t.ReadOnly); }
@@ -694,6 +697,7 @@ internal sealed class Store : IDisposable
             w.Write(u.Disabled);
             w.Write(u.Number);
         });
+        if (duck) Many(w, [.. "TVISNGYMF".SelectMany(catalog.Ducks)], d => { w.Write(d.Schema); w.Write(d.Kind); w.Write(d.Name); w.Write(d.Sql); Text(w, d.Comment); w.Write(d.Made); });
         if (!pg) return;
         Many(w, [.. catalog.AllRoutines], p => { w.Write(p.Schema); w.Write(p.Name); w.Write(p.Sql); w.Write(p.Path); });
         Many(w, [.. catalog.Enums], e => WriteEnum(w, e));
@@ -750,15 +754,16 @@ internal sealed class Store : IDisposable
         var my = dialect.MySql;
         var ora = dialect.Oracle;
         var extra = my || ora;
+        var duck = dialect.Duck;
         foreach (var s in Many(r, r.ReadString)) catalog = catalog.WithSchema(s);
-        foreach (var s in Many(r, () => new SequenceDef(r.ReadString(), r.ReadString(), ReadType(r), r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadBoolean(), ReadState(r)) { Owner = pg && r.ReadBoolean() ? (r.ReadInt32(), r.ReadString()) : null })) catalog = catalog.With(s.Schema, s.Name, s);
+        foreach (var s in Many(r, () => new SequenceDef(r.ReadString(), r.ReadString(), ReadType(r), r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadBoolean(), ReadState(r)) { Owner = pg && r.ReadBoolean() ? (r.ReadInt32(), r.ReadString()) : null })) catalog = catalog.With(s.Schema, catalog.SequenceName(s.Name), s);
         root = root.WithCatalog(catalog);
         for (var n = r.Read7BitEncodedInt(); n > 0; n--)
         {
             var t = new TableDef(r.Read7BitEncodedInt(), r.ReadString(), r.ReadString(), Many(r, () => new ColumnDef(r.ReadString(), ReadType(r))
             {
-                Nullable = r.ReadBoolean(), Default = Text(r), Generated = Text(r), DefaultName = more ? Text(r) : null, Domain = pg ? Text(r) : null, Hidden = (pg || extra) && r.ReadBoolean(),
-                Stored = extra && r.ReadBoolean(), OnUpdate = extra ? Text(r) : null, Comment = extra ? Text(r) : null, Invisible = ora && r.ReadBoolean(),
+                Nullable = r.ReadBoolean(), Default = Text(r), Generated = Text(r), DefaultName = more ? Text(r) : null, Domain = pg ? Text(r) : null, Hidden = (pg || extra || duck) && r.ReadBoolean(),
+                Stored = extra && r.ReadBoolean(), OnUpdate = extra ? Text(r) : null, Comment = extra || duck ? Text(r) : null, Collation = duck ? Text(r) : null, Invisible = ora && r.ReadBoolean(),
                 Identity = r.ReadBoolean() ? new IdentityDef(r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadInt64(), r.ReadBoolean(), r.ReadBoolean()) { Sequence = pg ? Text(r) : null } : null
             }))
             {
@@ -766,7 +771,7 @@ internal sealed class Store : IDisposable
                 Indexes = Many(r, () => new IndexDef(r.ReadString(), Many(r, r.Read7BitEncodedInt), r.ReadBoolean()) { Constraint = r.ReadBoolean(), Primary = r.ReadBoolean(), NullsDistinct = r.ReadBoolean(), Filter = more ? Text(r) : null } is var i && (pg || extra) ? i with { Method = r.ReadString(), Options = Many(r, r.ReadString) is { Length: > 0 } o ? o : null, Include = Many(r, r.Read7BitEncodedInt), Deferrable = r.ReadBoolean(), Deferred = r.ReadBoolean() } : i),
                 Checks = Many(r, () => new CheckDef(r.ReadString(), r.ReadString()) { Disabled = more && r.ReadBoolean() }),
                 Foreign = Many(r, () => new ForeignDef(r.ReadString(), Many(r, r.Read7BitEncodedInt), r.Read7BitEncodedInt(), Many(r, r.Read7BitEncodedInt), (RefAction)r.ReadByte(), (RefAction)r.ReadByte()) { Disabled = more && r.ReadBoolean(), Deferrable = (pg || ora) && r.ReadBoolean(), Deferred = (pg || ora) && r.ReadBoolean(), Missing = my && r.ReadBoolean() ? new MissingTable(r.ReadString(), r.ReadString(), Many(r, r.ReadString)) : null }),
-                Materialized = pg ? Text(r) : null, Triggers = pg ? ReadTriggers(r) : [], Comment = extra ? Text(r) : null, Collation = my ? (Variant)r.ReadByte() : Variant.None
+                Materialized = pg ? Text(r) : null, Triggers = pg || duck ? ReadTriggers(r) : [], Comment = extra ? Text(r) : null, Collation = my ? (Variant)r.ReadByte() : Variant.None
             };
             if (my) t = t with { Triggers = Many(r, () => ReadProgram(r).AsTrigger()) };
             if (ora) t = t with { Materialized = Text(r), OnCommit = Text(r), ReadOnly = r.ReadBoolean() };
@@ -790,6 +795,7 @@ internal sealed class Store : IDisposable
             return u with { On = name == null ? null : (schema!, name), Disabled = r.ReadBoolean(), Number = r.ReadInt64() };
         })) catalog = catalog.With(u.Schema, u.OwnKey, u);
         if (my) foreach (var p in Many(r, () => ReadProgram(r))) catalog = catalog.With(p.Schema, ProgramDef.Key(p.Kind, p.Name), p);
+        if (duck) foreach (var d in Many(r, () => new DuckDef(r.ReadString(), r.ReadChar(), r.ReadString(), r.ReadString(), Text(r), r.ReadInt64()))) catalog = catalog.With(d.Schema, DuckDef.Key(d.Kind, d.Name), d);
         if (pg)
         {
             foreach (var set in Many(r, () => new RoutineDef(r.ReadString(), r.ReadString(), r.ReadString()) { Path = r.ReadString() }).GroupBy(p => (p.Schema, p.Name)))
