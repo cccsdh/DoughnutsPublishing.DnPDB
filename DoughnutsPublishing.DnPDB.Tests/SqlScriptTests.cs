@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using DoughnutsPublishing.DnPDB;
 
 [assembly: Parallelize(Scope = ExecutionScope.MethodLevel)]
@@ -49,11 +50,16 @@ public class SqlScriptTests
             var arrow = block.FindIndex(l => l.StartsWith("-->"));
             var sql = string.Join("\n", arrow < 0 ? block : block[..arrow]);
             var expected = arrow < 0 ? "ok" : string.Join("\n", block[arrow..]).Replace("--> ", "").Replace("-->", "").Trim('\n');
+            // Paths in messages were recorded on Windows
+            if (!OperatingSystem.IsWindows()) expected = Regex.Replace(expected, @"\{dir\}[\\\w.]+", m => m.Value.Replace('\\', '/'));
             if (sql.Contains("{dir}")) Directory.CreateDirectory(folder);
             var actual = Run(db, sql.Replace("{dir}", folder), expected.Replace("{dir}", folder)).Trim('\n').Replace(folder, "{dir}").Replace(folder.Replace('/', '\\'), "{dir}");
-            if (actual != expected) failures.AppendLine($"{sql}\n  expected: {expected.Replace("\n", "\n            ")}\n  actual:   {actual.Replace("\n", "\n            ")}\n");
+            if (actual != expected && (OperatingSystem.IsWindows() || Rounded(actual) != Rounded(expected))) failures.AppendLine($"{sql}\n  expected: {expected.Replace("\n", "\n            ")}\n  actual:   {actual.Replace("\n", "\n            ")}\n");
         }
     }
+
+    // The last digit of functions such as TAN depends on the mathematical library of the system
+    private static string Rounded(string text) => Regex.Replace(text, @"(?<![\d.])-?\d+\.\d{14,16}(?!\d)", m => double.Parse(m.Value, CultureInfo.InvariantCulture).ToString("G14", CultureInfo.InvariantCulture));
 
     private static IEnumerable<List<string>> Blocks(IEnumerable<string> lines)
     {

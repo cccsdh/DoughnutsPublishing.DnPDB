@@ -339,7 +339,7 @@ internal static partial class DuckDbFunctions
         });
         foreach (var name in new[] { "^", "**", "pow", "power" }) Add($"{name}(double,double) double", v => SqlValue.DblHigh(Math.Pow(v[0].AsDouble, v[1].AsDouble)));
         Real("sqrt", x => x < 0 ? throw Err.Make("2201F", "Out of Range Error: cannot take square root of a negative number") : Math.Sqrt(x));
-        Real("cbrt", Math.Cbrt); Real("exp", Math.Exp); Real("sin", Math.Sin); Real("cos", Math.Cos); Real("tan", Math.Tan); Real("asin", Math.Asin); Real("acos", Math.Acos); Real("atan", Math.Atan);
+        Real("cbrt", PostgreSqlMath.Cbrt); Real("exp", Math.Exp); Real("sin", Math.Sin); Real("cos", Math.Cos); Real("tan", Math.Tan); Real("asin", Math.Asin); Real("acos", Math.Acos); Real("atan", Math.Atan);
         Real("sinh", Math.Sinh); Real("cosh", Math.Cosh); Real("tanh", Math.Tanh); Real("asinh", Math.Asinh); Real("acosh", Math.Acosh); Real("atanh", Math.Atanh); Real("cot", x => 1 / Math.Tan(x));
         Real("degrees", x => x * (180 / Math.PI)); Real("radians", x => x * (Math.PI / 180));
         Real("ln", x => Math.Log(Positive(x))); Real("log log10", x => Math.Log10(Positive(x))); Real("log2", x => Math.Log2(Positive(x)));

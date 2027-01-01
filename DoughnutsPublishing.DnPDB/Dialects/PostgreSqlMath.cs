@@ -3,6 +3,9 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 /// <summary>Calculating with numeric, where PostgreSQL has its own rules for how many decimals a result has.</summary>
 internal static class PostgreSqlMath
 {
+    /// <summary>The cube root. The library of Linux gives 3.0000000000000004 for 27.</summary>
+    public static double Cbrt(double v) => Math.Cbrt(v) is var root && Math.Round(root) is var whole && whole * whole * whole == v ? whole : root;
+
     private static DnpDbException Zero() => Err.Make("22012", "Division by zero.");
     private static DnpDbException TooLarge() => Err.Make("22003", "The result is out of range for numeric.");
 

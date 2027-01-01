@@ -293,7 +293,7 @@ internal static partial class PostgreSqlFunctions
             Add($"{name}(float) float", v => v[0].AsDouble < 0 ? throw NoRoot() : F(Math.Sqrt(v[0].AsDouble)));
             if (name == "SQRT") Add("sqrt(numeric) numeric", v => v[0].AsDecimal < 0 ? throw NoRoot() : D(PostgreSqlMath.Sqrt(v[0].AsDecimal)));
         }
-        foreach (var name in new[] { "CBRT", "||/" }) Add($"{name}(float) float", v => F(Math.Cbrt(v[0].AsDouble)));
+        foreach (var name in new[] { "CBRT", "||/" }) Add($"{name}(float) float", v => F(PostgreSqlMath.Cbrt(v[0].AsDouble)));
 
         Add("round(numeric|int) numeric", v => D(Rounded(v[0].AsDecimal, v.Length > 1 ? (int)Math.Clamp(v[1].Bits, -28, 28) : 0, MidpointRounding.AwayFromZero)));
         Add("round(float) float", v => F(Math.Round(v[0].AsDouble, MidpointRounding.ToEven)));
