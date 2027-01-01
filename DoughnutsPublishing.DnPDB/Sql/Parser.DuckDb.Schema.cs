@@ -151,9 +151,11 @@ internal sealed partial class Parser
             if (Try("DEFAULT")) { column = column with { Default = Source(PgOther) }; continue; }
             if (Is("GENERATED") || Is("AS"))
             {
-                if (Try("GENERATED")) { if (!Try("ALWAYS")) { Expect("BY"); Expect("DEFAULT"); } }
+                var always = true;
+                if (Try("GENERATED")) { if (!Try("ALWAYS")) { Expect("BY"); Expect("DEFAULT"); always = false; } }
                 Expect("AS");
-                if (Is("IDENTITY")) throw Err.Make("0A000", "Constraint Error: Identity columns are not supported");
+                // DuckDB has none, but ISO SQL has, and EF Core needs them
+                if (Try("IDENTITY")) { column = column with { Identity = IdentityOptions(), IdentityAlways = always, NotNull = true }; continue; }
                 column = column with { Generated = InParentheses() };
                 if (Try("STORED")) throw Err.Make("42601", "Invalid Input Error: Can not create a STORED generated column!");
                 Try("VIRTUAL");
@@ -168,6 +170,7 @@ internal sealed partial class Parser
             else if (constraint != null) throw DuckUnexpected();
             else break;
             c.Column = name;
+            c.Name = constraint;
             column.Constraints.Add(c);
         }
         return !typed && column.Generated == null ? throw DuckUnexpected() : column;
@@ -175,7 +178,7 @@ internal sealed partial class Parser
 
     private ConstraintSpec DuckConstraint()
     {
-        if (Try("CONSTRAINT")) Name("a constraint name");
+        if (Try("CONSTRAINT")) { var name = Name("a constraint name"); var named = DuckConstraint(); named.Name = name; return named; }
         if (Try("PRIMARY")) { Expect("KEY"); return new KeySpec(true, NameList(), true); }
         if (Try("UNIQUE")) return new KeySpec(false, NameList(), true);
         if (Try("CHECK")) return new CheckSpec(InParentheses());
@@ -187,9 +190,8 @@ internal sealed partial class Parser
     private ForeignSpec DuckReferences(List<string> columns)
     {
         var f = ParseReferences(columns);
-        if (f.OnDelete is not (RefAction.NoAction or RefAction.Restrict) || f.OnUpdate is not (RefAction.NoAction or RefAction.Restrict)) throw Err.Make("0A000", "Parser Error: FOREIGN KEY constraints cannot use CASCADE, SET NULL or SET DEFAULT");
         if (f.TargetColumns != null && f.TargetColumns.Count != columns.Count) throw Err.Make("42830", "Parser Error: The number of referencing and referenced columns for foreign keys must be the same");
-        return f with { OnDelete = RefAction.NoAction, OnUpdate = RefAction.NoAction };
+        return f with { OnDelete = f.OnDelete == RefAction.Restrict ? RefAction.NoAction : f.OnDelete, OnUpdate = f.OnUpdate == RefAction.Restrict ? RefAction.NoAction : f.OnUpdate };
     }
 
     private CreateIndexStatement DuckIndex(int position)
@@ -373,7 +375,7 @@ internal sealed partial class Parser
             }
             if (Try("DROP"))
             {
-                if (Try("CONSTRAINT")) { IfExists(); Name(); Cascade(); throw Err.Make("0A000", "Not implemented Error: No support for that ALTER TABLE option yet!"); }
+                if (Try("CONSTRAINT")) { var unless = IfExists(); return new DropConstraint(Name(), unless, Cascade()); }
                 Try("COLUMN");
                 var exists = IfExists();
                 return new DropColumn(Path(), exists, Cascade());

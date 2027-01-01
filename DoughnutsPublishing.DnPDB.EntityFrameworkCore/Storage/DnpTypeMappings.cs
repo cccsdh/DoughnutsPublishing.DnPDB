@@ -31,10 +31,13 @@ internal sealed class DnpDateTimeTypeMapping : DateTimeTypeMapping
 
 internal sealed class DnpDateTimeOffsetTypeMapping : DateTimeOffsetTypeMapping
 {
-    public DnpDateTimeOffsetTypeMapping(string storeType) : base(storeType, System.Data.DbType.DateTimeOffset) { }
-    private DnpDateTimeOffsetTypeMapping(RelationalTypeMappingParameters parameters) : base(parameters) { }
-    protected override RelationalTypeMapping Clone(RelationalTypeMappingParameters parameters) => new DnpDateTimeOffsetTypeMapping(parameters);
-    protected override string SqlLiteralFormatString => "TIMESTAMP '{0:yyyy-MM-dd HH:mm:ss.fffffffzzz}'";
+    // In DuckDB the literal of TIMESTAMP has no offset
+    private readonly bool _named;
+
+    public DnpDateTimeOffsetTypeMapping(string storeType, bool named = false) : base(storeType, System.Data.DbType.DateTimeOffset) => _named = named;
+    private DnpDateTimeOffsetTypeMapping(RelationalTypeMappingParameters parameters, bool named) : base(parameters) => _named = named;
+    protected override RelationalTypeMapping Clone(RelationalTypeMappingParameters parameters) => new DnpDateTimeOffsetTypeMapping(parameters, _named);
+    protected override string SqlLiteralFormatString => (_named ? "TIMESTAMPTZ" : "TIMESTAMP") + " '{0:yyyy-MM-dd HH:mm:ss.fffffffzzz}'";
 }
 
 internal sealed class DnpTimeSpanTypeMapping : TimeSpanTypeMapping

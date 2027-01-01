@@ -11,14 +11,16 @@ public sealed class DnpSingletonOptions : ISingletonOptions
     internal bool MySql => Dialect == DnpDialect.MySql;
     /// <summary>Oracle has types of its own, and '' is NULL.</summary>
     internal bool Oracle => Dialect == DnpDialect.Oracle;
+    /// <summary>In DuckDB a quotient of whole numbers has decimals, and NULL comes last.</summary>
+    internal bool Duck => Dialect == DnpDialect.DuckDb;
     /// <summary>The dialects that get SQL of their own; all others count as ISO.</summary>
-    internal static DnpDialect Written(DnpDialect dialect) => dialect is DnpDialect.MySql or DnpDialect.Oracle ? dialect : DnpDialect.Iso;
+    internal static DnpDialect Written(DnpDialect dialect) => dialect is DnpDialect.MySql or DnpDialect.Oracle or DnpDialect.DuckDb ? dialect : DnpDialect.Iso;
 
     public void Initialize(IDbContextOptions options) => Dialect = DialectOf(options);
 
     public void Validate(IDbContextOptions options)
     {
-        if (Written(DialectOf(options)) != Written(Dialect)) throw new InvalidOperationException("One internal service provider cannot serve databases with the dialect of MySQL or Oracle and others.");
+        if (Written(DialectOf(options)) != Written(Dialect)) throw new InvalidOperationException("One internal service provider cannot serve databases with the dialect of MySQL, Oracle or DuckDB and others.");
     }
 
     private static DnpDialect DialectOf(IDbContextOptions options) => options.FindExtension<DnpOptionsExtension>()?.Dialect ?? DnpDialect.Iso;

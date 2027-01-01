@@ -100,7 +100,8 @@ internal static class PostgreSqlText
         return text[^1] == '.' ? text[..^1] : text;
     }
 
-    public static long Local(in SqlValue v, TimeZoneInfo? zone) => v.Bits + (zone ?? TimeZoneInfo.Utc).GetUtcOffset(new DateTime(v.Bits, DateTimeKind.Utc)).Ticks;
+    public static long Local(in SqlValue v, TimeZoneInfo? zone) => v.Bits + (zone ?? TimeZoneInfo.Utc).GetUtcOffset(new DateTime(v.Bits, DateTimeKind.Utc)).Ticks is >= 0 and <= 3155378975999999999 and var ticks ? ticks
+        : throw Err.Make("22008", "The timestamp is out of range in this time zone.");
     public static SqlValue FromLocal(long ticks, TimeZoneInfo? zone)
     {
         zone ??= TimeZoneInfo.Utc;

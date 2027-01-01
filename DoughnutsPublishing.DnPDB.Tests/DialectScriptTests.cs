@@ -138,6 +138,20 @@ public class EntityFrameworkOnMySqlTests : EntityFrameworkTests
 }
 
 [TestClass]
+public class EntityFrameworkOnDuckDbTests : EntityFrameworkTests
+{
+    protected override DnpDialect Dialect => DnpDialect.DuckDb;
+    protected override int SmallestTicks => 10;
+    protected override bool KeepsOffsets => false;
+}
+
+[TestClass]
+public class EntityFrameworkOnDuckDbThroughServerTests : EntityFrameworkOnDuckDbTests
+{
+    protected override string Through(string text) => SharedServer.Through(text);
+}
+
+[TestClass]
 public class EntityFrameworkOnOracleTests : EntityFrameworkTests
 {
     protected override DnpDialect Dialect => DnpDialect.Oracle;

@@ -173,7 +173,7 @@ internal static partial class DuckDbFunctions
     }
 
     // Functions of ISO SQL that DuckDB does not know, and that EF Core writes
-    private static bool IsIso(string name) => name is "CHAR_LENGTH" or "LOCATE" or "PARAMETER";
+    private static bool IsIso(string name) => name is "CHAR_LENGTH" or "LOCATE" or "PARAMETER" or "BITAND" or "BITOR" or "BITXOR" or "BITNOT" or "ROUND_HALF_EVEN" or "BTRIM" or "RANDOM_UUID" or "RAND" or "ISO_INTERVAL";
 
     // ---- Those whose type depends on more than the types of their arguments
 
@@ -183,6 +183,11 @@ internal static partial class DuckDbFunctions
         string Text() => DuckDbWriter.Write(f);
         switch (f.Name)
         {
+            case "POSITION" when a is [{ Type.IsBinary: true }, { Type.IsBinary: true }]: return new XCall("POSITION", SqlType.BigInt, a, (_, v) => v[0].IsNull || v[1].IsNull ? SqlValue.Null : SqlValue.Int(v[0].AsBytes.AsSpan().IndexOf(v[1].AsBytes) + 1));
+            // (a - b) DAY TO SECOND, which ISO SQL has also for times
+            case "ISO_INTERVAL" when a is [{ Type.Code: SqlTypeCode.Time }, { Type.Code: SqlTypeCode.Time }]: return new XCall("ISO_INTERVAL", SqlType.Interval, a, (_, v) => SqlValue.Interval(0, 0, v[0].Bits - v[1].Bits));
+            case "ISO_INTERVAL" when a.Length == 2: return b.ArithmeticDuck("-", a[0].Type.Code == SqlTypeCode.Date ? b.ToDuck(a[0], DuckDbText.Timestamp) : a[0], a[1], f.Pos, () => "-");
+            case "ISO_INTERVAL" when a is [{ Type.Code: SqlTypeCode.Interval }]: return a[0];
             case "+" when a.Length == 1:
                 if (!a[0].Type.IsNumber && !a[0].Type.IsNull) throw a[0].Type is var t && DuckDbText.IsUnknown(t) ? Best() : NoMatch(name, [a[0].Type], f.Pos);
                 return b.ToDuck(a[0], DuckDbText.Plain(a[0].Type));

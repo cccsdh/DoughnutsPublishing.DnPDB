@@ -345,7 +345,7 @@ internal sealed partial class Parser
         if (items.Count > 1) return new RowExpr(items) { Pos = position };
         // Without more of ISO SQL, it is the name of a column
         if (_dialect.Duck && !(IsIntervalField() && (IsSymbolAt(1, "(") || IsAt(1, "TO")))) return items[0];
-        if (IsIntervalField() && LikePg) { PostgresInterval(); return new FunctionExpr("ISO_INTERVAL", items) { Pos = position }; }
+        if (IsIntervalField() && LikePg) { PostgresInterval(); return _dialect.Duck && items[0] is BinaryExpr { Op: BinOp.Sub } minus ? new FunctionExpr("ISO_INTERVAL", [minus.L, minus.R]) { Pos = position } : new FunctionExpr("ISO_INTERVAL", items) { Pos = position }; }
         return IsIntervalField() && !_dialect.MySql ? new IntervalOfExpr(items[0], IntervalQualifier()) { Pos = position } : items[0];
     }
 

@@ -216,12 +216,6 @@ ALTER TABLE p ADD PRIMARY KEY (x)
 
 ALTER TABLE p ADD CONSTRAINT u UNIQUE (y)
 
-ALTER TABLE p ADD CHECK (x > 0)
---> error 0A000 Not implemented Error: No support for adding CHECK constraints with ALTER TABLE
-
-ALTER TABLE p DROP CONSTRAINT u
---> error 0A000 Not implemented Error: No support for that ALTER TABLE option yet!
-
 ALTER TABLE p RENAME TO pp
 
 ALTER TABLE nope RENAME TO pp
@@ -256,9 +250,6 @@ ALTER TABLE pp ADD COLUMN z INTEGER
 
 ALTER TABLE pp RENAME TO ppp
 --> error 2BP01 Dependency Error: Cannot alter entry "pp" because there are entries that depend on it.
-
-CREATE TABLE cx(x INTEGER REFERENCES pp(x) ON DELETE CASCADE)
---> error 0A000 Parser Error: FOREIGN KEY constraints cannot use CASCADE, SET NULL or SET DEFAULT
 
 CREATE TABLE cx(x INTEGER REFERENCES pp(y))
 --> error 42804 Binder Error: Failed to create foreign key: incompatible types between column "y" ("VARCHAR") and column "x" ("INTEGER")

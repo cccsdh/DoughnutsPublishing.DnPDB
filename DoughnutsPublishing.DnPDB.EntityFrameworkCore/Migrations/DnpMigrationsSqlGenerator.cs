@@ -106,6 +106,7 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
         var hasDefault = !isIdentity && (operation.DefaultValue != null || operation.DefaultValueSql != null);
         var sameDefault = hadDefault == hasDefault && Equals(old.DefaultValue, operation.DefaultValue) && old.DefaultValueSql == operation.DefaultValueSql;
 
+        if (options.Duck && wasIdentity != isIdentity) throw new NotSupportedException($"DuckDB cannot make the existing column '{operation.Name}' an identity, or end that.");
         if (wasIdentity && !isIdentity) Change("DROP IDENTITY");
         // The old default may not suit the new type
         if (hadDefault && (!sameDefault || type != oldType)) Change("DROP DEFAULT");
@@ -205,8 +206,8 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
 
     protected override void Generate(DropIndexOperation operation, IModel? model, MigrationCommandListBuilder builder, bool terminate = true)
     {
-        // An index of Oracle has a name of its own in the schema
-        if (options.Oracle) builder.Append("DROP INDEX ").Append(Quote(operation.Name, operation.Schema));
+        // An index of Oracle and DuckDB has a name of its own in the schema
+        if (options.Oracle || options.Duck) builder.Append("DROP INDEX ").Append(Quote(operation.Name, operation.Schema));
         else builder.Append("DROP INDEX ").Append(Quote(operation.Name)).Append(" ON ").Append(Quote(operation.Table!, operation.Schema));
         if (terminate) End(builder);
     }
@@ -287,6 +288,7 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
         if (newSchema != schema)
         {
             if (options.Oracle) throw new NotSupportedException($"Oracle cannot move '{name}' to another schema.");
+            if (options.Duck) throw new NotSupportedException($"DuckDB cannot move '{name}' to another schema.");
             builder.Append($"ALTER {kind} ").Append(Quote(name, schema)).Append(" SET SCHEMA ").Append(newSchema == null ? "CURRENT_SCHEMA" : Quote(newSchema));
             End(builder);
         }
@@ -304,6 +306,7 @@ public sealed class DnpMigrationsSqlGenerator(MigrationsSqlGeneratorDependencies
 
     protected override void Generate(RestartSequenceOperation operation, IModel? model, MigrationCommandListBuilder builder)
     {
+        if (options.Duck) throw new NotSupportedException($"DuckDB cannot restart a sequence, and '{operation.Name}' is one.");
         builder.Append("ALTER SEQUENCE ").Append(Quote(operation.Name, operation.Schema)).Append(" RESTART");
         if (operation.StartValue is { } start) builder.Append(options.Oracle ? " START WITH " : " WITH ").Append(start.ToString(System.Globalization.CultureInfo.InvariantCulture));
         End(builder);

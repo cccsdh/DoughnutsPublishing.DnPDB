@@ -163,7 +163,7 @@ internal static class DuckDbCatalog
         {
             var n = 0;
             foreach (var x in t.Columns)
-                if (!x.Hidden) yield return [.. w.Of(t.Schema), S(t.Name), N(w.Oid(note)), .. Column(x.Name, ++n, x.Comment, false, x.Default, x.Nullable, x.Type, x.Generated)];
+                if (!x.Hidden) yield return [.. w.Of(t.Schema), S(t.Name), N(w.Oid(note)), .. Column(x.Name, ++n, x.Comment, false, x.Default, x.Nullable, x.Type, x.Generated, x.Identity)];
         }
         foreach (var (w, v, note) in Views(c))
         {
@@ -174,14 +174,14 @@ internal static class DuckDbCatalog
             for (var i = 0; i < v.Cols.Length; i++) yield return [.. System(v.Def.Schema), S(v.Def.Name), N(v.Oid), .. Column(v.Cols[i].Name, i + 1, null, true, null, true, v.Cols[i].Type, null)];
     }
 
-    private static SqlValue[] Column(string name, int at, string? comment, bool isOwn, string? normal, bool nullable, SqlType type, string? generated)
+    private static SqlValue[] Column(string name, int at, string? comment, bool isOwn, string? normal, bool nullable, SqlType type, string? generated, IdentityDef? identity = null)
     {
         var (precision, radix, scale) = DuckDbText.IsDecimal(type) ? (type.Length, 10, type.Scale) : DuckDbText.NameOf(type) switch
         {
             "TINYINT" => (8, 2, 0), "SMALLINT" => (16, 2, 0), "INTEGER" => (32, 2, 0), "BIGINT" => (64, 2, 0), "HUGEINT" => (128, 2, 0), "FLOAT" => (24, 2, 0), "DOUBLE" => (53, 2, 0), _ => ((int?)null, (int?)null, (int?)null)
         };
         var made = generated == null ? null : $"CAST({Written(generated)} AS {DuckDbWriter.Type(type)})";
-        return [S(name), N(at), S(comment), B(isOwn), S(made ?? (normal == null ? null : Written(normal))), B(nullable), S(DuckDbText.NameOf(type)), N(Id(type)), Null, N(precision), N(radix), N(scale), Empty, B(generated != null), S(made)];
+        return [S(name), N(at), S(comment), B(isOwn), S(made ?? (normal == null ? null : Written(normal))), B(nullable), S(DuckDbText.NameOf(type)), N(Id(type)), Null, N(precision), N(radix), N(scale), identity == null ? Empty : DuckDbText.MapFrom([(S("identity"), S(identity.Always ? "ALWAYS" : "BY DEFAULT"))]), B(generated != null), S(made)];
     }
 
     // The numbers of the types
@@ -209,7 +209,7 @@ internal static class DuckDbCatalog
 
     // ---- Constraints
 
-    private sealed record Constraint(string Order, string Type, string Text, string? Expression, int[] Columns, string Name, TableDef? Target = null, int[]? Targets = null) { public bool Inline => Order.EndsWith('i'); }
+    private sealed record Constraint(string Order, string Type, string Text, string? Expression, int[] Columns, string Name, TableDef? Target = null, int[]? Targets = null) { public bool Inline => Order.Length > 4 && Order[4] == 'i'; }
 
     private static IEnumerable<Constraint> Constraints(World w, TableDef t)
     {
@@ -227,13 +227,15 @@ internal static class DuckDbCatalog
         foreach (var f in t.Foreign)
         {
             var target = w.Root.Catalog.Table(f.Target);
-            all.Add(new(f.Name, "FOREIGN KEY", $"FOREIGN KEY ({Names(f.Columns)}) REFERENCES {Qualified(target.Schema, target.Name)}({string.Join(", ", f.TargetColumns.Select(i => DuckDbWriter.Name(target.Columns[i].Name)))})", null, f.Columns,
+            all.Add(new(f.Name, "FOREIGN KEY", $"FOREIGN KEY ({Names(f.Columns)}) REFERENCES {Qualified(target.Schema, target.Name)}({string.Join(", ", f.TargetColumns.Select(i => DuckDbWriter.Name(target.Columns[i].Name)))}){Action(" ON DELETE ", f.OnDelete)}{Action(" ON UPDATE ", f.OnUpdate)}", null, f.Columns,
                 string.Join('_', [t.Name, .. f.Columns.Select(i => t.Columns[i].Name), .. f.TargetColumns.Select(i => target.Columns[i].Name), "fkey"]), target, f.TargetColumns));
         }
         for (var i = 0; i < t.Columns.Length; i++)
             if (t.Columns[i] is { Nullable: false, DefaultName: { } at }) all.Add(new(at, "NOT NULL", "NOT NULL", null, [i], Called([i], "not_null")));
         return all.OrderBy(k => k.Order, StringComparer.Ordinal);
     }
+
+    private static string Action(string when, RefAction a) => a switch { RefAction.Cascade => when + "CASCADE", RefAction.SetNull => when + "SET NULL", RefAction.SetDefault => when + "SET DEFAULT", _ => "" };
 
     private static IEnumerable<string> Used(Expr e) => e is ColumnExpr c ? [c.Name] : e.Kids.SelectMany(Used);
 
@@ -255,6 +257,7 @@ internal static class DuckDbCatalog
             if (x.Hidden) continue;
             var text = $"{DuckDbWriter.Name(x.Name)} {DuckDbText.NameOf(x.Type)}{(x.Collation == null ? "" : " COLLATE " + x.Collation)}";
             if (x.Generated != null) text += $" GENERATED ALWAYS AS({Written(x.Generated)})";
+            if (x.Identity is { } own) text += $" GENERATED {(own.Always ? "ALWAYS" : "BY DEFAULT")} AS IDENTITY{(own.Start == 1 && own.Increment == 1 ? "" : $" (START WITH {own.Start} INCREMENT BY {own.Increment})")}";
             if (x.Default != null) text += $" DEFAULT({Written(x.Default)})";
             var mine = constraints.FindAll(k => k.Inline && k.Columns is [var only] && only == i);
             if (!x.Nullable && key?.Contains(i) != true) text += " NOT NULL";
@@ -354,14 +357,14 @@ internal static class DuckDbCatalog
         View(info, "columns", table + "|column_name|ordinal_position=column_index|column_default|is_nullable=CASE WHEN is_nullable THEN 'YES' ELSE 'NO' END|data_type|character_maximum_length|character_octet_length:INTEGER|numeric_precision|numeric_precision_radix|numeric_scale|" +
             "datetime_precision:INTEGER|interval_type:VARCHAR|interval_precision:INTEGER|character_set_catalog:VARCHAR|character_set_schema:VARCHAR|character_set_name:VARCHAR|collation_catalog:VARCHAR|collation_schema:VARCHAR|collation_name:VARCHAR|" +
             "domain_catalog:VARCHAR|domain_schema:VARCHAR|domain_name:VARCHAR|udt_catalog:VARCHAR|udt_schema:VARCHAR|udt_name:VARCHAR|scope_catalog:VARCHAR|scope_schema:VARCHAR|scope_name:VARCHAR|maximum_cardinality:BIGINT|dtd_identifier:VARCHAR|" +
-            "is_self_referencing:BOOLEAN|is_identity:BOOLEAN|identity_generation:VARCHAR|identity_start:VARCHAR|identity_increment:VARCHAR|identity_maximum:VARCHAR|identity_minimum:VARCHAR|identity_cycle:BOOLEAN|" +
+            "is_self_referencing:BOOLEAN|is_identity=CASE WHEN tags['identity'] IS NOT NULL THEN true END|identity_generation=tags['identity']|identity_start:VARCHAR|identity_increment:VARCHAR|identity_maximum:VARCHAR|identity_minimum:VARCHAR|identity_cycle:BOOLEAN|" +
             "is_generated=CASE WHEN is_generated THEN 'ALWAYS' ELSE 'NEVER' END|generation_expression|is_updatable:BOOLEAN|COLUMN_COMMENT=comment", "duckdb_columns() WHERE NOT internal");
         View(info, "views", table + "=view_name|view_definition=sql|check_option='NONE'|is_updatable='NO'|is_insertable_into='NO'|is_trigger_updatable='NO'|is_trigger_deletable='NO'|is_trigger_insertable_into='NO'", "duckdb_views()");
         View(info, "table_constraints", constraint + "|" + table + "|constraint_type=CASE constraint_type WHEN 'NOT NULL' THEN 'CHECK' ELSE constraint_type END|is_deferrable='NO'|initially_deferred='NO'|enforced='YES'|nulls_distinct='YES'", "duckdb_constraints()");
         View(info, "key_column_usage", constraint + "|" + table + "|column_name=unnest(constraint_column_names)|ordinal_position=generate_subscripts(constraint_column_names, 1)|position_in_unique_constraint=CASE WHEN constraint_type = 'FOREIGN KEY' THEN generate_subscripts(constraint_column_names, 1) END",
             "duckdb_constraints() WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')");
         View(info, "referential_constraints", "constraint_catalog=f.database_name|constraint_schema=f.schema_name|constraint_name=f.constraint_name|unique_constraint_catalog=c.database_name|unique_constraint_schema=c.schema_name|unique_constraint_name=c.constraint_name|" +
-            "match_option='NONE'|update_rule='NO ACTION'|delete_rule='NO ACTION'", "duckdb_constraints() f JOIN duckdb_constraints() c ON c.constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND f.schema_oid = c.schema_oid AND f.referenced_table = c.table_name " +
+            "match_option='NONE'|update_rule=coalesce(nullif(regexp_extract(f.constraint_text, 'ON UPDATE ((?:SET )?[A-Z]+)', 1), ''), 'NO ACTION')|delete_rule=coalesce(nullif(regexp_extract(f.constraint_text, 'ON DELETE ((?:SET )?[A-Z]+)', 1), ''), 'NO ACTION')", "duckdb_constraints() f JOIN duckdb_constraints() c ON c.constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND f.schema_oid = c.schema_oid AND f.referenced_table = c.table_name " +
             "AND f.referenced_column_names = c.constraint_column_names WHERE f.constraint_type = 'FOREIGN KEY'");
         View(info, "check_constraints", constraint + "|check_clause=CASE constraint_type WHEN 'NOT NULL' THEN concat(constraint_column_names[1], ' IS NOT NULL') ELSE constraint_text END", "duckdb_constraints() WHERE constraint_type IN ('CHECK', 'NOT NULL')");
         View(info, "constraint_column_usage", table + "|column_name=unnest(constraint_column_names)|" + constraint + "|constraint_type|constraint_text", "duckdb_constraints() WHERE constraint_type <> 'NOT NULL'");

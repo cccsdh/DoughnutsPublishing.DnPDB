@@ -350,7 +350,9 @@ internal static class PostgreSqlDates
                 catch (OverflowException) { throw Err.Make("22008", "The interval is out of range."); }
             default:
                 var at = v.Bits;
-                if (by.IntervalMonths != 0 || by.IntervalDays != 0) at = PostgreSqlText.FromLocal(Shift(PostgreSqlText.Local(v, zone), SqlValue.Interval(by.IntervalMonths, by.IntervalDays, 0), sign), zone).Bits;
+                // Within a day of the first and the last the local time may not exist
+                if (at < Day || at > DateTime.MaxValue.Ticks - Day) at = Shift(at, SqlValue.Interval(by.IntervalMonths, by.IntervalDays, 0), sign);
+                else if (by.IntervalMonths != 0 || by.IntervalDays != 0) at = PostgreSqlText.FromLocal(Shift(PostgreSqlText.Local(v, zone), SqlValue.Interval(by.IntervalMonths, by.IntervalDays, 0), sign), zone).Bits;
                 at += sign * by.Bits;
                 return at >= 0 && at <= DateTime.MaxValue.Ticks ? SqlValue.TimestampTz(at, 0) : throw TooFar();
         }

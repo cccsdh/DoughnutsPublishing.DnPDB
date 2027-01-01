@@ -10,6 +10,7 @@ A DnPDB database understands ISO SQL. With a dialect, it also understands the SQ
 | `POSTGRESQL` | [PostgreSQL](#postgresql) |
 | `MYSQL` | [MySQL](#mysql) |
 | `ORACLE` | [Oracle Database](#oracle) |
+| `DUCKDB` | [DuckDB](#duckdb) |
 
 ```csharp
 using var db = new DnpDbConnection("Database=test;Dialect=DB2");
@@ -24,13 +25,13 @@ db.Execute("""
 - The dialect belongs to the database. The connection that creates it decides, and it stays so, also in a file. Other connections can leave `Dialect` out; naming a different one is an error.
 - In code: `new DnpDatabase("test", DnpDialect.Db2)`. `Clone()` keeps the dialect.
 - `Strict=true` allows only ISO SQL, so it does not go together with a dialect.
-- Entity Framework Core works with `UseDnPDB("...;Dialect=DB2")`. It sends ISO SQL, or that of the dialect for [MySQL](#entity-framework-core) and [Oracle](#entity-framework-core-on-oracle); what you write yourself can be that of the dialect.
+- Entity Framework Core works with `UseDnPDB("...;Dialect=DB2")`. It sends ISO SQL, or that of the dialect for [MySQL](#entity-framework-core), [Oracle](#entity-framework-core-on-oracle) and [DuckDB](#entity-framework-core-on-duckdb); what you write yourself can be that of the dialect.
 
 ## What it is not
 
-- **Not a server of the other kind.** Your code opens a `DnpDbConnection`. IBM's driver, `SqlConnection`, `NpgsqlConnection`, `MySqlConnection` and `OracleConnection` cannot connect to it.
+- **Not a server of the other kind.** Your code opens a `DnpDbConnection`. IBM's driver, `SqlConnection`, `NpgsqlConnection`, `MySqlConnection`, `OracleConnection` and `DuckDBConnection` cannot connect to it.
 - **Not a judge of what the other database accepts.** A dialect adds to ISO SQL. A statement that works here can still be an error there.
-- **Not the same errors.** Messages are DnPDB's own. With the dialects of PostgreSQL and MySQL, `SqlState` is the same as there; with that of Oracle, `Number` is.
+- **Not the same errors.** Messages are DnPDB's own. With the dialects of PostgreSQL and MySQL, `SqlState` is the same as there; with that of Oracle, `Number` is. With that of DuckDB, the messages are.
 
 The scripts for each dialect were compared with the real database. [Below](#comparing-with-the-real-database) is how to repeat that.
 
@@ -511,6 +512,93 @@ Accepted without an effect: tablespaces, storage, partitions, `GRANT`, `REVOKE`,
 - `CREATE` in an autonomous transaction is refused while the outer one has changed data.
 - Rows without `ORDER BY` can come in another order.
 
+## DuckDB
+
+```csharp
+using var db = new DnpDbConnection("Database=test;Dialect=DUCKDB");
+db.Open();
+db.Execute("""
+    CREATE TABLE lines (order_id INTEGER, item VARCHAR, qty INTEGER, tags VARCHAR[]);
+    INSERT INTO lines VALUES (1, 'pen', 2, ['blue', 'new']), (1, 'ink', 1, []), (2, 'pen', 5, NULL);
+    FROM lines SELECT item, sum(qty) AS total GROUP BY ALL ORDER BY total DESC;
+    SELECT * EXCLUDE (tags), list_transform(tags, lambda t: upper(t)) AS loud FROM lines;
+    COPY lines TO 'lines.csv';
+    SELECT * FROM 'lines.csv' WHERE qty > 1
+    """);
+```
+
+The scripts in `DoughnutsPublishing.DnPDB.Tests/Sql/duckdb` were compared with DuckDB 2.0.1. Where it answers differently, a line `-- DuckDB differs` in the script says why.
+
+### Queries and changes
+
+- `FROM` first, `SELECT *` with `EXCLUDE`, `REPLACE` and `RENAME`, `COLUMNS(...)`, `GROUP BY ALL`, `ORDER BY ALL`, `QUALIFY`, `USING SAMPLE`, `PIVOT` and `UNPIVOT`, and names of selected values in `WHERE` and `GROUP BY`
+- `ASOF`, `SEMI`, `ANTI`, `POSITIONAL` and lateral joins
+- `INSERT OR REPLACE`, `ON CONFLICT`, `INSERT ... BY NAME`, `RETURNING`, `UPDATE ... FROM`, `DELETE ... USING` and `MERGE INTO`
+- `PREPARE` and `EXECUTE`, `SET VARIABLE`, `DESCRIBE`, `SHOW`, `SUMMARIZE` and `PRAGMA`
+- `?`, `$1` and `$name` are parameters
+
+### Functions and types
+
+| | |
+|---|---|
+| Lists, structs and maps | `[1, 2]`, `{'a': 1}`, `MAP {...}`, slices, comprehensions, `unnest`, `list_transform`, `list_filter` and `list_reduce` with lambdas, `list_aggregate`, `struct_pack`, `map_from_entries` and the like |
+| Strings | `format`, `printf`, `string_split`, `regexp_extract`, `regexp_replace`, `levenshtein`, `strip_accents`, `md5`, `sha256` and the like |
+| Dates | `date_trunc`, `date_diff`, `date_part`, `strftime`, `strptime`, `time_bucket`, `make_date`, `generate_series` and the like |
+| JSON | `->`, `->>`, `json_extract`, `json_transform`, `json_structure`, `json_each`, `json_group_array` and the like |
+| Aggregates | `arg_max`, `list`, `string_agg`, `histogram`, `quantile_cont`, `median`, `mode`, `approx_count_distinct` and the like, with `FILTER` and `ORDER BY` |
+| Types | Whole numbers from `TINYINT` to `HUGEINT`, also without a sign, `DECIMAL`, `FLOAT`, `DOUBLE`, `VARCHAR`, `BLOB`, `BIT`, `DATE`, `TIME`, `TIMESTAMP` with its variants, `TIMESTAMPTZ`, `INTERVAL`, `UUID`, `JSON`, `ENUM`, `STRUCT`, `MAP`, `UNION`, lists and arrays |
+
+In .NET, a list is a `List<T>`, a struct is a `Dictionary<string, object?>` or a class of yours with `GetFieldValue<T>`, a map is a `Dictionary<K, V>`, and a `HUGEINT` is an `Int128`.
+
+### Files
+
+- `read_csv`, `read_json`, `read_text`, `read_blob` and `glob`, and file names in `FROM`, also with `*` and several files. Types and separators are found as DuckDB finds them
+- `COPY` to and from CSV and JSON, also compressed with gzip; `EXPORT DATABASE` and `IMPORT DATABASE`
+- `ATTACH 'other.db' AS other (READ_ONLY)` reads another DnPDB file with this dialect, and `ATTACH ':memory:' AS m` adds an empty database. Both belong to the connection
+- Through a [server](../README.md), files are refused, since they would be those of the server's computer. `--files`, or `AllowFiles = true` in code, allows them
+
+### Behaviour
+
+| | ISO databases | DuckDB databases |
+|---|---|---|
+| Names | In capitals, unless quoted | As written, and found whatever their case, also quoted |
+| `NULL` in order | First | Last, also with `DESC` |
+| `1/3` | An integer | `0.333...`; `1//3` is `0` |
+| `id = '5'` | An error | Compares numbers |
+| `d1 - d2` | An interval | A number of days |
+| `DATE '2024-01-31' + INTERVAL 1 MONTH` | A date | A timestamp |
+| An error in a transaction | Undoes its statement | Stops the transaction until `ROLLBACK` |
+| `TIMESTAMPTZ` | Keeps its offset | A point in time, shown in the time zone of the session |
+| Columns without a name | Numbered | Named after the expression, as in `sum(qty)` |
+
+Messages are those of DuckDB and start with their category, such as `Catalog Error:`. `SqlState` stays that of ISO SQL, since DuckDB has none.
+
+### Schema scripts
+
+- Generated columns, sequences, types, macros with defaults and overloads, views, indexes on expressions, triggers, comments and temporary objects
+- `duckdb_tables()`, `duckdb_columns()`, `duckdb_constraints()` and the like, with the `sql` of each object, `information_schema`, and the parts of `pg_catalog` that DuckDB has
+
+`GENERATED ... AS IDENTITY`, `ON DELETE CASCADE` and `SET NULL`, `ALTER TABLE ... ADD FOREIGN KEY`, `ADD CHECK` and `DROP CONSTRAINT` work here, although **DuckDB refuses them**. Entity Framework Core needs them.
+
+### Entity Framework Core on DuckDB
+
+`UseDnPDB("...;Dialect=DUCKDB")` writes SQL for this dialect. It has to know the dialect before it connects, so **`Dialect=DUCKDB` must be in the connection string**, also for a file that has the dialect already.
+
+- Times have 6 decimals, and a `DateTimeOffset` comes back in UTC. Its parts, such as `Hour`, are those of UTC too.
+- DuckDB has no savepoints, but those that EF Core makes work here. With `AutoSavepointsEnabled = false`, an error stops the transaction until you roll it back.
+- Migrations cannot make a column an identity later, move tables to another schema or restart a sequence, and a table with indexes takes few changes.
+
+### Differences from DuckDB that remain
+
+- **Not supported:** Parquet, files over HTTP or S3, compression other than gzip, extensions (`INSTALL` and `LOAD` do nothing), `TIME WITH TIME ZONE`, infinite dates, `COPY FROM DATABASE`, attaching a DnPDB file to write into it, `json_serialize_sql` and functions about DuckDB's storage.
+- Files of DuckDB cannot be opened, and DuckDB cannot open those of DnPDB.
+- `HUGEINT` and `DECIMAL` hold 28 digits, and dates go from the year 1 to 9999.
+- Of the collations, only `NOCASE` has an effect.
+- `EXPLAIN` shows the plan of DnPDB.
+- `skewness`, `kurtosis` and `approx_quantile` can differ in the last digits, and quartiles of dates in `SUMMARIZE` by a day.
+- The catalog has no descriptions of built-in functions and settings, and its object numbers differ.
+- Rows without `ORDER BY` can come in another order.
+
 ## Comparing with the real database
 
 `DoughnutsPublishing.DnPDB.DialectChecks` runs the same scripts on the real database in a container, and shows what differs. It is not part of the tests or the packages. **The check drops everything in its databases before each case**, so give it some of their own. Several databases, separated by commas, make it faster.
@@ -564,3 +652,11 @@ dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- oracle "User Id=
 ```
 
 Wait with the second command until `docker logs oracheck` says `DATABASE IS READY TO USE!`.
+
+### DuckDB
+
+Nothing has to be started: the check contains DuckDB itself, through `DuckDB.NET.Data.Full`, which is under the MIT licence. DnPDB's packages do not contain it.
+
+```
+dotnet run --project DoughnutsPublishing.DnPDB.DialectChecks -- duckdb - x DoughnutsPublishing.DnPDB.Tests/Sql/duckdb
+```

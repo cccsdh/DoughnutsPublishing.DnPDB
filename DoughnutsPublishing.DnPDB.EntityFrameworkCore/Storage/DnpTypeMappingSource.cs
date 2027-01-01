@@ -27,6 +27,7 @@ public sealed class DnpTypeMappingSource(TypeMappingSourceDependencies dependenc
         Uuid = new DnpGuidTypeMapping("UUID"),
         Timestamp = new DnpDateTimeTypeMapping("TIMESTAMP(7)"),
         TimestampTz = new DnpDateTimeOffsetTypeMapping("TIMESTAMP(7) WITH TIME ZONE"),
+        TimestampTzDuck = new DnpDateTimeOffsetTypeMapping("TIMESTAMP(7) WITH TIME ZONE", true),
         Date = new DateOnlyTypeMapping("DATE", DbType.Date),
         Time = new TimeOnlyTypeMapping("TIME(7)", DbType.Time),
         Interval = new DnpTimeSpanTypeMapping("INTERVAL DAY(8) TO SECOND(7)");
@@ -47,6 +48,12 @@ public sealed class DnpTypeMappingSource(TypeMappingSourceDependencies dependenc
         ["VARBINARY"] = [Bytes], ["BINARY VARYING"] = [Bytes], ["BINARY"] = [Bytes], ["BLOB"] = [Bytes], ["BINARY LARGE OBJECT"] = [Bytes]
     };
 
+    private static readonly Dictionary<string, RelationalTypeMapping> DuckDbTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["UTINYINT"] = Byte.WithStoreTypeAndSize("UTINYINT", null), ["USMALLINT"] = UShort.WithStoreTypeAndSize("USMALLINT", null), ["UINTEGER"] = UInt.WithStoreTypeAndSize("UINTEGER", null), ["UBIGINT"] = ULong.WithStoreTypeAndSize("UBIGINT", null),
+        ["FLOAT"] = Float.WithStoreTypeAndSize("FLOAT", null), ["INTERVAL"] = Interval.WithStoreTypeAndSize("INTERVAL", null)
+    };
+
     protected override RelationalTypeMapping? FindMapping(in RelationalTypeMappingInfo info)
     {
         if (options.MySql) return MySqlTypes.Find(info) ?? base.FindMapping(info);
@@ -58,7 +65,9 @@ public sealed class DnpTypeMappingSource(TypeMappingSourceDependencies dependenc
             if (store.StartsWith("INTERVAL ", StringComparison.OrdinalIgnoreCase))
                 return clr is null || clr == typeof(TimeSpan) ? store.Contains("YEAR", StringComparison.OrdinalIgnoreCase) || store.Contains("MONTH", StringComparison.OrdinalIgnoreCase) ? null
                     : Interval.WithStoreTypeAndSize(store, null) : base.FindMapping(info);
+            if (options.Duck && DuckDbTypes.GetValueOrDefault(store) is { } own && (clr == null || clr == own.ClrType)) return own;
             if (!ByStoreType.TryGetValue(BaseName(store), out var candidates)) return base.FindMapping(info);
+            if (options.Duck && candidates[0] == TimestampTz) candidates = [TimestampTzDuck];
             var found = clr == null ? candidates[0] : candidates.FirstOrDefault(m => m.ClrType == clr);
             return found?.WithStoreTypeAndSize(store, info.Size);
         }
@@ -73,9 +82,10 @@ public sealed class DnpTypeMappingSource(TypeMappingSourceDependencies dependenc
         if (info.Precision is { } digits)
         {
             if (clr == typeof(DateTime)) return Timestamp.WithStoreTypeAndSize($"TIMESTAMP({digits})", null);
-            if (clr == typeof(DateTimeOffset)) return TimestampTz.WithStoreTypeAndSize($"TIMESTAMP({digits}) WITH TIME ZONE", null);
+            if (clr == typeof(DateTimeOffset)) return (options.Duck ? TimestampTzDuck : TimestampTz).WithStoreTypeAndSize($"TIMESTAMP({digits}) WITH TIME ZONE", null);
             if (clr == typeof(TimeOnly)) return Time.WithStoreTypeAndSize($"TIME({digits})", null);
         }
+        if (options.Duck && clr == typeof(DateTimeOffset)) return TimestampTzDuck;
         return ByClrType.GetValueOrDefault(clr) ?? base.FindMapping(info);
     }
 

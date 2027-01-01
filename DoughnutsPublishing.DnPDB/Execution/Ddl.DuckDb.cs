@@ -166,7 +166,11 @@ internal sealed partial class Ddl
         : t.Element is { } e && t.Code == SqlTypeCode.Array && !DuckDbText.IsNested(t) ? TypesIn(e) : (t.Fields ?? []).SelectMany(f => TypesIn(f.Type));
     private DuckDef? NoteOfType(ObjectName n) => NoteDuck('Y', n);
 
-    private static string Order(int n, bool inline = false) => $"{n:0000}{(inline ? "i" : "")}";
+    // A name that was given stands behind it, for DROP CONSTRAINT
+    private static string Order(int n, bool inline = false, string? name = null) => $"{n:0000}{(inline ? "i" : "")}{(name == null ? "" : ":" + name)}";
+    // The statement itself is kept for the next time, and stays as it is
+    private static ConstraintSpec Numbered(ConstraintSpec k, int n, bool inline = false) => k with { Name = Order(n, inline, k.Name) };
+    private static bool IsInline(string order) => order.Length > 4 && order[4] == 'i';
     private static int LastOrder(TableDef t) => t.Indexes.Where(i => i.Constraint).Select(i => i.Name).Concat(t.Checks.Select(k => k.Name)).Concat(t.Foreign.Select(f => f.Name)).Concat(t.Columns.Select(x => x.DefaultName).OfType<string>())
         .Select(n => int.TryParse(n.AsSpan(0, Math.Min(4, n.Length)), out var k) ? k : -1).DefaultIfEmpty(-1).Max();
 
@@ -192,22 +196,23 @@ internal sealed partial class Ddl
         var order = 0;
         var foreign = new List<ForeignSpec>();
         foreach (var (x, at) in s.Columns.Select((x, i) => (x, i)))
-            foreach (var k in x.Constraints.OrderBy(k => k is CheckSpec ? 0 : 1))
+            foreach (var given in x.Constraints.OrderBy(k => k is CheckSpec ? 0 : 1))
             {
-                if (k is NotNullSpec) { if (t.Columns[at].DefaultName == null) t.Columns[at] = t.Columns[at] with { Nullable = false, DefaultName = Order(order++) }; continue; }
-                k.Name = Order(order++, k is KeySpec);
+                if (given is NotNullSpec) { if (t.Columns[at].DefaultName == null) t.Columns[at] = t.Columns[at] with { Nullable = false, DefaultName = Order(order++) }; continue; }
+                var k = Numbered(given, order++, given is KeySpec);
                 if (k is ForeignSpec f) foreign.Add(f); else t = WithDuck(t, k);
             }
-        foreach (var k in s.Constraints)
+        foreach (var given in s.Constraints)
         {
-            k.Name = Order(order++);
+            var k = Numbered(given, order++);
             if (k is ForeignSpec f) foreign.Add(f); else t = WithDuck(t, k);
         }
         // A primary key is NOT NULL, which shows behind everything else
         t = t with { Columns = [.. t.Columns.Select(x => x.Nullable || x.DefaultName != null ? x : x with { DefaultName = Order(order++) })] };
         t = Keyed(t);
         foreach (var f in foreign) t = WithDuck(t, f);
-        Put(t, token => new TableData(t, token, null));
+        if (t.Columns.Count(x => x.Identity != null) > 1) throw Err.Make("42P16", "Binder Error: A table can have only one identity column");
+        Put(t, token => new TableData(t, token, t.IdentityColumn >= 0 ? new SequenceState(t.Columns[t.IdentityColumn].Identity!.Start) : null));
         t.Rules(_root);
         Note('T', schema, s.Name.Name, string.Join('\n', s.Columns.SelectMany(x => TypesIn(x.Type)).Distinct()));
         return 0;
@@ -252,6 +257,7 @@ internal sealed partial class Ddl
                 catch (DnpDbException ex) when (ex.SqlState == "42703") { throw Err.Make("42703", "Binder Error: DEFAULT value cannot contain column names"); }
             }
             columns[i] = new ColumnDef(s.Name, s.Type == SqlType.Null ? s.Type : b.KnownDuck(s.Type)) { Default = s.Default?.Sql, Generated = s.Generated?.Sql, Collation = s.Collation };
+            if (s.Identity != null) columns[i] = columns[i] with { Identity = Identity(columns[i].Type, s.Identity, s.IdentityAlways), Nullable = false };
         }
         // Each expression can use others, in any order
         var waiting = Enumerable.Range(0, columns.Length).Where(i => specs[i].Generated != null).ToList();
@@ -307,7 +313,7 @@ internal sealed partial class Ddl
                 for (var i = 0; i < columns.Length; i++)
                     if (t.Columns[columns[i]].Type is var a && target.Columns[targets[i]].Type is var b && DuckDbText.NameOf(a) != DuckDbText.NameOf(b))
                         throw Err.Make("42804", $"{failed}incompatible types between column \"{target.Columns[targets[i]].Name}\" (\"{DuckDbText.NameOf(b)}\") and column \"{t.Columns[columns[i]].Name}\" (\"{DuckDbText.NameOf(a)}\")");
-                return t with { Foreign = [.. t.Foreign, new ForeignDef(f.Name!, columns, target.Id, targets, RefAction.NoAction, RefAction.NoAction)] };
+                return t with { Foreign = [.. t.Foreign, new ForeignDef(f.Name!, columns, target.Id, targets, f.OnDelete, f.OnUpdate)] };
             }
             default: throw Err.Internal(s.GetType().Name);
         }
@@ -604,16 +610,34 @@ internal sealed partial class Ddl
                 return;
             }
             case AlterColumn a: ChangeDuck(t, a); return;
-            case AddConstraint { Constraint: CheckSpec }: throw Err.Make("0A000", "Not implemented Error: No support for adding CHECK constraints with ALTER TABLE");
-            case AddConstraint { Constraint: ForeignSpec }: throw Err.Make("0A000", "Not implemented Error: No support for adding FOREIGN KEY constraints with ALTER TABLE");
+            // DuckDB cannot do this, but ISO SQL can, and EF Core needs it
+            case AddConstraint { Constraint: CheckSpec or ForeignSpec } a:
+            {
+                t = WithDuck(t, Numbered(a.Constraint, LastOrder(t) + 1));
+                Redefine(t);
+                if (a.Constraint is ForeignSpec) CheckForeign(t); else CheckRows(t);
+                return;
+            }
+            case DropConstraint a:
+            {
+                bool Is(string? order) => order?.IndexOf(':') is >= 0 and var colon && Same(order[(colon + 1)..], a.Name);
+                var left = t with { Indexes = Array.FindAll(t.Indexes, i => !i.Constraint || !Is(i.Name)), Checks = Array.FindAll(t.Checks, k => !Is(k.Name)), Foreign = Array.FindAll(t.Foreign, f => !Is(f.Name)) };
+                if (left.Indexes.Length + left.Checks.Length + left.Foreign.Length == t.Indexes.Length + t.Checks.Length + t.Foreign.Length)
+                {
+                    if (a.IfExists) return;
+                    throw Err.Make("42704", $"Catalog Error: Constraint with name \"{a.Name}\" does not exist!");
+                }
+                if (Array.Find(t.Indexes, i => !left.Indexes.Contains(i)) is { } key && Catalog.ReferencesTo(t.Id).Exists(r => r.Key.TargetColumns.Length == key.Columns.Length && r.Key.TargetColumns.All(key.Columns.Contains))) throw Needed("alter", t.Name);
+                Rebuild(t, left);
+                return;
+            }
             case AddConstraint { Constraint: KeySpec k }:
             {
                 var columns = KeyColumns(t, k.Columns);
                 if (!k.Primary && Array.Exists(t.Indexes, i => i is { Constraint: true, Primary: false } && i.Columns.SequenceEqual(columns)))
                     throw Err.Make("42710", $"Catalog Error: table \"{t.Name}\" already has the constraint UNIQUE({string.Join(", ", k.Columns.Select(n => DuckDbWriter.Name(n)))})");
                 var order = LastOrder(t) + 1;
-                k.Name = Order(order++);
-                var def = WithDuck(t, k);
+                var def = WithDuck(t, Numbered(k, order++));
                 def = Keyed(def with { Columns = [.. def.Columns.Select(x => x.Nullable || x.DefaultName != null ? x : x with { DefaultName = Order(order++) })] });
                 NoNullsDuck(t, def);
                 Rebuild(t, def);
@@ -645,8 +669,7 @@ internal sealed partial class Ddl
         foreach (var k in a.Column.Constraints)
         {
             if (k is NotNullSpec) continue;
-            k.Name = Order(order++, k is KeySpec);
-            def = WithDuck(def, k);
+            def = WithDuck(def, Numbered(k, order++, k is KeySpec));
         }
         def = Keyed(def);
         var rules = def.Rules(_root);
@@ -681,7 +704,7 @@ internal sealed partial class Ddl
         if (Array.Find(t.Indexes, i => i.Constraint && i.Columns.Contains(at)) is { } key)
         {
             var what = key.Primary ? "primary key" : "unique";
-            throw Err.Make("2BP01", key.Name.EndsWith('i') ? $"Catalog Error: Cannot drop column \"{name}\" because there is a {(key.Primary ? "PRIMARY KEY" : "UNIQUE")} constraint that depends on it"
+            throw Err.Make("2BP01", IsInline(key.Name) ? $"Catalog Error: Cannot drop column \"{name}\" because there is a {(key.Primary ? "PRIMARY KEY" : "UNIQUE")} constraint that depends on it"
                 : $"Catalog Error: Cannot drop column \"{name}\" because it is referenced in {what} constraint {(key.Primary ? "PRIMARY KEY" : "UNIQUE")}({string.Join(", ", key.Columns.Select(i => DuckDbWriter.Name(t.Columns[i].Name)))})");
         }
         if (Array.Exists(t.Checks, k => Needs(k.Sql, name) && ColumnsIn(Parser.ParseExpression(k.Sql, Catalog.Dialect)).Any(n => !Same(n, name)))) throw Depends("CHECK");

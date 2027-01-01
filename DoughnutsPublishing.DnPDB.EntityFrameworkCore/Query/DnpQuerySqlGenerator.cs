@@ -37,7 +37,7 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
     protected override string GetOperator(SqlBinaryExpression binary) =>
         binary.OperatorType == ExpressionType.Add && binary.Type == typeof(string) ? " || " : base.GetOperator(binary);
 
-    private readonly bool _mySql = options.MySql, _oracle = options.Oracle;
+    private readonly bool _mySql = options.MySql, _oracle = options.Oracle, _duck = options.Duck;
 
     // Oracle has no AS before the alias of a table
     protected override string AliasSeparator => _oracle ? " " : base.AliasSeparator;
@@ -47,7 +47,7 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
 
     protected override Expression VisitSqlFunction(SqlFunctionExpression function)
     {
-        var name = _mySql ? MySqlForms.Of(function) : _oracle ? OracleForms.Of(function) : function.Name;
+        var name = _mySql ? MySqlForms.Of(function) : _oracle ? OracleForms.Of(function) : _duck ? DuckDbForms.Of(function) : function.Name;
         if (!name.StartsWith(Form.Mark)) return base.VisitSqlFunction(name == function.Name ? function : new SqlFunctionExpression(name, function.Arguments ?? [], function.IsNullable, function.ArgumentsPropagateNullability ?? [], function.Type, function.TypeMapping));
         var form = name.AsSpan(1);
         while (form.IndexOf('{') is >= 0 and var i)
@@ -74,6 +74,16 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
             Sql.Append("(");
             Visit(IsEmpty(binary.Right) ? binary.Left : binary.Right);
             Sql.Append(binary.OperatorType == ExpressionType.Equal ? ") IS NULL" : ") IS NOT NULL");
+            return binary;
+        }
+        // The one of whole numbers
+        if (_duck && binary.OperatorType == ExpressionType.Divide && IsWhole(Nullable.GetUnderlyingType(binary.Type) ?? binary.Type))
+        {
+            Sql.Append("((");
+            Visit(binary.Left);
+            Sql.Append(") // (");
+            Visit(binary.Right);
+            Sql.Append("))");
             return binary;
         }
         // A quotient has decimals there
@@ -195,7 +205,7 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
         }
     }
 
-    protected override Expression VisitSqlFragment(SqlFragmentExpression fragment) => base.VisitSqlFragment(_mySql ? new SqlFragmentExpression(MySqlForms.Of(fragment)) : _oracle ? new SqlFragmentExpression(OracleForms.Of(fragment)) : fragment);
+    protected override Expression VisitSqlFragment(SqlFragmentExpression fragment) => base.VisitSqlFragment(_mySql ? new SqlFragmentExpression(MySqlForms.Of(fragment)) : _oracle ? new SqlFragmentExpression(OracleForms.Of(fragment)) : _duck ? new SqlFragmentExpression(DuckDbForms.Of(fragment)) : fragment);
 
     protected override Expression VisitSqlUnary(SqlUnaryExpression unary)
     {
@@ -204,7 +214,7 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
         switch (unary.OperatorType)
         {
             // CAST rounds there, which one in C# does not
-            case ExpressionType.Convert when _oracle && unary.TypeMapping != null && IsWhole(Nullable.GetUnderlyingType(unary.Type) ?? unary.Type) && (from == typeof(decimal) || from == typeof(double) || from == typeof(float)):
+            case ExpressionType.Convert when (_oracle || _duck) && unary.TypeMapping != null && IsWhole(Nullable.GetUnderlyingType(unary.Type) ?? unary.Type) && (from == typeof(decimal) || from == typeof(double) || from == typeof(float)):
                 Sql.Append("CAST(TRUNC(");
                 Visit(unary.Operand);
                 Sql.Append(") AS ").Append(Target(unary)).Append(")");
@@ -266,11 +276,11 @@ public sealed class DnpQuerySqlGenerator(QuerySqlGeneratorDependencies dependenc
         return projection;
     }
 
-    // As .NET has it, NULL comes before all else. In Oracle it is last
+    // As .NET has it, NULL comes before all else. In Oracle and DuckDB it is last
     protected override Expression VisitOrdering(OrderingExpression ordering)
     {
         var made = base.VisitOrdering(ordering);
-        if (_oracle && ordering.Expression is not (ColumnExpression { IsNullable: false } or SqlConstantExpression or SqlParameterExpression)) Sql.Append(ordering.IsAscending ? " NULLS FIRST" : " NULLS LAST");
+        if ((_oracle || _duck) && ordering.Expression is not (ColumnExpression { IsNullable: false } or SqlConstantExpression or SqlParameterExpression)) Sql.Append(ordering.IsAscending ? " NULLS FIRST" : " NULLS LAST");
         return made;
     }
 

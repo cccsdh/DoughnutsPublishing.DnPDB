@@ -37,8 +37,9 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
     {
         var mySql = connection is DnpDbConnection { Dialect: DnpDialect.MySql };
         var oracle = connection is DnpDbConnection { Dialect: DnpDialect.Oracle };
+        var duck = connection is DnpDbConnection { Dialect: DnpDialect.DuckDb };
         // Types are looked up afterwards
-        singleton.Dialect = mySql ? DnpDialect.MySql : oracle ? DnpDialect.Oracle : DnpDialect.Iso;
+        singleton.Dialect = mySql ? DnpDialect.MySql : oracle ? DnpDialect.Oracle : duck ? DnpDialect.DuckDb : DnpDialect.Iso;
         // Without a schema, EF means that of the connection
         var normal = Query(connection, mySql ? "SELECT DATABASE()" : oracle ? "SELECT CURRENT_SCHEMA FROM DUAL" : "VALUES (CURRENT_SCHEMA)").Single().Text(0);
         var model = new DatabaseModel { DatabaseName = connection.Database };
@@ -55,7 +56,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         }
         foreach (var missing in wanted.Unused()) logger.Logger.LogWarning("There is no {What}, so nothing was made for it.", missing);
 
-        foreach (var r in Query(connection, mySql ? MySqlColumns : """
+        foreach (var r in Query(connection, mySql ? MySqlColumns : duck ? DuckDbColumns : """
             SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, IS_IDENTITY, GENERATION_EXPRESSION
             FROM INFORMATION_SCHEMA.COLUMNS WHERE UPPER(TABLE_SCHEMA) NOT IN ('INFORMATION_SCHEMA', 'PG_CATALOG') ORDER BY 1, 2, ORDINAL_POSITION
             """))
@@ -78,7 +79,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
         foreach (var r in Query(connection, "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, CONSTRAINT_TYPE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE')"))
             constraints[(r.Text(0), r.Text(1), r.Text(2))] = r.Text(3);
 
-        var indexes = Query(connection, mySql ? MySqlIndexes : """
+        var indexes = Query(connection, mySql ? MySqlIndexes : duck ? DuckDbIndexes : """
             SELECT i.TABLE_SCHEMA, i.TABLE_NAME, i.INDEX_NAME, i.IS_UNIQUE, i.IS_CONSTRAINT, c.COLUMN_NAME
             FROM INFORMATION_SCHEMA.INDEXES i JOIN INFORMATION_SCHEMA.INDEX_COLUMNS c
               ON c.TABLE_SCHEMA = i.TABLE_SCHEMA AND c.TABLE_NAME = i.TABLE_NAME AND c.INDEX_NAME = i.INDEX_NAME
@@ -109,7 +110,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
             }
         }
 
-        var foreign = Query(connection, mySql ? MySqlKeys : """
+        var foreign = Query(connection, mySql ? MySqlKeys : duck ? DuckDbKeys : """
             SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME, DELETE_RULE
             FROM INFORMATION_SCHEMA.FOREIGN_KEY_COLUMNS ORDER BY 1, 2, 3, ORDINAL_POSITION
             """);
@@ -142,7 +143,7 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
             table.ForeignKeys.Add(key);
         }
 
-        foreach (var r in mySql ? [] : Query(connection, $"SELECT SEQUENCE_SCHEMA, SEQUENCE_NAME, DATA_TYPE, START_VALUE, MINIMUM_VALUE, MAXIMUM_VALUE, {(oracle ? "\"INCREMENT\"" : "INCREMENT")}, CYCLE_OPTION FROM INFORMATION_SCHEMA.SEQUENCES ORDER BY 1, 2"))
+        foreach (var r in mySql ? [] : Query(connection, duck ? DuckDbSequences : $"SELECT SEQUENCE_SCHEMA, SEQUENCE_NAME, DATA_TYPE, START_VALUE, MINIMUM_VALUE, MAXIMUM_VALUE, {(oracle ? "\"INCREMENT\"" : "INCREMENT")}, CYCLE_OPTION FROM INFORMATION_SCHEMA.SEQUENCES ORDER BY 1, 2"))
         {
             if (!wanted.HasSchema(r.Text(0))) continue;
             var (type, start, min, max, step) = (oracle ? "NUMBER(19)" : r.Text(2), r.Number(3), r.Number(4), r.Number(5), r.Number(6));
@@ -178,6 +179,31 @@ public sealed class DnpDatabaseModelFactory(IDiagnosticsLogger<DbLoggerCategory.
           ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.TABLE_NAME = k.TABLE_NAME AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
         WHERE k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION
         """;
+
+    // ---- And DuckDB
+
+    private const string DuckDbColumns = """
+        SELECT table_schema, table_name, column_name, data_type, is_nullable, CASE WHEN is_generated = 'ALWAYS' THEN NULL ELSE column_default END, CASE WHEN is_identity THEN 'YES' ELSE 'NO' END, generation_expression
+        FROM information_schema.columns ORDER BY 1, 2, ordinal_position
+        """;
+
+    // The columns of an index are texts like ["name", n]
+    private const string DuckDbIndexes = """
+        SELECT schema_name, table_name, constraint_name, 'YES', 'YES', c, i FROM (SELECT *, unnest(constraint_column_names) AS c, generate_subscripts(constraint_column_names, 1) AS i FROM duckdb_constraints() WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE'))
+        UNION ALL
+        SELECT x.schema_name, x.table_name, x.index_name, CASE WHEN x.is_unique THEN 'YES' ELSE 'NO' END, 'NO', k.column_name, x.i
+        FROM (SELECT *, unnest(string_split(expressions[2:-2], ', ')) AS c, generate_subscripts(string_split(expressions[2:-2], ', '), 1) AS i FROM duckdb_indexes()) x
+          LEFT JOIN duckdb_columns() k ON k.table_oid = x.table_oid AND k.schema_oid = x.schema_oid AND lower(k.column_name) = lower(trim(x.c, '''"'))
+        ORDER BY 1, 2, 3, 7
+        """;
+
+    private const string DuckDbKeys = """
+        SELECT schema_name, table_name, constraint_name, c, schema_name, referenced_table, r, regexp_extract(constraint_text, 'ON DELETE (CASCADE|SET NULL|SET DEFAULT)', 1), i
+        FROM (SELECT *, unnest(constraint_column_names) AS c, unnest(referenced_column_names) AS r, generate_subscripts(constraint_column_names, 1) AS i FROM duckdb_constraints() WHERE constraint_type = 'FOREIGN KEY')
+        ORDER BY 1, 2, 3, 9
+        """;
+
+    private const string DuckDbSequences = "SELECT schema_name, sequence_name, 'BIGINT', start_value, min_value, max_value, increment_by, CASE WHEN cycle THEN 'YES' ELSE 'NO' END FROM duckdb_sequences() ORDER BY 1, 2";
 
     private static string? Short(string schema, string normal) => schema == normal ? null : schema;
     private static IEnumerable<IList<DatabaseColumn>> Keys(DatabaseTable t) =>
