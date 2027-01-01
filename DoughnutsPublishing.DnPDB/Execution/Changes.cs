@@ -437,8 +437,13 @@ internal sealed class Writer(Ctx c)
 }
 
 /// <summary>What INSERT, UPDATE, DELETE or MERGE did. Rows are only kept as long as a query reads them.</summary>
-internal sealed record ChangeResult(int Count, List<SqlValue[]> Old, List<SqlValue[]> New)
+internal sealed class ChangeResult(int count, List<SqlValue[]>? old, List<SqlValue[]>? made)
 {
+    public int Count => count;
+    public List<SqlValue[]> Old => old ??= Pairs.ConvertAll(p => p.Old);
+    public List<SqlValue[]> New => made ??= Pairs.ConvertAll(p => p.New);
+    /// <summary>Both, to be taken apart when somebody asks.</summary>
+    public List<(SqlValue[] Old, SqlValue[] New)> Pairs { private get; init; } = [];
     /// <summary>What OUTPUT shows.</summary>
     public List<SqlValue[]> Shown { get; init; } = Nothing;
     private static readonly List<SqlValue[]> Nothing = [];
@@ -453,6 +458,10 @@ internal abstract class ChangePlan(TableDef table)
     public abstract string Label { get; }
     public OutputPlan? Output { get; init; }
     protected static readonly List<SqlValue[]> None = [];
+
+    /// <summary>Whether writing a row has no consequences but the row, so that it cannot fail halfway.</summary>
+    protected bool IsAlone(Ctx c) => c is { InPlace: true, Before: null, Late: null } && _alone;
+    private readonly bool _alone = table.Id >= 0 && table.Foreign.Length == 0 && !Array.Exists(table.Indexes, i => i.Deferrable);
 }
 
 /// <summary>What to store in a column: a value, or with none its default.</summary>
@@ -482,6 +491,7 @@ internal sealed class InsertPlan(TableDef table, Op source, int slot, int[] colu
             rows.Add(maker.Make(columns, c.Rows[slot]!, overrideUser));
             output?.Add(rows.Count - 1, null, rows[^1], "INSERT");
         }
+        if (rows.Count == 1 && output == null && IsAlone(c)) c.Root.Continue();
         var w = new Writer(c);
         w.Insert(Table, rows);
         w.Finish();
@@ -660,10 +670,11 @@ internal sealed class UpdatePlan(TableDef table, Op source, int slot, Assign[] s
             var old = c.Rows[slot]!;
             changes.Add((old, maker.Change(old, set, c, slot)));
         }
+        if (changes.Count == 1 && IsAlone(c) && c.Root.Table(Table.Id).KeepsKeys(changes[0].Old, changes[0].New)) c.Root.Continue();
         var w = new Writer(c);
         w.Update(Table, changes);
         w.Finish();
-        return new ChangeResult(changes.Count, changes.ConvertAll(p => p.Old), changes.ConvertAll(p => p.New));
+        return new ChangeResult(changes.Count, null, null) { Pairs = changes };
     }
 }
 

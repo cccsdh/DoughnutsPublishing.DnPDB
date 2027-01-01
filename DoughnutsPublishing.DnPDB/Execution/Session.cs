@@ -30,7 +30,18 @@ internal sealed class Database(string name, Store? store, Root root)
     {
         get
         {
-            if (store == null || store.IsCurrent) return _committed;
+            if (store == null)
+            {
+                // A writer may be making the next version out of this one, which takes no longer than writing a row
+                var wait = new SpinWait();
+                while (true)
+                {
+                    var root = _committed;
+                    if (root.Hold()) return root;
+                    wait.SpinOnce();
+                }
+            }
+            if (store.IsCurrent) return _committed;
             lock (_following)
             {
                 if (store.IsCurrent) return _committed;
@@ -41,12 +52,21 @@ internal sealed class Database(string name, Store? store, Root root)
         }
     }
 
+    /// <summary>The last version for who has the write lock, who may make the next one out of it.</summary>
+    public Root Latest => store == null ? _committed : Committed;
+
     // ---- One writer at a time
 
     /// <summary>Whether the lock is held and nothing was committed, so that values taken from sequences are not in the file yet.</summary>
     private bool _open;
 
     public void Lock(int milliseconds, CancellationToken cancel)
+    {
+        // Mostly it is free
+        if (store != null || cancel.IsCancellationRequested || !_writer.Wait(0)) Await(milliseconds, cancel);
+    }
+
+    private void Await(int milliseconds, CancellationToken cancel)
     {
         var start = Environment.TickCount64;
         try
@@ -139,9 +159,10 @@ internal sealed class Database(string name, Store? store, Root root)
     }
 
     /// <summary>Makes a version the current one. The caller holds the lock.</summary>
-    public void Commit(Root root, List<(int, SqlValue[], bool)>? log)
+    public void Commit(Root root, List<(int, SqlValue[], bool)>? log, bool alone = false)
     {
-        if (store == null) { _committed = root.Fork(null); return; }
+        // One made in place keeps its token, so that the next can be too. Nothing else is going to change it.
+        if (store == null) { _committed = alone ? root : root.Fork(null); return; }
         lock (_following)
         {
             store.Commit(root, log!, root.Catalog != _committed.Catalog || root.Truncated);
@@ -176,10 +197,11 @@ internal sealed class Database(string name, Store? store, Root root)
 
     // ---- Plans
 
-    private readonly record struct PlanKey(Statement Statement, string Types)
+    // The keys here are classes, because .NET has to compile a collection anew for every struct that it holds
+    private sealed record PlanKey(Statement Statement, string Types)
     {
         // Statements are records, whose own comparison would walk through the whole tree
-        public bool Equals(PlanKey other) => ReferenceEquals(Statement, other.Statement) && Types == other.Types;
+        public bool Equals(PlanKey? other) => other != null && ReferenceEquals(Statement, other.Statement) && Types == other.Types;
         public override int GetHashCode() => HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(Statement), Types);
     }
 
@@ -206,7 +228,30 @@ internal sealed class Database(string name, Store? store, Root root)
         }
     }
 
+    // The plan that a statement used last, found without writing a key. Everything that the key consists of is the same object as then.
+    private sealed record Recent(Plan Plan, string Schema, bool Temporary, SqlType[] Types, bool AnyOfGroup, string Order)
+    {
+        public bool Serves(Root root, string schema, SqlType[] types, bool anyOfGroup, string order)
+        {
+            if (!ReferenceEquals(Schema, schema) || Temporary != (root.Temporary != null) || AnyOfGroup != anyOfGroup || !ReferenceEquals(Order, order) || Types.Length != types.Length) return false;
+            for (var i = 0; i < types.Length; i++) if (!ReferenceEquals(Types[i], types[i])) return false;
+            return Plan.Fits(root);
+        }
+    }
+    private readonly ConcurrentDictionary<Statement, Recent> _recent = new(ReferenceEqualityComparer.Instance);
+
     public Plan PlanFor(Statement s, Root root, string schema, SqlType[] types, bool strict, string? typeKey = null, bool anyOfGroup = false, string order = "", Asker? ask = null)
+    {
+        if (typeKey != null) return Keyed(s, root, schema, types, strict, typeKey, anyOfGroup, order, ask);
+        if (_recent.TryGetValue(s, out var recent) && recent.Serves(root, schema, types, anyOfGroup, order)) return recent.Plan;
+        var plan = Keyed(s, root, schema, types, strict, null, anyOfGroup, order, ask);
+        if (plan.Asked) return plan;
+        if (_recent.Count > 2000) _recent.Clear();
+        _recent[s] = new Recent(plan, schema, root.Temporary != null, types, anyOfGroup, order);
+        return plan;
+    }
+
+    private Plan Keyed(Statement s, Root root, string schema, SqlType[] types, bool strict, string? typeKey, bool anyOfGroup, string order, Asker? ask)
     {
         var key = new PlanKey(s, schema + (root.Temporary == null ? "\0" : "\u0001") + (typeKey ?? KeyOf(types)) + (anyOfGroup ? "\u0002" : "") + order);
         if (_plans.TryGetValue(key, out var known) && known.Fits(root)) return known;
@@ -217,18 +262,18 @@ internal sealed class Database(string name, Store? store, Root root)
         return plan;
     }
 
-    private static readonly ConcurrentDictionary<(string, string?), Procedure> Dynamic = new();
+    private static readonly ConcurrentDictionary<DynamicKey, Procedure> Dynamic = new();
 
     /// <summary>What EXEC (...) and sp_executesql run.</summary>
     public static Procedure DynamicFor(string sql, string? parameters)
     {
-        if (Dynamic.TryGetValue((sql, parameters), out var known)) return known;
+        if (Dynamic.TryGetValue(new(sql, parameters), out var known)) return known;
         Procedure p;
         try { p = Parser.ParseDynamic(sql, parameters, Dialect.SqlServer); }
         catch (DnpDbException ex) { throw ex.Locate(sql); }
         if (sql.Length > 100_000) return p;
         if (Dynamic.Count > 2000) Dynamic.Clear();
-        return Dynamic[(sql, parameters)] = p;
+        return Dynamic[new(sql, parameters)] = p;
     }
 
     private static readonly ConcurrentDictionary<string, Script> Executed = new();
@@ -247,16 +292,19 @@ internal sealed class Database(string name, Store? store, Root root)
         return Executed[sql] = script;
     }
 
-    private static readonly ConcurrentDictionary<(string, bool, Dialect), Script> Scripts = new();
+    private static readonly ConcurrentDictionary<ScriptKey, Script> Scripts = new();
+    private sealed record ScriptKey(string Sql, bool Strict, Dialect Dialect);
+    private sealed record DynamicKey(string Sql, string? Parameters);
 
     public static Script ScriptFor(string sql, bool strict, Dialect dialect)
     {
-        if (Scripts.TryGetValue((sql, strict, dialect), out var script)) return script;
+        var key = new ScriptKey(sql, strict, dialect);
+        if (Scripts.TryGetValue(key, out var script)) return script;
         script = Parser.Parse(sql, dialect, strict);
         // Scripts with data in them are used once
         if (sql.Length > 100_000) return script;
         if (Scripts.Count > 2000) Scripts.Clear();
-        return Scripts[(sql, strict, dialect)] = script;
+        return Scripts[key] = script;
     }
 }
 
@@ -363,7 +411,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         public readonly List<(string Name, Root? Work, int Log, Root? Temporary)> Savepoints = [];
         public bool ReadOnly;
         /// <summary>The settings to go back to with ROLLBACK, and with COMMIT.</summary>
-        public ImmutableDictionary<string, string> Before = Defaults, After = Defaults;
+        public ImmutableDictionary<string, string> Before = ImmutableDictionary<string, string>.Empty, After = ImmutableDictionary<string, string>.Empty;
         public DateTimeOffset? Now;
         /// <summary>Checks that wait for COMMIT, and what SET CONSTRAINTS said about them.</summary>
         public readonly List<(string Name, Action<Writer> Check)> Checks = [];
@@ -378,7 +426,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     public long? ScopeIdentity;
     /// <summary>The table that takes values for its identity column, for SET IDENTITY_INSERT.</summary>
     public int? IdentityInsert;
-    public readonly Dictionary<(string Schema, string Name), long> LastNumbers = [];
+    public Dictionary<(string Schema, string Name), long> LastNumbers => field ??= [];
     /// <summary>The sequence that gave the last number.</summary>
     public (string Schema, string Name)? LastSequence;
     private bool _locked;
@@ -392,7 +440,10 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     public string Schema { get => Dialect.Postgres ? CurrentSchema : _schema; private set => _schema = value; }
     /// <summary>Where names without a schema are looked for: one schema, or several with a \0 behind each.</summary>
     public string SearchPath => Dialect.Postgres ? _searchPath : _schema;
-    public TimeZoneInfo Zone { get; private set; } = database.Dialect.Postgres || database.Dialect.MySql || database.Dialect.Oracle || database.Dialect.Firebird ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
+    private TimeZoneInfo? _zone;
+    // The local one takes time to find, and few statements ask for it
+    public TimeZoneInfo Zone { get => _zone ??= Usual; private set => _zone = value; }
+    private TimeZoneInfo Usual => database.Dialect.Postgres || database.Dialect.MySql || database.Dialect.Oracle || database.Dialect.Firebird ? TimeZoneInfo.Utc : TimeZoneInfo.Local;
     public bool InTransaction => _tx != null && !_implicit;
     public bool Broken => false;
 
@@ -460,6 +511,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         if (_tx == null) throw Err.Make("25P01", "A savepoint needs a transaction.");
         // In PostgreSQL, the one before is only hidden
         if (!Dialect.Postgres) _tx.Savepoints.RemoveAll(s => s.Name == name);
+        _tx.Work?.Hold();
         _tx.Savepoints.Add((name, _tx.Work, _tx.Log?.Count ?? 0, _temporary));
     }
 
@@ -523,7 +575,11 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         get
         {
             if (_tx == null) return database.Committed;
-            if (_tx.Work != null) return _tx.Work;
+            if (_tx.Work is { } work)
+            {
+                work.Hold();
+                return work;
+            }
             return Repeatable(_tx.Level) ? _tx.Snapshot ??= database.Committed : database.Committed;
         }
     }
@@ -590,6 +646,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     {
         var plan = database.PlanFor(s, root, SearchPath, types, strict, null, !FullGroupBy, _order, Dialect.Duck ? Asking(root, values, deadline, cancel) : null);
         var c = Context(root, plan, values, deadline, cancel);
+        c.InPlace = !plan.Writes && !plan.Calls && plan.First.Length == 0;
         if (Dialect.MySql) c.Fit = !IsStrict || s is ChangeStatement { Ignores: true } ? Fit.Nearest : Fit.Strict;
         if (_attached.Count > 0 && plan.Change != null) foreach (var t in plan.Change.Changed) NeedsWritable(t.Schema);
         // Functions change data while the statement reads it
@@ -614,8 +671,11 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
     private Ctx Context(Root root, Plan? plan, SqlValue[] values, long deadline, CancellationToken cancel, SqlType[]? types = null) => new()
     {
         Types = types ?? [], Tables = plan?.Tables ?? [],
-        Root = root, Session = this, Params = values, Rows = new SqlValue[]?[plan?.Slots ?? 0], Cache = new object?[plan?.Caches ?? 0], Now = _tx?.Now ?? DateTimeOffset.UtcNow, Cancel = cancel, Deadline = deadline, Frame = _frame
+        Root = root, Session = this, Params = values, Rows = new SqlValue[]?[plan?.Slots ?? 0], Cache = new object?[plan?.Caches ?? 0], Given = _tx?.Now ?? (_waits ? DateTimeOffset.UtcNow : null), Cancel = cancel, Deadline = deadline, Frame = _frame
     };
+
+    // Where a statement can wait, or run others, its time has to be taken when it starts
+    private readonly bool _waits = database.Dialect is var d && (d.TSql || d.Postgres || d.MySql || d.Oracle || d.Duck || d.Firebird);
 
     private static IEnumerator<SqlValue[]> Rows(Plan plan, Ctx c)
     {
@@ -635,15 +695,21 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         var log = _tx?.Log ?? (database.InFile ? [] : null);
         var (mark, writing) = (log?.Count ?? 0, _writing);
         _writing = true;
+        Root? root = null;
         try
         {
             if (_tx is { Snapshot: { } seen, Work: null } && !ReferenceEquals(seen, database.Committed))
                 throw Err.Make("40001", "Another transaction has changed data since this one began to read. Run the transaction again.");
-            var root = (_tx?.Work ?? database.Committed).Fork(log);
+            var from = _tx?.Work ?? database.Latest;
+            root = from.Fork(log);
+            // A file can fail to be written, and materialized views to be refreshed, after the change
+            var simple = s is ChangeStatement && _alone == null && _temporary == null && (_tx != null || !database.InFile && !Dialect.Oracle);
+            // The first change of a transaction leaves the committed version to the others
+            if (simple && (_tx == null || _tx.Work != null)) root.Follow(from);
             // The statement can fill a table variable too
             if (_temporary != null) root = root.With(_temporary.Fork(null));
             StatementResult result;
-            if (s is QueryStatement or ChangeStatement) result = Changed(s, root, values, types, deadline, cancel, _tx?.Work ?? database.Committed);
+            if (s is QueryStatement or ChangeStatement) result = Changed(s, root, values, types, deadline, cancel, from);
             else if (s is FbRunStatement block)
             {
                 _shared.Clear();
@@ -665,7 +731,9 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
             }
             if (_tx == null && root.Temporary != null && (Dialect.Postgres || Dialect.Oracle || Dialect.Firebird)) EndTemporary(root);
             if (_tx == null && Dialect.Oracle && root.Catalog.Refreshes) root = new Ddl(Context(root, null, [], deadline, cancel)).RefreshAll();
-            if (_tx == null) database.Commit(root, log);
+            // Or every version would keep all those before it
+            root.Follow(null);
+            if (_tx == null) database.Commit(root, log, simple && root.Temporary == null);
             else
             {
                 _tx.Work = root.Temporary == null ? root : root.With(null);
@@ -676,6 +744,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         }
         catch (Exception ex)
         {
+            root?.GiveBack();
             log?.RemoveRange(mark, log.Count - mark);
             if (ex is InsufficientExecutionStackException) throw Err.Make("54001", "The statement is nested too deeply.");
             if (Dialect.Oracle && _tx == null && ex is DnpDbException { ConstraintName: { } name } && WaitsForCommit(name)) throw Err.Make("40002", $"The transaction is rolled back: {ex.Message}").As(2091);

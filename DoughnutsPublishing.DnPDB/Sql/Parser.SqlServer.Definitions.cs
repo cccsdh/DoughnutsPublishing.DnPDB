@@ -304,8 +304,16 @@ internal sealed partial class Parser
     // ---- SET
 
     // What these say is always so here, or says nothing about results
-    private static readonly HashSet<string> OnOnly = ["ANSI_NULLS", "QUOTED_IDENTIFIER", "ANSI_PADDING", "ANSI_WARNINGS", "ARITHABORT", "CONCAT_NULL_YIELDS_NULL", "ANSI_NULL_DFLT_ON", "ANSI_DEFAULTS"];
-    private static readonly HashSet<string> OffOnly = ["NUMERIC_ROUNDABORT", "IMPLICIT_TRANSACTIONS", "ANSI_NULL_DFLT_OFF", "PARSEONLY", "NOEXEC", "FMTONLY", "SHOWPLAN_ALL", "SHOWPLAN_TEXT", "SHOWPLAN_XML", "ARITHIGNORE"];
+    private static HashSet<string> OnOnly => OnOnly_.All;
+    private static class OnOnly_
+    {
+        public static readonly HashSet<string> All = ["ANSI_NULLS", "QUOTED_IDENTIFIER", "ANSI_PADDING", "ANSI_WARNINGS", "ARITHABORT", "CONCAT_NULL_YIELDS_NULL", "ANSI_NULL_DFLT_ON", "ANSI_DEFAULTS"];
+    }
+    private static HashSet<string> OffOnly => OffOnly_.All;
+    private static class OffOnly_
+    {
+        public static readonly HashSet<string> All = ["NUMERIC_ROUNDABORT", "IMPLICIT_TRANSACTIONS", "ANSI_NULL_DFLT_OFF", "PARSEONLY", "NOEXEC", "FMTONLY", "SHOWPLAN_ALL", "SHOWPLAN_TEXT", "SHOWPLAN_XML", "ARITHIGNORE"];
+    }
 
     private Statement TSqlSet(int position)
     {

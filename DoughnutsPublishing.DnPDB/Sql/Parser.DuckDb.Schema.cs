@@ -129,7 +129,11 @@ internal sealed partial class Parser
         return new CreateTableStatement(name, columns, constraints, exists) { As = query, AsColumns = names, WithData = PgData(), OwnSession = own, Replace = replace };
     }
 
-    private static readonly string[] AfterName = ["AS", "GENERATED", "NOT", "NULL", "DEFAULT", "PRIMARY", "UNIQUE", "CHECK", "REFERENCES", "COLLATE", "CONSTRAINT", "USING"];
+    private static string[] AfterName => AfterName_.All;
+    private static class AfterName_
+    {
+        public static readonly string[] All = ["AS", "GENERATED", "NOT", "NULL", "DEFAULT", "PRIMARY", "UNIQUE", "CHECK", "REFERENCES", "COLLATE", "CONSTRAINT", "USING"];
+    }
 
     // What stands behind VARCHAR
     private string? _collation;

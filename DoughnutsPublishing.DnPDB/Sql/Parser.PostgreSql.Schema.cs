@@ -4,7 +4,11 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 internal sealed partial class Parser
 {
     // Names of schemas do not begin with pg_, so that PUBLIC and pg_temp are clear
-    private static readonly HashSet<string> Extensions = ["plpgsql", "uuid-ossp", "pgcrypto", "citext", "pg_trgm", "btree_gin", "btree_gist", "pg_stat_statements", "unaccent", "fuzzystrmatch", "intarray", "tablefunc"];
+    private static HashSet<string> Extensions => Extensions_.All;
+    private static class Extensions_
+    {
+        public static readonly HashSet<string> All = ["plpgsql", "uuid-ossp", "pgcrypto", "citext", "pg_trgm", "btree_gin", "btree_gist", "pg_stat_statements", "unaccent", "fuzzystrmatch", "intarray", "tablefunc"];
+    }
 
     private Statement? PgDefinition()
     {

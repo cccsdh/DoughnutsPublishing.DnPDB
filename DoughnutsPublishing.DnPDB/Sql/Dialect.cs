@@ -44,49 +44,59 @@ namespace DoughnutsPublishing.DnPDB.Engine
     /// </summary>
     internal sealed class Dialect
     {
+        // Each is made when first asked for, as most programs use one
         public static readonly Dialect Iso = new(DnpDialect.Iso, "ISO");
 
-        public static readonly Dialect Db2 = new(DnpDialect.Db2, "DB2")
-        {
-            Db2Syntax = true, NullsHigh = true, Strings = SqlValue.Padded, ConvertsImplicitly = true, TruncatesDecimals = true, DecimalDurations = true, ImplicitSchemas = true, ReadsText = Db2Text.Read, WritesText = Db2Text.Write,
-            UniqueNulls = true, DropsReferences = true, IdentityStays = true, WholeAggregates = true, RemembersNumbers = true, Functions = Db2Functions.Bind, Views = Db2Catalog.Find
-        };
+        public static Dialect Db2 => Db2_.Value;
+        private static class Db2_ { public static readonly Dialect Value = new(DnpDialect.Db2, "DB2")
+            {
+                Db2Syntax = true, NullsHigh = true, Strings = SqlValue.Padded, ConvertsImplicitly = true, TruncatesDecimals = true, DecimalDurations = true, ImplicitSchemas = true, ReadsText = Db2Text.Read, WritesText = Db2Text.Write,
+                UniqueNulls = true, DropsReferences = true, IdentityStays = true, WholeAggregates = true, RemembersNumbers = true, Functions = Db2Functions.Bind, Views = Db2Catalog.Find
+            }; }
 
-        public static readonly Dialect SqlServer = new(DnpDialect.SqlServer, "SQLSERVER")
-        {
-            TSql = true, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "dbo", Strings = SqlValue.Padded | SqlValue.NoCase | SqlValue.Guids, Functions = SqlServerFunctions.Bind, Views = SqlServerCatalog.Find, ConvertsImplicitly = true, UniqueNulls = true, WholeAggregates = true, RemembersNumbers = true
-        };
+        public static Dialect SqlServer => SqlServer_.Value;
+        private static class SqlServer_ { public static readonly Dialect Value = new(DnpDialect.SqlServer, "SQLSERVER")
+            {
+                TSql = true, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "dbo", Strings = SqlValue.Padded | SqlValue.NoCase | SqlValue.Guids, Functions = SqlServerFunctions.Bind, Views = SqlServerCatalog.Find, ConvertsImplicitly = true, UniqueNulls = true, WholeAggregates = true, RemembersNumbers = true
+            }; }
 
-        public static readonly Dialect PostgreSql = new(DnpDialect.PostgreSql, "POSTGRESQL")
-        {
-            Postgres = true, LowerNames = true, DefaultSchema = "public", NullsHigh = true, Strings = SqlValue.Linguistic, RemembersNumbers = true, IdentityStays = true, Views = PostgreSqlCatalog.Find
-        };
+        public static Dialect PostgreSql => PostgreSql_.Value;
+        private static class PostgreSql_ { public static readonly Dialect Value = new(DnpDialect.PostgreSql, "POSTGRESQL")
+            {
+                Postgres = true, LowerNames = true, DefaultSchema = "public", NullsHigh = true, Strings = SqlValue.Linguistic, RemembersNumbers = true, IdentityStays = true, Views = PostgreSqlCatalog.Find
+            }; }
 
-        public static readonly Dialect MySqlServer = OfMySql(LexModes.None);
+        public static Dialect MySqlServer => MySqlServer_.Value;
+        private static class MySqlServer_ { public static readonly Dialect Value = OfMySql(LexModes.None); }
 
-        private static readonly Dialect[] MySqlModes = [MySqlServer, .. Enumerable.Range(1, 7).Select(m => OfMySql((LexModes)m))];
+        private static Dialect[] MySqlModes => MySqlModes_.Value;
+        private static class MySqlModes_ { public static readonly Dialect[] Value = [MySqlServer, .. Enumerable.Range(1, 7).Select(m => OfMySql((LexModes)m))]; }
 
         private static Dialect OfMySql(LexModes modes) => new(DnpDialect.MySql, "MYSQL")
         {
             MySql = true, Modes = modes, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "main", Strings = SqlValue.MySql, RemembersNumbers = true, Functions = MySqlFunctions.Bind
         };
 
-        public static readonly Dialect OracleServer = new(DnpDialect.Oracle, "ORACLE")
-        {
-            Oracle = true, DefaultSchema = "MAIN", NullsHigh = true, EmptyIsNull = true, RemembersNumbers = true, IdentityStays = true, Functions = OracleFunctions.Bind, Views = OracleCatalog.Find
-        };
+        public static Dialect OracleServer => OracleServer_.Value;
+        private static class OracleServer_ { public static readonly Dialect Value = new(DnpDialect.Oracle, "ORACLE")
+            {
+                Oracle = true, DefaultSchema = "MAIN", NullsHigh = true, EmptyIsNull = true, RemembersNumbers = true, IdentityStays = true, Functions = OracleFunctions.Bind, Views = OracleCatalog.Find
+            }; }
 
-        public static readonly Dialect DuckDbServer = new(DnpDialect.DuckDb, "DUCKDB")
-        {
-            Duck = true, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "main", RemembersNumbers = true, IdentityStays = true, Functions = DuckDbFunctions.Bind
-        };
+        public static Dialect DuckDbServer => DuckDbServer_.Value;
+        private static class DuckDbServer_ { public static readonly Dialect Value = new(DnpDialect.DuckDb, "DUCKDB")
+            {
+                Duck = true, Names = StringComparer.OrdinalIgnoreCase, DefaultSchema = "main", RemembersNumbers = true, IdentityStays = true, Functions = DuckDbFunctions.Bind
+            }; }
 
-        public static readonly Dialect FirebirdServer = new(DnpDialect.Firebird, "FIREBIRD")
-        {
-            Firebird = true, Strings = SqlValue.Padded, RemembersNumbers = true, IdentityStays = true, Functions = FirebirdFunctions.Bind, Views = FirebirdCatalog.Find
-        };
+        public static Dialect FirebirdServer => FirebirdServer_.Value;
+        private static class FirebirdServer_ { public static readonly Dialect Value = new(DnpDialect.Firebird, "FIREBIRD")
+            {
+                Firebird = true, Strings = SqlValue.Padded, RemembersNumbers = true, IdentityStays = true, Functions = FirebirdFunctions.Bind, Views = FirebirdCatalog.Find
+            }; }
 
-        private static readonly Dialect[] All = [Iso, Db2, SqlServer, PostgreSql, MySqlServer, OracleServer, DuckDbServer, FirebirdServer];
+        private static Dialect[] All => All_.Value;
+        private static class All_ { public static readonly Dialect[] Value = [Iso, Db2, SqlServer, PostgreSql, MySqlServer, OracleServer, DuckDbServer, FirebirdServer]; }
 
         private Dialect(DnpDialect id, string name) => (Id, Name) = (id, name);
 
@@ -166,7 +176,7 @@ namespace DoughnutsPublishing.DnPDB.Engine
         /// <summary>Finds a system view by schema and name.</summary>
         public Func<string, string, Information?>? Views { get; private init; }
 
-        public static Dialect Of(DnpDialect id) => Array.Find(All, d => d.Id == id) ?? throw new ArgumentOutOfRangeException(nameof(id), id, "Unknown dialect.");
+        public static Dialect Of(DnpDialect id) => id == DnpDialect.Iso ? Iso : Array.Find(All, d => d.Id == id) ?? throw new ArgumentOutOfRangeException(nameof(id), id, "Unknown dialect.");
         public static Dialect? Find(string name) => Array.Find(All, d => d.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
         public static string Known => string.Join(", ", All.Select(d => d.Name));
 

@@ -17,7 +17,7 @@ internal sealed partial class Session
 
     // ---- Variables
 
-    private readonly Dictionary<string, (SqlValue Value, SqlType Type)> _variables = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, (SqlValue Value, SqlType Type)> _variables => field ??= new(StringComparer.OrdinalIgnoreCase);
 
     public (SqlValue Value, SqlType Type) Variable(string name) => _variables.TryGetValue(name, out var v) ? v : (SqlValue.Null, SqlType.VarChar);
 
@@ -107,25 +107,33 @@ internal sealed partial class Session
 
     // ---- Settings
 
-    private static readonly Dictionary<string, object> MySettings = new()
+    private static Dictionary<string, object> MySettings => MySettings_.All;
+    private static class MySettings_
     {
-        ["autocommit"] = 1L, ["foreign_key_checks"] = 1L, ["unique_checks"] = 1L, ["sql_notes"] = 1L, ["sql_warnings"] = 0L, ["sql_safe_updates"] = 0L, ["sql_auto_is_null"] = 0L, ["big_tables"] = 0L, ["sql_quote_show_create"] = 1L,
-        ["sql_mode"] = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION",
-        ["time_zone"] = "SYSTEM", ["system_time_zone"] = "UTC", ["version"] = "9.7.0", ["version_comment"] = "DnPDB", ["version_compile_os"] = "", ["version_compile_machine"] = "", ["protocol_version"] = 10L, ["hostname"] = "localhost", ["port"] = 0L,
-        ["license"] = "", ["datadir"] = "", ["basedir"] = "", ["socket"] = "", ["server_id"] = 1L, ["server_uuid"] = "00000000-0000-0000-0000-000000000000", ["init_connect"] = "", ["event_scheduler"] = "OFF", ["performance_schema"] = 0L,
-        ["character_set_client"] = "utf8mb4", ["character_set_connection"] = "utf8mb4", ["character_set_results"] = "utf8mb4", ["character_set_server"] = "utf8mb4", ["character_set_database"] = "utf8mb4", ["character_set_system"] = "utf8mb3",
-        ["collation_connection"] = "utf8mb4_0900_ai_ci", ["collation_server"] = "utf8mb4_0900_ai_ci", ["collation_database"] = "utf8mb4_0900_ai_ci", ["default_collation_for_utf8mb4"] = "utf8mb4_0900_ai_ci",
-        ["lower_case_table_names"] = 2L, ["lower_case_file_system"] = 1L, ["max_allowed_packet"] = 67108864L, ["net_buffer_length"] = 16384L, ["net_write_timeout"] = 60L, ["net_read_timeout"] = 30L, ["wait_timeout"] = 28800L, ["interactive_timeout"] = 28800L,
-        ["lock_wait_timeout"] = 31536000L, ["innodb_lock_wait_timeout"] = 50L, ["max_execution_time"] = 0L, ["group_concat_max_len"] = 1024L, ["sql_select_limit"] = 18446744073709551615m, ["max_connections"] = 151L, ["max_sp_recursion_depth"] = 0L,
-        ["cte_max_recursion_depth"] = 1000L, ["auto_increment_increment"] = 1L, ["auto_increment_offset"] = 1L, ["div_precision_increment"] = 4L, ["default_week_format"] = 0L, ["lc_time_names"] = "en_US", ["lc_messages"] = "en_US",
-        ["default_storage_engine"] = "InnoDB", ["default_tmp_storage_engine"] = "InnoDB", ["explicit_defaults_for_timestamp"] = 1L, ["transaction_isolation"] = "REPEATABLE-READ", ["transaction_read_only"] = 0L, ["completion_type"] = "NO_CHAIN",
-        ["log_bin"] = 0L, ["sql_log_bin"] = 1L, ["log_bin_trust_function_creators"] = 0L, ["innodb_strict_mode"] = 1L, ["optimizer_switch"] = "", ["tmp_table_size"] = 16777216L, ["max_heap_table_size"] = 16777216L, ["sort_buffer_size"] = 262144L,
-        ["join_buffer_size"] = 262144L, ["read_buffer_size"] = 131072L, ["innodb_version"] = "9.7.0", ["have_ssl"] = "DISABLED", ["identity"] = 0L, ["last_insert_id"] = 0L, ["insert_id"] = 0L, ["warning_count"] = 0L, ["error_count"] = 0L, ["timestamp"] = 0d,
-        ["information_schema_stats_expiry"] = 86400L, ["sql_require_primary_key"] = 0L, ["gtid_purged"] = "", ["gtid_mode"] = "OFF", ["gtid_next"] = "AUTOMATIC", ["sql_generate_invisible_primary_key"] = 0L, ["block_encryption_mode"] = "aes-128-ecb"
-    };
+        public static readonly Dictionary<string, object> All = new()
+        {
+            ["autocommit"] = 1L, ["foreign_key_checks"] = 1L, ["unique_checks"] = 1L, ["sql_notes"] = 1L, ["sql_warnings"] = 0L, ["sql_safe_updates"] = 0L, ["sql_auto_is_null"] = 0L, ["big_tables"] = 0L, ["sql_quote_show_create"] = 1L,
+            ["sql_mode"] = UsualMode,
+            ["time_zone"] = "SYSTEM", ["system_time_zone"] = "UTC", ["version"] = "9.7.0", ["version_comment"] = "DnPDB", ["version_compile_os"] = "", ["version_compile_machine"] = "", ["protocol_version"] = 10L, ["hostname"] = "localhost", ["port"] = 0L,
+            ["license"] = "", ["datadir"] = "", ["basedir"] = "", ["socket"] = "", ["server_id"] = 1L, ["server_uuid"] = "00000000-0000-0000-0000-000000000000", ["init_connect"] = "", ["event_scheduler"] = "OFF", ["performance_schema"] = 0L,
+            ["character_set_client"] = "utf8mb4", ["character_set_connection"] = "utf8mb4", ["character_set_results"] = "utf8mb4", ["character_set_server"] = "utf8mb4", ["character_set_database"] = "utf8mb4", ["character_set_system"] = "utf8mb3",
+            ["collation_connection"] = "utf8mb4_0900_ai_ci", ["collation_server"] = "utf8mb4_0900_ai_ci", ["collation_database"] = "utf8mb4_0900_ai_ci", ["default_collation_for_utf8mb4"] = "utf8mb4_0900_ai_ci",
+            ["lower_case_table_names"] = 2L, ["lower_case_file_system"] = 1L, ["max_allowed_packet"] = 67108864L, ["net_buffer_length"] = 16384L, ["net_write_timeout"] = 60L, ["net_read_timeout"] = 30L, ["wait_timeout"] = 28800L, ["interactive_timeout"] = 28800L,
+            ["lock_wait_timeout"] = 31536000L, ["innodb_lock_wait_timeout"] = 50L, ["max_execution_time"] = 0L, ["group_concat_max_len"] = 1024L, ["sql_select_limit"] = 18446744073709551615m, ["max_connections"] = 151L, ["max_sp_recursion_depth"] = 0L,
+            ["cte_max_recursion_depth"] = 1000L, ["auto_increment_increment"] = 1L, ["auto_increment_offset"] = 1L, ["div_precision_increment"] = 4L, ["default_week_format"] = 0L, ["lc_time_names"] = "en_US", ["lc_messages"] = "en_US",
+            ["default_storage_engine"] = "InnoDB", ["default_tmp_storage_engine"] = "InnoDB", ["explicit_defaults_for_timestamp"] = 1L, ["transaction_isolation"] = "REPEATABLE-READ", ["transaction_read_only"] = 0L, ["completion_type"] = "NO_CHAIN",
+            ["log_bin"] = 0L, ["sql_log_bin"] = 1L, ["log_bin_trust_function_creators"] = 0L, ["innodb_strict_mode"] = 1L, ["optimizer_switch"] = "", ["tmp_table_size"] = 16777216L, ["max_heap_table_size"] = 16777216L, ["sort_buffer_size"] = 262144L,
+            ["join_buffer_size"] = 262144L, ["read_buffer_size"] = 131072L, ["innodb_version"] = "9.7.0", ["have_ssl"] = "DISABLED", ["identity"] = 0L, ["last_insert_id"] = 0L, ["insert_id"] = 0L, ["warning_count"] = 0L, ["error_count"] = 0L, ["timestamp"] = 0d,
+            ["information_schema_stats_expiry"] = 86400L, ["sql_require_primary_key"] = 0L, ["gtid_purged"] = "", ["gtid_mode"] = "OFF", ["gtid_next"] = "AUTOMATIC", ["sql_generate_invisible_primary_key"] = 0L, ["block_encryption_mode"] = "aes-128-ecb"
+        };
+    }
 
     // The settings that say what the server is, and cannot be set
-    private static readonly HashSet<string> Fixed_ = ["version", "version_comment", "hostname", "port", "datadir", "basedir", "socket", "license", "lower_case_table_names", "system_time_zone", "innodb_version", "protocol_version", "warning_count", "error_count"];
+    private static HashSet<string> Fixed_ => Fixed__.All;
+    private static class Fixed__
+    {
+        public static readonly HashSet<string> All = ["version", "version_comment", "hostname", "port", "datadir", "basedir", "socket", "license", "lower_case_table_names", "system_time_zone", "innodb_version", "protocol_version", "warning_count", "error_count"];
+    }
 
     private readonly Dictionary<string, object> _own = [];
     // Whether the level was set. MySQL begins with another one than DnPDB.
@@ -162,16 +170,21 @@ internal sealed partial class Session
         (s.Key, SettingMy(s.Key) is var v && s.Value is long && Switches.Contains(s.Key) ? v.Bits != 0 ? "ON" : "OFF" : MySqlText.Text(v, MySqlText.TypeOf(v))));
 
     // The settings that are on or off
-    private static readonly HashSet<string> Switches =
-    [
-        "autocommit", "foreign_key_checks", "unique_checks", "sql_notes", "sql_warnings", "sql_safe_updates", "sql_auto_is_null", "big_tables", "sql_quote_show_create", "lower_case_file_system", "explicit_defaults_for_timestamp", "transaction_read_only",
-        "log_bin", "sql_log_bin", "log_bin_trust_function_creators", "innodb_strict_mode", "sql_require_primary_key", "sql_generate_invisible_primary_key"
-    ];
+    private static HashSet<string> Switches => Switches_.All;
+    private static class Switches_
+    {
+        public static readonly HashSet<string> All =
+        [
+            "autocommit", "foreign_key_checks", "unique_checks", "sql_notes", "sql_warnings", "sql_safe_updates", "sql_auto_is_null", "big_tables", "sql_quote_show_create", "lower_case_file_system", "explicit_defaults_for_timestamp", "transaction_read_only",
+            "log_bin", "sql_log_bin", "log_bin_trust_function_creators", "innodb_strict_mode", "sql_require_primary_key", "sql_generate_invisible_primary_key"
+        ];
+    }
 
     /// <summary>What went wrong with the last statement, for SHOW WARNINGS.</summary>
     public DnpDbException? FailedMy { get; set; }
 
-    private string _mode = (string)MySettings["sql_mode"];
+    private const string UsualMode = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
+    private string _mode = UsualMode;
 
     /// <summary>Whether values that do not fit are errors when data is changed.</summary>
     public bool IsStrict { get; private set; } = true;
@@ -181,18 +194,26 @@ internal sealed partial class Session
     /// <summary>Whether foreign keys are not looked at, as while loading data.</summary>
     public bool SkipsReferences => Dialect.MySql && _own.TryGetValue("foreign_key_checks", out var on) && on is 0L;
 
-    private static readonly Dictionary<string, string> Combined = new()
+    private static Dictionary<string, string> Combined => Combined_.All;
+    private static class Combined_
     {
-        ["ANSI"] = "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ONLY_FULL_GROUP_BY,ANSI",
-        ["TRADITIONAL"] = "STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,TRADITIONAL,NO_ENGINE_SUBSTITUTION"
-    };
+        public static readonly Dictionary<string, string> All = new()
+        {
+            ["ANSI"] = "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ONLY_FULL_GROUP_BY,ANSI",
+            ["TRADITIONAL"] = "STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,TRADITIONAL,NO_ENGINE_SUBSTITUTION"
+        };
+    }
 
     // In the order in which MySQL shows them
-    private static readonly string[] Modes =
-    [
-        "REAL_AS_FLOAT", "PIPES_AS_CONCAT", "ANSI_QUOTES", "IGNORE_SPACE", "ONLY_FULL_GROUP_BY", "NO_UNSIGNED_SUBTRACTION", "NO_DIR_IN_CREATE", "ANSI", "NO_AUTO_VALUE_ON_ZERO", "NO_BACKSLASH_ESCAPES", "STRICT_TRANS_TABLES", "STRICT_ALL_TABLES",
-        "NO_ZERO_IN_DATE", "NO_ZERO_DATE", "ALLOW_INVALID_DATES", "ERROR_FOR_DIVISION_BY_ZERO", "TRADITIONAL", "HIGH_NOT_PRECEDENCE", "NO_ENGINE_SUBSTITUTION", "PAD_CHAR_TO_FULL_LENGTH", "TIME_TRUNCATE_FRACTIONAL"
-    ];
+    private static string[] Modes => Modes_.All;
+    private static class Modes_
+    {
+        public static readonly string[] All =
+        [
+            "REAL_AS_FLOAT", "PIPES_AS_CONCAT", "ANSI_QUOTES", "IGNORE_SPACE", "ONLY_FULL_GROUP_BY", "NO_UNSIGNED_SUBTRACTION", "NO_DIR_IN_CREATE", "ANSI", "NO_AUTO_VALUE_ON_ZERO", "NO_BACKSLASH_ESCAPES", "STRICT_TRANS_TABLES", "STRICT_ALL_TABLES",
+            "NO_ZERO_IN_DATE", "NO_ZERO_DATE", "ALLOW_INVALID_DATES", "ERROR_FOR_DIVISION_BY_ZERO", "TRADITIONAL", "HIGH_NOT_PRECEDENCE", "NO_ENGINE_SUBSTITUTION", "PAD_CHAR_TO_FULL_LENGTH", "TIME_TRUNCATE_FRACTIONAL"
+        ];
+    }
 
     private void SetMode(string text)
     {

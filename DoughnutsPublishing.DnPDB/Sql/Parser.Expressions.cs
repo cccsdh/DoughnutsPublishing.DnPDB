@@ -27,7 +27,20 @@ internal sealed partial class Parser
         return Try("NOT") ? new NotExpr(ParseNot()) { Pos = position } : ParsePredicate();
     }
 
-    private static readonly Dictionary<string, BinOp> Comparisons = new() { ["="] = BinOp.Eq, ["<>"] = BinOp.Ne, ["<"] = BinOp.Lt, ["<="] = BinOp.Le, [">"] = BinOp.Gt, [">="] = BinOp.Ge };
+    private static bool IsComparison(string symbol, out BinOp op)
+    {
+        (var known, op) = symbol switch
+        {
+            "=" => (true, BinOp.Eq),
+            "<>" => (true, BinOp.Ne),
+            "<" => (true, BinOp.Lt),
+            "<=" => (true, BinOp.Le),
+            ">" => (true, BinOp.Gt),
+            ">=" => (true, BinOp.Ge),
+            _ => (false, default)
+        };
+        return known;
+    }
 
     private Expr ParsePredicate()
     {
@@ -36,7 +49,7 @@ internal sealed partial class Parser
         while (true)
         {
             var position = Current.Start;
-            if (Current.Kind == TokenKind.Symbol && Comparisons.TryGetValue(Current.Text, out var op))
+            if (Current.Kind == TokenKind.Symbol && IsComparison(Current.Text, out var op))
             {
                 _i++;
                 if ((Is("ALL") || Is("ANY") || Is("SOME")) && IsSymbolAt(1, "("))

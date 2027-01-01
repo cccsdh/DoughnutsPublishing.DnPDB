@@ -180,25 +180,25 @@ Your code still opens a `DnpDbConnection`. [docs/dialects.md](https://github.com
 
 ## Speed
 
-Compared with SQLite (`Microsoft.Data.Sqlite` 10.0.16), both in memory, Release build, on an AMD Threadripper 2970WX. Medians of five runs, December 2026:
+Compared with SQLite (`Microsoft.Data.Sqlite` 10.0.16), both in memory, Release build, on an AMD Threadripper 2970WX. Medians of five runs, January 2027:
 
 | | DnPDB | SQLite |
 |---|---|---|
-| Find a row by primary key | 1.1 µs | 2.2 µs |
-| Find 20 rows by an index | 7.2 µs | 24.1 µs |
-| Insert a row, one transaction each | 2.9 µs | 3.7 µs |
-| Insert 1000 rows, one transaction | 2.9 ms | 1.8 ms |
-| Update a row by primary key | 3.7 µs | 2.1 µs |
-| Read 20,000 rows | 2.7 ms | 17.0 ms |
-| Group 20,000 rows | 3.0 ms | 3.0 ms |
-| Join 20,000 rows with 1,000, and sum | 6.5 ms | 8.8 ms |
-| Sort 20,000 rows, take 10 | 1.7 ms | 2.1 ms |
-| First connection and table in a new process | 111 ms | 71 ms |
+| Find a row by primary key | 1.0 µs | 1.9 µs |
+| Find 20 rows by an index | 6.3 µs | 18.0 µs |
+| Insert a row, one transaction each | 1.4 µs | 3.2 µs |
+| Insert 1000 rows, one transaction | 1.3 ms | 1.7 ms |
+| Update a row by primary key | 1.8 µs | 1.8 µs |
+| Read 20,000 rows | 3.5 ms | 15.8 ms |
+| Group 20,000 rows | 2.6 ms | 2.8 ms |
+| Join 20,000 rows with 1,000, and sum | 6.5 ms | 8.5 ms |
+| Sort 20,000 rows, take 10 | 1.2 ms | 1.9 ms |
+| First connection and table in a new process | 114 ms | 66 ms |
 
 The first use in a process is slower than the 50 ms that was the aim. Nearly all of it is .NET compiling the engine's code, so it happens once
-per process. An application published with `PublishReadyToRun` was about a quarter faster at this.
+per process. An application published with `PublishReadyToRun` was about a third faster at this.
 
-The engine is one assembly of 2.1 MB.
+The engine is one assembly of 4.8 MB.
 
 Through a server on the same computer, each command takes about 0.4 ms more, and opening a connection about 0.5 ms.
 

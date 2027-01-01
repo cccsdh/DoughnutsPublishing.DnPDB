@@ -10,14 +10,30 @@ internal sealed partial class Session
     public int? Touched { get; set; }
     public PsTable? BulkCounts { get; set; }
     public PsTable? BulkErrors { get; set; }
-    public static readonly PsShape CountsShape = new("SQL%BULK_ROWCOUNT", PsKind.Indexed) { Element = SqlType.Number, Key = OracleText.Whole };
-    public static readonly PsShape ErrorsShape = new("SQL%BULK_EXCEPTIONS", PsKind.Table)
+    public static PsShape CountsShape => CountsShape_.All;
+    private static class CountsShape_
     {
-        Element = new SqlType(SqlTypeCode.Array) { Variant = Variant.Row, Fields = [new Col("ERROR_INDEX", SqlType.Number), new Col("ERROR_CODE", SqlType.Number)] }
-    };
+        public static readonly PsShape All = new("SQL%BULK_ROWCOUNT", PsKind.Indexed) { Element = SqlType.Number, Key = OracleText.Whole };
+    }
+    public static PsShape ErrorsShape => ErrorsShape_.All;
+    private static class ErrorsShape_
+    {
+        public static readonly PsShape All = new("SQL%BULK_EXCEPTIONS", PsKind.Table)
+        {
+            Element = new SqlType(SqlTypeCode.Array) { Variant = Variant.Row, Fields = [new Col("ERROR_INDEX", SqlType.Number), new Col("ERROR_CODE", SqlType.Number)] }
+        };
+    }
 
-    public static readonly SqlType CountsType = new(SqlTypeCode.Array) { Variant = Variant.Collection, Element = SqlType.Number, Shape = CountsShape };
-    public static readonly SqlType ErrorsType = new(SqlTypeCode.Array) { Variant = Variant.Collection, Element = ErrorsShape.Element, Shape = ErrorsShape };
+    public static SqlType CountsType => CountsType_.All;
+    private static class CountsType_
+    {
+        public static readonly SqlType All = new(SqlTypeCode.Array) { Variant = Variant.Collection, Element = SqlType.Number, Shape = CountsShape };
+    }
+    public static SqlType ErrorsType => ErrorsType_.All;
+    private static class ErrorsType_
+    {
+        public static readonly SqlType All = new(SqlTypeCode.Array) { Variant = Variant.Collection, Element = ErrorsShape.Element, Shape = ErrorsShape };
+    }
 
     // ---- A block of a client
 
@@ -46,7 +62,11 @@ internal sealed partial class Session
         return tx;
     }
 
-    private Start StartHere() => new(_tx!, _tx!.Work, _tx.Log?.Count ?? 0, _temporary);
+    private Start StartHere()
+    {
+        _tx!.Work?.Hold();
+        return new(_tx!, _tx!.Work, _tx.Log?.Count ?? 0, _temporary);
+    }
 
     private void BackTo(Start s)
     {
@@ -263,7 +283,7 @@ internal sealed partial class Session
 
     // ---- Packages
 
-    private readonly Dictionary<string, (UnitDef Spec, UnitDef? Body, PsFrame Frame)> _packages = [];
+    private Dictionary<string, (UnitDef Spec, UnitDef? Body, PsFrame Frame)> _packages => field ??= [];
 
     /// <summary>The variables that a package has in this session. The first use makes it ready.</summary>
     public PsFrame PackageOf(PsUnitCode code, Ctx c)
@@ -352,7 +372,7 @@ internal sealed partial class Session
 
     // ---- What built-in packages keep for a session
 
-    public Random Random { get; set; } = new();
+    public Random Random { get => field ??= new(); set; }
     /// <summary>What DBMS_APPLICATION_INFO and DBMS_SESSION note.</summary>
     public Dictionary<string, SqlValue> Notes { get; } = [];
     public void SetNls(string name, string value) => SetOra([(name.ToUpperInvariant(), value)]);

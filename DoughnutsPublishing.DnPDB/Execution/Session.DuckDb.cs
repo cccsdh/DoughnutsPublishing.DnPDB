@@ -80,17 +80,21 @@ internal sealed partial class Session
     // ---- Settings
 
     // Those that DuckDB has, with their types. Most of them change nothing here.
-    private static readonly Dictionary<string, (SqlType Type, string? Value)> DuckSettings = new()
+    private static Dictionary<string, (SqlType Type, string? Value)> DuckSettings => DuckSettings_.All;
+    private static class DuckSettings_
     {
-        ["timezone"] = (SqlType.VarChar, null), ["default_null_order"] = (SqlType.VarChar, "NULLS_LAST"), ["default_order"] = (SqlType.VarChar, "ASCENDING"), ["error_on_division_by_zero"] = (SqlType.Boolean, "true"), ["search_path"] = (SqlType.VarChar, ""),
-        ["schema"] = (SqlType.VarChar, "main"), ["threads"] = (SqlType.BigInt, Environment.ProcessorCount.ToString()), ["worker_threads"] = (SqlType.BigInt, Environment.ProcessorCount.ToString()), ["memory_limit"] = (SqlType.VarChar, "25.0 GiB"), ["max_memory"] = (SqlType.VarChar, "25.0 GiB"),
-        ["access_mode"] = (SqlType.VarChar, "automatic"), ["enable_external_access"] = (SqlType.Boolean, "true"), ["preserve_insertion_order"] = (SqlType.Boolean, "true"), ["preserve_identifier_case"] = (SqlType.Boolean, "true"), ["enable_progress_bar"] = (SqlType.Boolean, "false"),
-        ["temp_directory"] = (SqlType.VarChar, ".tmp"), ["max_temp_directory_size"] = (SqlType.VarChar, "90% of available disk space"), ["lambda_syntax"] = (SqlType.VarChar, "DEFAULT"), ["scalar_subquery_error_on_multiple_rows"] = (SqlType.Boolean, "true"), ["integer_division"] = (SqlType.Boolean, "false"),
-        ["old_implicit_casting"] = (SqlType.Boolean, "false"), ["ieee_floating_point_ops"] = (SqlType.Boolean, "true"), ["calendar"] = (SqlType.VarChar, "gregorian"), ["default_collation"] = (SqlType.VarChar, ""), ["autoinstall_known_extensions"] = (SqlType.Boolean, "true"), ["autoload_known_extensions"] = (SqlType.Boolean, "true"),
-        ["checkpoint_threshold"] = (SqlType.VarChar, "16.0 MiB"), ["wal_autocheckpoint"] = (SqlType.VarChar, "16.0 MiB"), ["max_expression_depth"] = (DuckDbText.Ubigint, "1000"), ["pivot_limit"] = (DuckDbText.Ubigint, "100000"), ["file_search_path"] = (SqlType.VarChar, ""), ["home_directory"] = (SqlType.VarChar, ""),
-        ["order_by_non_integer_literal"] = (SqlType.Boolean, "false"), ["regex_match_operator_semantics"] = (SqlType.VarChar, "partial"), ["arrow_large_buffer_size"] = (SqlType.Boolean, "false"), ["enable_object_cache"] = (SqlType.Boolean, "false"), ["enable_profiling"] = (SqlType.VarChar, null), ["log_query_path"] = (SqlType.VarChar, null),
-        ["lock_configuration"] = (SqlType.Boolean, "false"), ["immediate_transaction_mode"] = (SqlType.Boolean, "false"), ["legacy_disable_null_type"] = (SqlType.Boolean, "false"), ["default_transaction_invalidation_policy"] = (SqlType.VarChar, "ALL_ERRORS")
-    };
+        public static readonly Dictionary<string, (SqlType Type, string? Value)> All = new()
+        {
+            ["timezone"] = (SqlType.VarChar, null), ["default_null_order"] = (SqlType.VarChar, "NULLS_LAST"), ["default_order"] = (SqlType.VarChar, "ASCENDING"), ["error_on_division_by_zero"] = (SqlType.Boolean, "true"), ["search_path"] = (SqlType.VarChar, ""),
+            ["schema"] = (SqlType.VarChar, "main"), ["threads"] = (SqlType.BigInt, Environment.ProcessorCount.ToString()), ["worker_threads"] = (SqlType.BigInt, Environment.ProcessorCount.ToString()), ["memory_limit"] = (SqlType.VarChar, "25.0 GiB"), ["max_memory"] = (SqlType.VarChar, "25.0 GiB"),
+            ["access_mode"] = (SqlType.VarChar, "automatic"), ["enable_external_access"] = (SqlType.Boolean, "true"), ["preserve_insertion_order"] = (SqlType.Boolean, "true"), ["preserve_identifier_case"] = (SqlType.Boolean, "true"), ["enable_progress_bar"] = (SqlType.Boolean, "false"),
+            ["temp_directory"] = (SqlType.VarChar, ".tmp"), ["max_temp_directory_size"] = (SqlType.VarChar, "90% of available disk space"), ["lambda_syntax"] = (SqlType.VarChar, "DEFAULT"), ["scalar_subquery_error_on_multiple_rows"] = (SqlType.Boolean, "true"), ["integer_division"] = (SqlType.Boolean, "false"),
+            ["old_implicit_casting"] = (SqlType.Boolean, "false"), ["ieee_floating_point_ops"] = (SqlType.Boolean, "true"), ["calendar"] = (SqlType.VarChar, "gregorian"), ["default_collation"] = (SqlType.VarChar, ""), ["autoinstall_known_extensions"] = (SqlType.Boolean, "true"), ["autoload_known_extensions"] = (SqlType.Boolean, "true"),
+            ["checkpoint_threshold"] = (SqlType.VarChar, "16.0 MiB"), ["wal_autocheckpoint"] = (SqlType.VarChar, "16.0 MiB"), ["max_expression_depth"] = (DuckDbText.Ubigint, "1000"), ["pivot_limit"] = (DuckDbText.Ubigint, "100000"), ["file_search_path"] = (SqlType.VarChar, ""), ["home_directory"] = (SqlType.VarChar, ""),
+            ["order_by_non_integer_literal"] = (SqlType.Boolean, "false"), ["regex_match_operator_semantics"] = (SqlType.VarChar, "partial"), ["arrow_large_buffer_size"] = (SqlType.Boolean, "false"), ["enable_object_cache"] = (SqlType.Boolean, "false"), ["enable_profiling"] = (SqlType.VarChar, null), ["log_query_path"] = (SqlType.VarChar, null),
+            ["lock_configuration"] = (SqlType.Boolean, "false"), ["immediate_transaction_mode"] = (SqlType.Boolean, "false"), ["legacy_disable_null_type"] = (SqlType.Boolean, "false"), ["default_transaction_invalidation_policy"] = (SqlType.VarChar, "ALL_ERRORS")
+        };
+    }
 
     private ImmutableDictionary<string, string> _duck = ImmutableDictionary<string, string>.Empty;
 

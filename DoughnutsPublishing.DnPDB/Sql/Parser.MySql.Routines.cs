@@ -601,10 +601,14 @@ internal sealed partial class Parser
 
     private static QueryStatement MyValueOf(Expr e) => new(new Query(new SelectBody { Items = [new SelectItem(e, "value", false, null, e.Pos)], From = [] }));
 
-    private static readonly HashSet<string> Signalled =
-    [
-        "CLASS_ORIGIN", "SUBCLASS_ORIGIN", "MESSAGE_TEXT", "MYSQL_ERRNO", "CONSTRAINT_CATALOG", "CONSTRAINT_SCHEMA", "CONSTRAINT_NAME", "CATALOG_NAME", "SCHEMA_NAME", "TABLE_NAME", "COLUMN_NAME", "CURSOR_NAME"
-    ];
+    private static HashSet<string> Signalled => Signalled_.All;
+    private static class Signalled_
+    {
+        public static readonly HashSet<string> All =
+        [
+            "CLASS_ORIGIN", "SUBCLASS_ORIGIN", "MESSAGE_TEXT", "MYSQL_ERRNO", "CONSTRAINT_CATALOG", "CONSTRAINT_SCHEMA", "CONSTRAINT_NAME", "CATALOG_NAME", "SCHEMA_NAME", "TABLE_NAME", "COLUMN_NAME", "CURSOR_NAME"
+        ];
+    }
 
     private MySignal MySignalOf(bool again)
     {

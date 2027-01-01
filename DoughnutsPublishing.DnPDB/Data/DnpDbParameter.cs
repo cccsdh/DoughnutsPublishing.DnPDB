@@ -17,7 +17,7 @@ public sealed class DnpDbParameter : DbParameter
     public DnpDbParameter() { }
     public DnpDbParameter(string name, object? value) { ParameterName = name; Value = value; }
 
-    [AllowNull] public override string ParameterName { get => _name; set => _name = value ?? string.Empty; }
+    [AllowNull] public override string ParameterName { get => _name; set => (_name, _plain) = (value ?? string.Empty, null); }
     public override object? Value { get; set; }
     public override DbType DbType { get => _dbType ?? DbType.Object; set => _dbType = value == DbType.Object ? null : value; }
     public override void ResetDbType() => _dbType = null;
@@ -29,7 +29,9 @@ public sealed class DnpDbParameter : DbParameter
     public override ParameterDirection Direction { get; set; } = ParameterDirection.Input;
 
     internal DbType? Declared => _dbType;
-    internal string PlainName => _name.TrimStart('@', ':');
+    internal string PlainName => _plain ??= Plain(_name);
+    private string? _plain;
+    internal static string Plain(string name) => name.Length > 0 && name[0] is '@' or ':' ? name.TrimStart('@', ':') : name;
 }
 
 public sealed class DnpDbParameterCollection : DbParameterCollection
@@ -48,14 +50,31 @@ public sealed class DnpDbParameterCollection : DbParameterCollection
     public override bool Contains(string value) => IndexOf(value) >= 0;
     public override void CopyTo(Array array, int index) => ((ICollection)_items).CopyTo(array, index);
     public override IEnumerator GetEnumerator() => _items.GetEnumerator();
-    internal bool HasOutput => _items.Exists(p => p.Direction != ParameterDirection.Input);
+    internal bool HasOutput
+    {
+        get
+        {
+            foreach (var p in _items) if (p.Direction != ParameterDirection.Input) return true;
+            return false;
+        }
+    }
+    internal DnpDbParameter At(int index) => _items[index];
     internal int IndexOfReturnValue() => _items.FindIndex(p => p.Direction == ParameterDirection.ReturnValue);
     public override int IndexOf(object value) => value is DnpDbParameter p ? _items.IndexOf(p) : -1;
     public override int IndexOf(string parameterName)
     {
-        var name = parameterName.TrimStart('@', ':');
-        var exact = _items.FindIndex(p => p.PlainName == name);
-        return exact >= 0 ? exact : _items.FindIndex(p => p.PlainName.Equals(name, StringComparison.OrdinalIgnoreCase));
+        // Mostly it is written as it was when the parameter was made
+        for (var i = 0; i < _items.Count; i++) if (ReferenceEquals(_items[i].ParameterName, parameterName)) return First(i, _items[i].PlainName);
+        var name = DnpDbParameter.Plain(parameterName);
+        for (var i = 0; i < _items.Count; i++) if (_items[i].PlainName == name) return i;
+        for (var i = 0; i < _items.Count; i++) if (_items[i].PlainName.Equals(name, StringComparison.OrdinalIgnoreCase)) return i;
+        return -1;
+
+        int First(int found, string name)
+        {
+            for (var i = 0; i < found; i++) if (_items[i].PlainName == name) return i;
+            return found;
+        }
     }
     public override void Insert(int index, object value) => _items.Insert(index, Cast(value));
     public override void Remove(object value) => _items.Remove(Cast(value));

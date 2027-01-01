@@ -108,16 +108,20 @@ internal sealed partial class Session
 
     // ---- Settings
 
-    private static readonly ImmutableDictionary<string, string> Defaults = new Dictionary<string, string>
+    private static ImmutableDictionary<string, string> Defaults => Defaults_.All;
+    private static class Defaults_
     {
-        ["timezone"] = "UTC", ["search_path"] = "\"$user\", public", ["client_encoding"] = "UTF8", ["server_encoding"] = "UTF8", ["standard_conforming_strings"] = "on", ["datestyle"] = "ISO, MDY", ["intervalstyle"] = "postgres",
-        ["server_version"] = "18.0", ["server_version_num"] = "180000", ["application_name"] = "", ["bytea_output"] = "hex", ["statement_timeout"] = "0", ["lock_timeout"] = "0", ["idle_in_transaction_session_timeout"] = "0",
-        ["transaction_timeout"] = "0", ["row_security"] = "on", ["client_min_messages"] = "notice", ["extra_float_digits"] = "1", ["max_identifier_length"] = "63", ["integer_datetimes"] = "on", ["default_tablespace"] = "",
-        ["default_table_access_method"] = "heap", ["xmloption"] = "content", ["check_function_bodies"] = "on", ["default_transaction_isolation"] = "read committed", ["default_transaction_read_only"] = "off", ["session_replication_role"] = "origin",
-        ["work_mem"] = "4MB", ["maintenance_work_mem"] = "64MB", ["synchronous_commit"] = "on", ["enable_seqscan"] = "on", ["enable_indexscan"] = "on", ["jit"] = "on", ["escape_string_warning"] = "on", ["plpgsql.variable_conflict"] = "error"
-    }.ToImmutableDictionary();
+        public static readonly ImmutableDictionary<string, string> All = new Dictionary<string, string>
+        {
+            ["timezone"] = "UTC", ["search_path"] = "\"$user\", public", ["client_encoding"] = "UTF8", ["server_encoding"] = "UTF8", ["standard_conforming_strings"] = "on", ["datestyle"] = "ISO, MDY", ["intervalstyle"] = "postgres",
+            ["server_version"] = "18.0", ["server_version_num"] = "180000", ["application_name"] = "", ["bytea_output"] = "hex", ["statement_timeout"] = "0", ["lock_timeout"] = "0", ["idle_in_transaction_session_timeout"] = "0",
+            ["transaction_timeout"] = "0", ["row_security"] = "on", ["client_min_messages"] = "notice", ["extra_float_digits"] = "1", ["max_identifier_length"] = "63", ["integer_datetimes"] = "on", ["default_tablespace"] = "",
+            ["default_table_access_method"] = "heap", ["xmloption"] = "content", ["check_function_bodies"] = "on", ["default_transaction_isolation"] = "read committed", ["default_transaction_read_only"] = "off", ["session_replication_role"] = "origin",
+            ["work_mem"] = "4MB", ["maintenance_work_mem"] = "64MB", ["synchronous_commit"] = "on", ["enable_seqscan"] = "on", ["enable_indexscan"] = "on", ["jit"] = "on", ["escape_string_warning"] = "on", ["plpgsql.variable_conflict"] = "error"
+        }.ToImmutableDictionary();
+    }
 
-    private ImmutableDictionary<string, string> _settings = Defaults;
+    private ImmutableDictionary<string, string> _settings = database.Dialect.Postgres ? Defaults : ImmutableDictionary<string, string>.Empty;
 
     public IEnumerable<string> Settings => _settings.Keys.Order(StringComparer.Ordinal);
 

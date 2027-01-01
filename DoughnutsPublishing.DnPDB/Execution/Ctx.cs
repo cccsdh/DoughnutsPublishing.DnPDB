@@ -11,7 +11,10 @@ internal sealed class Ctx
     public required SqlValue[] Params;
     public required SqlValue[]?[] Rows;
     public required object?[] Cache;
-    public required DateTimeOffset Now;
+    /// <summary>The time of the statement, which is the same wherever it is asked for. Without one given, it is taken when first asked for.</summary>
+    public DateTimeOffset Now { get => Given ??= _statement?.Now ?? DateTimeOffset.UtcNow; set => Given = value; }
+    public DateTimeOffset? Given;
+    private Ctx? _statement;
     public CancellationToken Cancel;
     /// <summary>The types of the parameters, for definitions that hold a query.</summary>
     public SqlType[] Types = [];
@@ -20,6 +23,8 @@ internal sealed class Ctx
     /// <summary>What to read, if not Root: the data from before the statement, when WITH has changes.</summary>
     public Root? Before;
     public Root Seen => Before ?? Root;
+    /// <summary>Whether this is the whole statement, and not part of another that could still fail, such as that of a trigger.</summary>
+    public bool InPlace;
     /// <summary>Checks that wait for the end of the statement, if it has several changes.</summary>
     public List<Action>? Late;
     /// <summary>In MySQL, what becomes of values that do not fit.</summary>
@@ -44,7 +49,7 @@ internal sealed class Ctx
     /// <summary>A state for the rules of a table, whose only slot is the row being written.</summary>
     public Ctx ForRules(int cache) => new()
     {
-        Root = Root, Session = Session, Params = [], Rows = new SqlValue[]?[1], Cache = new object?[cache], Now = Now, Cancel = Cancel, Deadline = Deadline, Fit = Fit
+        Root = Root, Session = Session, Params = [], Rows = new SqlValue[]?[1], Cache = new object?[cache], _statement = this, Cancel = Cancel, Deadline = Deadline, Fit = Fit
     };
 }
 

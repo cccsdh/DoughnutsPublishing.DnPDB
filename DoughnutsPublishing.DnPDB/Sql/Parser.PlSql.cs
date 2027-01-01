@@ -13,10 +13,14 @@ internal sealed partial class Parser
         public bool InSql;
     }
 
-    private static readonly HashSet<string> PlSqlReserved = new(
-        ("ALL ALTER AND ANY AS ASC AT BEGIN BETWEEN BY CASE CHECK CLUSTERS CLUSTER COLAUTH COLUMNS COMPRESS CONNECT CRASH CREATE CURSOR DECLARE DEFAULT DESC DISTINCT DROP ELSE END EXCEPTION EXCLUSIVE FETCH FOR FROM " +
-         "FUNCTION GOTO GRANT GROUP HAVING IDENTIFIED IF IN INDEX INDEXES INSERT INTERSECT INTO IS LIKE LOCK MINUS MODE NOCOMPRESS NOT NOWAIT NULL OF ON OPTION OR ORDER OVERLAPS PROCEDURE PUBLIC RESOURCE REVOKE SELECT " +
-         "SHARE SIZE START SUBTYPE TABAUTH TABLE THEN TO TYPE UNION UNIQUE UPDATE VALUES VIEW VIEWS WHEN WHERE WITH").Split(' '));
+    private static HashSet<string> PlSqlReserved => PlSqlReserved_.All;
+    private static class PlSqlReserved_
+    {
+        public static readonly HashSet<string> All = new(
+            ("ALL ALTER AND ANY AS ASC AT BEGIN BETWEEN BY CASE CHECK CLUSTERS CLUSTER COLAUTH COLUMNS COMPRESS CONNECT CRASH CREATE CURSOR DECLARE DEFAULT DESC DISTINCT DROP ELSE END EXCEPTION EXCLUSIVE FETCH FOR FROM " +
+             "FUNCTION GOTO GRANT GROUP HAVING IDENTIFIED IF IN INDEX INDEXES INSERT INTERSECT INTO IS LIKE LOCK MINUS MODE NOCOMPRESS NOT NOWAIT NULL OF ON OPTION OR ORDER OVERLAPS PROCEDURE PUBLIC RESOURCE REVOKE SELECT " +
+             "SHARE SIZE START SUBTYPE TABAUTH TABLE THEN TO TYPE UNION UNIQUE UPDATE VALUES VIEW VIEWS WHEN WHERE WITH").Split(' '));
+    }
 
     private PsReading? _ps;
 
@@ -96,7 +100,11 @@ internal sealed partial class Parser
         return new BinaryExpr(BinOp.Eq, new ColumnExpr(["ROWID"]) { Pos = position }, new PsCurrentExpr(PsDotted("a cursor")) { Pos = position }) { Pos = position };
     }
 
-    private static readonly HashSet<string> UnitKinds = ["PROCEDURE", "FUNCTION", "PACKAGE", "TRIGGER", "TYPE"];
+    private static HashSet<string> UnitKinds => UnitKinds_.All;
+    private static class UnitKinds_
+    {
+        public static readonly HashSet<string> All = ["PROCEDURE", "FUNCTION", "PACKAGE", "TRIGGER", "TYPE"];
+    }
     private bool IsUnit => Current.Kind == TokenKind.Word && UnitKinds.Contains(Current.Text);
 
     // After CREATE OR REPLACE. What has an error goes to the next line with only a slash, and is kept as it is.
@@ -224,12 +232,20 @@ internal sealed partial class Parser
         return new PsRoutine(head, body) { Autonomous = body.Autonomous };
     }
 
-    private static readonly HashSet<string> Unconstrained = ["VARCHAR2", "VARCHAR", "NVARCHAR2", "CHAR", "NCHAR", "CHARACTER", "RAW", "STRING"];
-    private static readonly HashSet<string> SqlTypes =
-    [
-        "NUMBER", "NUMERIC", "DECIMAL", "DEC", "INTEGER", "INT", "SMALLINT", "FLOAT", "REAL", "DOUBLE", "BINARY_FLOAT", "BINARY_DOUBLE", "CHAR", "CHARACTER", "NCHAR", "NATIONAL", "VARCHAR2", "VARCHAR", "NVARCHAR2",
-        "LONG", "CLOB", "NCLOB", "BLOB", "RAW", "DATE", "TIMESTAMP", "INTERVAL", "BOOLEAN", "JSON", "XMLTYPE", "BFILE"
-    ];
+    private static HashSet<string> Unconstrained => Unconstrained_.All;
+    private static class Unconstrained_
+    {
+        public static readonly HashSet<string> All = ["VARCHAR2", "VARCHAR", "NVARCHAR2", "CHAR", "NCHAR", "CHARACTER", "RAW", "STRING"];
+    }
+    private static HashSet<string> SqlTypes => SqlTypes_.All;
+    private static class SqlTypes_
+    {
+        public static readonly HashSet<string> All =
+        [
+            "NUMBER", "NUMERIC", "DECIMAL", "DEC", "INTEGER", "INT", "SMALLINT", "FLOAT", "REAL", "DOUBLE", "BINARY_FLOAT", "BINARY_DOUBLE", "CHAR", "CHARACTER", "NCHAR", "NATIONAL", "VARCHAR2", "VARCHAR", "NVARCHAR2",
+            "LONG", "CLOB", "NCLOB", "BLOB", "RAW", "DATE", "TIMESTAMP", "INTERVAL", "BOOLEAN", "JSON", "XMLTYPE", "BFILE"
+        ];
+    }
 
     private PsType PsTypeOf(bool open = false)
     {
@@ -823,7 +839,11 @@ internal sealed partial class Parser
         }
     }
 
-    private static readonly HashSet<string> JsonMethods = ["NUMBER", "STRING", "DATE", "TIMESTAMP", "BOOLEAN", "SIZE", "TYPE", "LENGTH", "UPPER", "LOWER", "ABS", "CEILING", "FLOOR", "DOUBLE", "COUNT"];
+    private static HashSet<string> JsonMethods => JsonMethods_.All;
+    private static class JsonMethods_
+    {
+        public static readonly HashSet<string> All = ["NUMBER", "STRING", "DATE", "TIMESTAMP", "BOOLEAN", "SIZE", "TYPE", "LENGTH", "UPPER", "LOWER", "ABS", "CEILING", "FLOOR", "DOUBLE", "COUNT"];
+    }
 
     // pkg.f(x) and schema.pkg.f(x)
     private FunctionExpr? PsPathCall(List<string> parts, Token first)
