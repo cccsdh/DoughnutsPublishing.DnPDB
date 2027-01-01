@@ -399,7 +399,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
             Min = given.Contains("MIN") ? o.Min ?? low : old.Min, Max = given.Contains("MAX") ? o.Max ?? high : old.Max, State = old.State.Copy()
         };
         if (next.Min >= next.Max) throw Err.Make("2200H", "The minimum must be below the maximum.");
-        if (o.Restart) next.State.Restart(o.RestartWith ?? next.Start);
+        if (o.Restart) next.State.Restart((o.RestartWith ?? next.Start) + (s.IsGiven ? increment : 0));
         _root = _root.WithCatalog(Catalog.With(old.Schema, old.Name, next));
     }
 

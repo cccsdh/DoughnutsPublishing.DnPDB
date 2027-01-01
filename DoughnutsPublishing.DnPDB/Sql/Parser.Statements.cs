@@ -132,7 +132,7 @@ internal sealed partial class Parser
         var name = Name("a column name");
         // Some write the table's name in front
         string? table = null;
-        while (TrySymbol(".")) (table, name) = (name, _dialect.Db2Syntax || _dialect.TSql || _dialect.MySql || _dialect.Oracle ? Name("a column name") : throw Err.Syntax("Only the column name stands left of =.", position));
+        while (TrySymbol(".")) (table, name) = (name, _dialect.Db2Syntax || _dialect.TSql || _dialect.MySql || _dialect.Oracle || _dialect.Firebird ? Name("a column name") : throw Err.Syntax("Only the column name stands left of =.", position));
         if (_dialect.TSql && Current is { Kind: TokenKind.Symbol, Text: "+=" or "-=" or "*=" or "/=" or "%=" or "&=" or "|=" or "^=" } op) { _i++; return new Assignment([name], ParseExpr(), position) { Op = op.Text[..1] }; }
         if (!(_dialect.MySql && TrySymbol(":="))) ExpectSymbol("=");
         return new Assignment([name], ParseExprOrDefault(), position) { Table = table };

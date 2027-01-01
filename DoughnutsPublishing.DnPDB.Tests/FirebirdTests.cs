@@ -93,6 +93,47 @@ public class FirebirdTests
     }
 
     [TestMethod]
+    public void ChangesReturnRowsAndTakeParameters()
+    {
+        using var db = Open();
+        Scalar(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR(10))");
+        Assert.AreEqual(1, Scalar(db, "INSERT INTO t VALUES (@id, @v) RETURNING id", ("id", 1), ("v", "a")));
+        Assert.AreEqual("a", Scalar(db, "UPDATE OR INSERT INTO t (id, v) VALUES (@id, @v) RETURNING OLD.v", ("id", 1), ("v", "b")));
+        Assert.AreEqual("c", Scalar(db, "UPDATE OR INSERT INTO t (id, v) VALUES (@id, @v) MATCHING (id) RETURNING v", ("id", 2), ("v", "c")));
+        Assert.AreEqual(2, Scalar(db, "SELECT FIRST (@n) SKIP (@s) id FROM t ORDER BY id", ("n", 1), ("s", 1)));
+        Assert.AreEqual(2, Scalar(db, "SELECT id FROM t ORDER BY id ROWS @a TO @b", ("a", 2), ("b", 2)));
+        using var c = db.CreateCommand();
+        c.CommandText = "DELETE FROM t ORDER BY id ROWS 1";
+        Assert.AreEqual(1, c.ExecuteNonQuery());
+        Assert.AreEqual(1L, Scalar(db, "SELECT COUNT(*) FROM t"));
+    }
+
+    [TestMethod]
+    public void VariablesEndWithTheirTransactionOrSession()
+    {
+        using var db = Open();
+        const string read = "SELECT RDB$GET_CONTEXT('USER_TRANSACTION', 'a') FROM RDB$DATABASE", kept = "SELECT RDB$GET_CONTEXT('USER_SESSION', 'a') FROM RDB$DATABASE";
+        using (var tx = db.BeginTransaction())
+        {
+            Assert.AreEqual(0, In("SELECT RDB$SET_CONTEXT('USER_TRANSACTION', 'a', 'x') FROM RDB$DATABASE"));
+            Assert.AreEqual(0, In("SELECT RDB$SET_CONTEXT('USER_SESSION', 'a', 'y') FROM RDB$DATABASE"));
+            Assert.AreEqual("x", In(read));
+            tx.Commit();
+
+            object? In(string sql)
+            {
+                using var c = db.CreateCommand();
+                (c.CommandText, c.Transaction) = (sql, tx);
+                return c.ExecuteScalar();
+            }
+        }
+        Assert.AreEqual(DBNull.Value, Scalar(db, read));
+        Assert.AreEqual("y", Scalar(db, kept));
+        using var other = Open();
+        Assert.AreEqual(DBNull.Value, Scalar(other, kept));
+    }
+
+    [TestMethod]
     public void FilesRememberTheDialect()
     {
         var file = Path.Combine(Path.GetTempPath(), $"dnpdb_{Guid.NewGuid():N}.db");

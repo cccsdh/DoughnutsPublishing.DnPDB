@@ -80,3 +80,28 @@ internal sealed partial class Session
         }
     }
 }
+
+internal sealed partial class Session
+{
+    private Dictionary<string, string>? _ofSession, _ofTransaction;
+    private object? _whose;
+
+    /// <summary>RDB$SET_CONTEXT; whether the variable was there before. Those of a transaction go away with it.</summary>
+    public bool SetContext(string space, string name, string? value)
+    {
+        var all = ContextOf(space) ?? throw Err.Make("HY000", $"Invalid namespace name '{space}' passed to RDB$SET_CONTEXT").As(335544844);
+        var had = all.Remove(name);
+        if (value != null) all[name] = value;
+        return had;
+    }
+
+    public string? GetContext(string space, string name) => ContextOf(space)?.GetValueOrDefault(name);
+
+    private Dictionary<string, string>? ContextOf(string space)
+    {
+        if (space == "USER_SESSION") return _ofSession ??= [];
+        if (space != "USER_TRANSACTION") return null;
+        if (!ReferenceEquals(_whose, _tx)) (_whose, _ofTransaction) = (_tx, []);
+        return _ofTransaction ??= [];
+    }
+}

@@ -40,6 +40,7 @@ internal sealed partial class Binder
         var conditions = new List<X>();
         if (where != null) Split(Condition(where, scope, "WHERE"), conditions);
         var op = Plan(bound.Select(f => f.Rel).Aggregate((a, b) => new JoinRel(JoinKind.Inner, a, b, [])), conditions, SlotSet.Empty);
+        if (_dialect.Firebird) op = SomeFb(op, s, scope);
         var origin = target.Cols[^1].Origin!.Value;
         var table = target.Table ?? Table(new ObjectName(origin.Schema, origin.Table), s.Pos);
         scope.Place = "SET";
@@ -55,16 +56,19 @@ internal sealed partial class Binder
         var alias = s switch { UpdateStatement u => u.Alias, DeleteStatement d => d.Alias, MergeStatement m => m.Alias, _ => _dialect.Duck ? null : s.As };
         var shown = view?.Cols ?? ColsOf(t);
         var target = new Source(alias ?? view?.Def.Name ?? t.Name, alias == null ? view?.Def.Schema ?? t.Schema : null, current, shown) { Table = view == null ? t : null };
+        foreach (var brought in others) if (brought.Alias == Brought) foreach (var c in brought.Cols) brought.Hidden.Add(c.Name);
         List<Source> sources = s is MergeStatement ? [.. others, target] : [target, .. others];
         // DuckDB shows only the table itself
         if (_dialect.Duck) sources = [target];
-        else foreach (var (name, slot) in new[] { ("old", old), ("new", made) })
+        else foreach (var (name, slot) in _dialect.Firebird ? s is UpdateStatement or MergeStatement ? new[] { ("OLD", old), ("NEW", made) } : [] : new[] { ("old", old), ("new", made) })
         {
             if (sources.Exists(x => Same(x.Alias, name))) continue;
             var row = new Source(name, null, slot, Array.ConvertAll(shown, c => c with { Nullable = true }));
             foreach (var c in row.Cols) row.Hidden.Add(c.Name);
             sources.Add(row);
         }
+        if (_dialect.Firebird && s is MergeStatement && s.Output.Items.Exists(i => i.Star && i.Qualifier == null)
+            && Array.Find(shown, c => others.Exists(o => Array.Exists(o.Cols, x => Same(x.Name, c.Name) && !o.Hidden.Contains(x.Name)))) is { } both) throw Err.Make("42702", "Ambiguous field name " + both.Name);
         if (s is MergeStatement) MergeAction = new XCol(action, 0, SqlType.Clob, "merge_action");
         var (items, cols) = Items(s.Output.Items, new Scope(null, null) { Sources = sources, Place = "RETURNING" });
         MergeAction = null;

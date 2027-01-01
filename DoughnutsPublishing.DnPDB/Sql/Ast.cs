@@ -66,7 +66,12 @@ internal sealed record ExtractExpr(string Field, Expr E) : Expr { public overrid
 internal sealed record AtZoneExpr(Expr E, Expr? Zone) : Expr { public override IEnumerable<Expr> Kids => Zone == null ? [E] : [E, Zone]; }
 /// <summary>(a - b) DAY TO SECOND</summary>
 internal sealed record IntervalOfExpr(Expr E, SqlType Type) : Expr { public override IEnumerable<Expr> Kids => [E]; }
-internal sealed record NextValueExpr(ObjectName Sequence) : Expr;
+internal sealed record NextValueExpr(ObjectName Sequence) : Expr
+{
+    /// <summary>GEN_ID of Firebird, which adds this to the last number.</summary>
+    public Expr? Step { get; init; }
+    public override IEnumerable<Expr> Kids => Step == null ? [] : [Step];
+}
 /// <summary>The number that this session took from a sequence last.</summary>
 internal sealed record PreviousValueExpr(ObjectName Sequence) : Expr;
 internal sealed record OverlapsExpr(RowExpr L, RowExpr R) : Expr { public override IEnumerable<Expr> Kids => [L, R]; }
@@ -97,6 +102,8 @@ internal sealed record AnyArrayExpr(Expr E, string Op, bool All, bool Not, Expr 
 }
 internal sealed record FunctionExpr(string Name, List<Expr> Args) : Expr
 {
+    /// <summary>The name it gives to a column, if that is another.</summary>
+    public string? Shown { get; init; }
     /// <summary>The name as it was written, with its schema, for functions of a database's own.</summary>
     public ObjectName? Called { get; init; }
     /// <summary>In Oracle, the parts of a name such as package.function.</summary>
@@ -180,6 +187,7 @@ internal sealed record SelectBody : QueryBody
     public Expr? Having { get; init; }
     public Dictionary<string, WindowSpec>? Windows { get; init; }
     public TopClause? Top { get; init; }
+    public Expr? Skip { get; init; }
     /// <summary>The table to make, for SELECT INTO.</summary>
     public ObjectName? Into { get; init; }
     public ConnectClause? Connect { get; init; }
@@ -308,6 +316,8 @@ internal sealed record InsertStatement(ObjectName Table, List<string>? Columns, 
 {
     /// <summary>REPLACE of MySQL, and the names that it gives the columns of the new row.</summary>
     public bool Replaces { get; init; }
+    /// <summary>UPDATE OR INSERT of Firebird: the columns that find a row which is there; none for the primary key.</summary>
+    public List<string>? Matching { get; init; }
     public List<string>? AsColumns { get; init; }
     /// <summary>BY NAME of DuckDB: the columns of the query say where its values go.</summary>
     public bool ByName { get; init; }
@@ -322,11 +332,12 @@ internal sealed record Assignment(List<string> Columns, Expr Value, int Pos)
 }
 /// <summary>An expression that is bound already.</summary>
 internal sealed record BoundExpr(X X) : Expr { public string? Text { get; init; } }
-internal sealed record UpdateStatement(ObjectName Table, string? Alias, List<Assignment> Set, Expr? Where) : ChangeStatement { public List<SortItem>? OrderBy { get; init; } public Expr? Limit { get; init; } }
+internal sealed record UpdateStatement(ObjectName Table, string? Alias, List<Assignment> Set, Expr? Where) : ChangeStatement { public List<SortItem>? OrderBy { get; init; } public Expr? Limit { get; init; } public Expr? Skip { get; init; } }
 internal sealed record DeleteStatement(ObjectName Table, string? Alias, Expr? Where) : ChangeStatement
 {
     public List<SortItem>? OrderBy { get; init; }
     public Expr? Limit { get; init; }
+    public Expr? Skip { get; init; }
     /// <summary>The tables whose rows go, if several are joined.</summary>
     public List<ObjectName>? Targets { get; init; }
 }
@@ -486,6 +497,8 @@ internal sealed record CreateSequenceStatement(ObjectName Name, SequenceOptions 
 }
 internal sealed record AlterSequenceStatement(ObjectName Name, SequenceOptions Options, HashSet<string> Given) : Statement
 {
+    /// <summary>SET GENERATOR of Firebird: the number counts as given already.</summary>
+    public bool IsGiven { get; init; }
     public bool IfExists { get; init; }
     /// <summary>OWNED BY, or null for NONE.</summary>
     public (ObjectName Table, string Column)? Owner { get; init; }

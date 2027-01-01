@@ -292,6 +292,8 @@ internal sealed class SequenceState(long next)
     /// <summary>A number as a sequence knows it, also if its column has no sign.</summary>
     public static long Whole(in SqlValue v) => v.Kind == Kind.Decimal ? (long)Math.Min(v.AsDecimal, long.MaxValue) : v.Bits;
 
+    /// <summary>Goes that far, without any limits.</summary>
+    public long Move(long step) { lock (_lock) return _next = unchecked(_next + step); }
     public void Restart(long value) { lock (_lock) (_next, _exhausted) = (value, false); }
     public void Restore(long next, bool exhausted) { lock (_lock) (_next, _exhausted) = (next, exhausted); }
     public SequenceState Copy() { lock (_lock) return new SequenceState(_next) { _exhausted = _exhausted }; }

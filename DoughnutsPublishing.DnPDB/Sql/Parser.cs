@@ -398,6 +398,7 @@ internal sealed partial class Parser
             Db2QueryEnd();
             return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch };
         }
+        if (_dialect.Firebird) return FirebirdQuery(body, with, recursive, order);
         if (LikePg)
         {
             (offset, fetch, ties) = PgQueryEnd();
@@ -452,7 +453,7 @@ internal sealed partial class Parser
     }
 
     // TOP belongs to one side only
-    private static QueryBody Limited(QueryBody b) => b is SelectBody { Top: { } t } ? new NestedBody(new Query(b) { Fetch = t.Count, FetchPercent = t.Percent }) : b;
+    private static QueryBody Limited(QueryBody b) => b is SelectBody { Top: { } t } s ? new NestedBody(new Query(b) { Fetch = t.Count, FetchPercent = t.Percent, Offset = s.Skip }) : b is SelectBody { Skip: { } skip } ? new NestedBody(new Query(b) { Offset = skip }) : b;
 
     private QueryBody ParseIntersect()
     {
@@ -504,6 +505,7 @@ internal sealed partial class Parser
         TopClause? top = null;
         if (!_dialect.TSql && Is("TOP") && Peek().Kind is TokenKind.Number or TokenKind.Parameter || !_dialect.TSql && Is("TOP") && IsSymbolAt(1, "("))
             throw Err.Syntax("ISO SQL limits rows with FETCH FIRST n ROWS ONLY at the end of the query.", Current.Start);
+        var (fire, skipped) = _dialect.Firebird ? FirebirdFirst() : default;
         var distinct = _dialect.MySql ? MySelectOptions() : Try("DISTINCT") || _dialect.Oracle && Try("UNIQUE");
         if (!distinct) Try("ALL");
         if (_dialect.TSql) top = ParseTop();
@@ -535,7 +537,7 @@ internal sealed partial class Parser
         if (_dialect.Oracle) CheckOracleItems(items);
         if (_dialect.Firebird) CheckFirebirdItems(items);
         var from = first ?? (Try("FROM") && !(_dialect.MySql && Try("DUAL")) ? Separated(ParseTableRef) : []);
-        return ParseSelectEnd(new SelectBody { Distinct = distinct, DistinctOn = distinctOn, Items = items, From = from, Top = top, Into = into });
+        return ParseSelectEnd(new SelectBody { Distinct = distinct, DistinctOn = distinctOn, Items = items, From = from, Top = top ?? fire, Skip = skipped, Into = into });
     }
 
     // WHERE and what follows it
@@ -577,6 +579,7 @@ internal sealed partial class Parser
                 windows[name] = ParseWindow();
             } while (TrySymbol(","));
         }
+        if (_dialect.Firebird) FirebirdPlan();
         s = s with { Where = where, GroupBy = group, Having = having, Windows = windows, Connect = connect };
         return _dialect.Duck ? s with { Qualify = Try("QUALIFY") ? ParseExpr() : null, Sample = Try("USING", "SAMPLE") ? DuckSample() : null } : s;
     }
@@ -621,6 +624,7 @@ internal sealed partial class Parser
 
     private List<List<Expr>> ParseGroupingElement()
     {
+        if (_dialect.Firebird) return [[ParseExpr()]];
         if (Try("ROLLUP"))
         {
             var parts = Parts();
@@ -845,7 +849,7 @@ internal sealed partial class Parser
         var unit = FrameUnit.Range;
         FrameBound? start = null, end = null;
         var exclusion = FrameExclusion.NoOthers;
-        if (Is("ROWS") || Is("RANGE") || Is("GROUPS"))
+        if (Is("ROWS") || Is("RANGE") || Is("GROUPS") && !_dialect.Firebird)
         {
             unit = Enum.Parse<FrameUnit>(_tokens[_i++].Text, ignoreCase: true);
             if (Try("BETWEEN"))
@@ -855,6 +859,7 @@ internal sealed partial class Parser
                 end = Bound();
             }
             else start = Bound();
+            if (_dialect.Firebird && Is("EXCLUDE") && !IsAt(1, "NO")) throw Err.Make("HY000", "feature is not supported: window EXCLUDE clause", Current.Start).As(335544343);
             if (Try("EXCLUDE"))
             {
                 if (Try("CURRENT", "ROW")) exclusion = FrameExclusion.CurrentRow;

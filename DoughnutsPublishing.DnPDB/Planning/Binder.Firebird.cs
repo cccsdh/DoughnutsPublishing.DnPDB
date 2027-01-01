@@ -8,6 +8,7 @@ internal sealed partial class Binder
     /// <summary>The name of a value without an alias: that of its function or operator.</summary>
     private static string NameFb(Expr e, X x) => e switch
     {
+        ColumnExpr { Name: "RDB$DB_KEY" } => "DB_KEY",
         ColumnExpr c => c.Name,
         LiteralExpr => "CONSTANT",
         CastExpr => "CAST",
@@ -16,7 +17,9 @@ internal sealed partial class Binder
         ExtractExpr => "EXTRACT",
         SubqueryExpr => x is XMarked m ? (m.Inner as XSubquery)?.Called ?? "" : (x as XSubquery)?.Called ?? "",
         CollateExpr c => NameFb(c.E, x),
-        FunctionExpr f => f.Name switch { "CONTAINING" or "STARTING" or "SIMILAR" or "SINGULAR" => "", "CURRENT_USER" => "USER", "CURRENT_ROLE" => "ROLE", "NULLIF" or "IIF" or "DECODE" => "CASE", "LTRIM" or "RTRIM" => "TRIM", _ => f.Name },
+        NextValueExpr n => n.Step == null ? "NEXT_VALUE" : "GEN_ID",
+        FunctionExpr { Shown: { } shown } => shown,
+        FunctionExpr f => f.Name switch { "CONTAINING" or "STARTING" or "SIMILAR" or "SINGULAR" => "", "CURRENT_USER" => "USER", "CURRENT_ROLE" => "ROLE", "NULLIF" or "IIF" => "CASE", "SUBSTRING SIMILAR" => "SUBSTRING", "CHARACTER_LENGTH" => "CHAR_LENGTH", _ => f.Name },
         _ => ""
     };
 
@@ -252,6 +255,7 @@ internal sealed partial class Binder
             "SECOND" => (FirebirdText.Exact(1, 4), SqlTypeCode.Time),
             "MILLISECOND" => (FirebirdText.Exact(1, 1), SqlTypeCode.Time),
             "TIMEZONE_HOUR" or "TIMEZONE_MINUTE" => (SqlType.SmallInt, SqlTypeCode.TimestampTz),
+            "TIMEZONE_NAME" => (new SqlType(SqlTypeCode.VarChar, 63), SqlTypeCode.TimestampTz),
             _ => throw Err.Syntax($"Token unknown: {field}", e.Pos)
         };
         if (!t.IsNull && !(t.Code is SqlTypeCode.Timestamp or SqlTypeCode.TimestampTz && needs != SqlTypeCode.TimestampTz || t.Code == needs))
@@ -260,6 +264,7 @@ internal sealed partial class Binder
         {
             if (v.IsNull) return v;
             if (field == "TIMEZONE_HOUR") return SqlValue.Int(v.OffsetMinutes / 60);
+            if (field == "TIMEZONE_NAME") return SqlValue.Str(FirebirdText.Offset(v.OffsetMinutes));
             if (field == "TIMEZONE_MINUTE") return SqlValue.Int(v.OffsetMinutes % 60);
             var d = new DateTime(v.Kind switch { Kind.Date => v.Bits * TimeSpan.TicksPerDay, Kind.TimestampTz => v.LocalTicks, _ => v.Bits });
             return field switch

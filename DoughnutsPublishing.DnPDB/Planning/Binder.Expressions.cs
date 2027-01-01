@@ -73,6 +73,7 @@ internal sealed partial class Binder
     {
         if (_dialect.MySql && AliasMy(e, scope) is { } named) return named;
         if (e.Json != null && !(e.Parts.Length == 3 && IsVariable(e.Parts[0])) && DottedOra(e, scope) is { } inside) return inside;
+        if (_dialect.Firebird && e.Name == "RDB$DB_KEY") return DbKeyFb(e, scope) ?? throw Err.Make("42703", "Column unknown RDB$DB_KEY", e.Pos);
         if (_dialect.Oracle && e.Name == "ROWID" && RowIdOra(e, scope) is { } id) return id;
         for (var s = scope; s != null; s = s.Parent)
         {
@@ -314,6 +315,7 @@ internal sealed partial class Binder
             case AtZoneExpr z when _dialect.Duck: return AtZoneDuck(z, scope);
             case AtZoneExpr z: return AtZone(z, scope);
             case IntervalOfExpr i: return IntervalOf(i, scope);
+            case NextValueExpr n when _dialect.Firebird: return NextFb(n, scope);
             case NextValueExpr n:
             {
                 var s = Find<SequenceDef>(n.Sequence) ?? throw NoSequence(n.Sequence, n.Pos);
@@ -848,6 +850,7 @@ internal sealed partial class Binder
         if (_dialect.MySql) return AggregateMy(f, scope);
         var args = f.Args.Select(a => Bind(a, scope)).ToArray();
         var order = (f.WithinGroup ?? f.Keep?.Order ?? []).Select(o => Key(o, Bind(o.E, scope))).ToArray();
+        if (_dialect.Firebird && AggregateFb(this, f, args, order, f.Filter == null ? null : Truth(f.Filter, scope)) is { } fire) return fire;
         if (_dialect.Oracle && AggregateOra(f, scope, args, order) is { } ora) return ora;
         var type = SqlType.Null;
         switch (f.Name)

@@ -2,7 +2,7 @@ namespace DoughnutsPublishing.DnPDB.Engine;
 
 internal sealed partial class Binder
 {
-    public (ChangePlan, TableDef) Change(Statement s, Cte_? ctes = null) => _dialect.TSql ? ChangeTSql((ChangeStatement)s, ctes) : _dialect.Oracle ? ChangeOra((ChangeStatement)s, ctes) : _dialect.Duck ? ChangeDuck((ChangeStatement)s, ctes) : _dialect.Postgres ? ChangePg((ChangeStatement)s, ctes) : _dialect.MySql ? ChangeMy((ChangeStatement)s, ctes) : s switch
+    public (ChangePlan, TableDef) Change(Statement s, Cte_? ctes = null) => _dialect.TSql ? ChangeTSql((ChangeStatement)s, ctes) : _dialect.Oracle ? ChangeOra((ChangeStatement)s, ctes) : _dialect.Duck ? ChangeDuck((ChangeStatement)s, ctes) : _dialect.Firebird ? ChangeFb((ChangeStatement)s, ctes) : _dialect.Postgres ? ChangePg((ChangeStatement)s, ctes) : _dialect.MySql ? ChangeMy((ChangeStatement)s, ctes) : s switch
     {
         InsertStatement i => Insert(i, ctes),
         UpdateStatement u => Update(u, ctes),
@@ -70,7 +70,7 @@ internal sealed partial class Binder
             var one = new OneRowInto(NewSlot());
             if (instead) return (new InsteadPlan(t, TriggersOf(view!, t), TriggerEvent.Insert, one, one.Out[0], [], null) { Output = Returning(s, t, []) }, t);
             if (s.Conflict != null) return (Upsert(s, t, one, one.Out[0], [], written), t);
-            return (new InsertPlan(t, one, one.Out[0], [], false) { Output = _dialect.Postgres || _dialect.Oracle || _dialect.Duck ? Returning(s, t, [], written) : Output(s, t, null) }, t);
+            return (new InsertPlan(t, one, one.Out[0], [], false) { Output = _dialect.Postgres || _dialect.Oracle || _dialect.Duck || _dialect.Firebird ? Returning(s, t, [], written) : Output(s, t, null) }, t);
         }
         var columns = written != null ? Targets(written, s.Columns, s.Pos) : Targets(t, s.Columns, s.Pos);
         // All values are given, also those of columns that fill themselves, or only the others
@@ -116,7 +116,7 @@ internal sealed partial class Binder
         if (s.Top is { } top) source = source with { Op = new LimitOp(source.Op, Top(top, ctes)) };
         if (instead) return (new InsteadPlan(t, TriggersOf(view!, t), TriggerEvent.Insert, source.Op, source.Slot, columns, null) { Output = Returning(s, t, []) }, t);
         if (s.Conflict != null) return (Upsert(s, t, source.Op, source.Slot, columns, written), t);
-        return (new InsertPlan(t, source.Op, source.Slot, columns, s.OverridingSystem == false) { Output = _dialect.Postgres || _dialect.Oracle || _dialect.Duck ? Returning(s, t, [], written) : Output(s, t, null), System = s.OverridingSystem == true }, t);
+        return (new InsertPlan(t, source.Op, source.Slot, columns, s.OverridingSystem == false) { Output = _dialect.Postgres || _dialect.Oracle || _dialect.Duck || _dialect.Firebird ? Returning(s, t, [], written) : Output(s, t, null), System = s.OverridingSystem == true }, t);
 
         void Width(int n)
         {
@@ -249,7 +249,7 @@ internal sealed partial class Binder
         if (_dialect.Oracle)
             foreach (var a in actions.Where(a => a.Set != null).SelectMany(a => a.Set!))
                 if (on.Exists(x => Uses(x, target.Slot, t.Columns[a.Column].Name))) throw Err.Make("42809", $"Columns referenced in the ON Clause cannot be updated: {t.Columns[a.Column].Name}", s.Pos).As(38104);
-        return (new MergePlan(t, op, target.Slot, actions, [.. from.Sources.Select(f => f.Slot)]) { Output = _dialect.Postgres || _dialect.Oracle || _dialect.Duck ? Returning(s, t, from.Sources) : Output(s, t, only) }, t);
+        return (new MergePlan(t, op, target.Slot, actions, [.. from.Sources.Select(f => f.Slot)]) { Output = _dialect.Postgres || _dialect.Oracle || _dialect.Duck || _dialect.Firebird ? Returning(s, t, from.Sources) : Output(s, t, only) }, t);
     }
 }
 

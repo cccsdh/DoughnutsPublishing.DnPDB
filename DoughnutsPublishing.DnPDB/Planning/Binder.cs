@@ -202,6 +202,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             var x = Bind(e, scope);
             if (_dialect.Postgres) return AssignedPg(x, SqlType.BigInt) is { } n && !x.Type.IsString | PostgreSqlText.IsUnknown(x.Type) ? n : throw Err.Make("42804", "OFFSET and LIMIT take a number.", e.Pos);
             if (_dialect.MySql) return NumberMy(x);
+            if (_dialect.Firebird) return ToFb(x, SqlType.BigInt);
             if (_dialect.Duck) return ToDuck(x, q.FetchPercent && ReferenceEquals(e, q.Fetch) ? SqlType.Double : SqlType.BigInt);
             return x.Type.IsNumber || x.Type.IsNull ? x : throw Err.Make("42804", "OFFSET and FETCH take a number.", e.Pos);
         }
@@ -406,7 +407,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
             scope.AllowsSets = _dialect.Duck;
             var members = (s.GroupBy ?? [[]]).ConvertAll(set => set.ConvertAll(e =>
             {
-                if (_dialect.Postgres || _dialect.Duck) e = Selected(e, s, scope);
+                if (_dialect.Postgres || _dialect.Duck || _dialect.Firebird) e = Selected(e, s, scope);
                 if (_dialect.MySql) e = SelectedMy(e, s, scope);
                 var x = Bind(e, scope);
                 if (x is XLocal local) x = local.Raw;

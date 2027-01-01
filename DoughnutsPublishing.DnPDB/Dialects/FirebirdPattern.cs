@@ -67,5 +67,14 @@ internal static class FirebirdPattern
         }
     }
 
+    /// <summary>SUBSTRING(s SIMILAR 'a#"b#"c' ESCAPE '#'): the part between the marks.</summary>
+    public static string? Part(string s, string pattern, string escape)
+    {
+        var parts = escape.Length == 1 ? pattern.Split(escape + "\"") : [];
+        if (parts.Length != 3) throw Invalid();
+        var m = Made($"^(?:{Translated(parts[0], escape)})({Translated(parts[1], escape)})(?:{Translated(parts[2], escape)})\\z").Match(s);
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
     private static DnpDbException Invalid() => FirebirdErrors.Wrong("Invalid SIMILAR TO pattern").As(335544884);
 }

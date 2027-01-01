@@ -197,6 +197,7 @@ internal sealed partial class Parser
                 var counted = new SelectBody { Items = [count], From = [new DerivedTable(ParenthesizedQuery(), false, Counted, null) { Pos = t.Start }] };
                 return new BinaryExpr(BinOp.Eq, new SubqueryExpr(new Query(counted)) { Pos = t.Start }, new LiteralExpr(SqlValue.Int(1), SqlType.Integer) { Pos = t.Start }) { Pos = t.Start };
         }
+        if (FirebirdCall(t) is { } call) return call;
         return IsSymbolAt(1, "(") && FirebirdCallable.Contains(t.Text) ? ParseNameOrCall() : null;
     }
 
@@ -235,7 +236,19 @@ internal sealed partial class Parser
         if (Current.Kind != TokenKind.Word) return null;
         switch (Current.Text)
         {
-            case "VALUES" or "EXPLAIN" when Current.Text == "VALUES": throw Unexpected("a statement");
+            case "VALUES" or "TRUNCATE" or "TABLE": throw Unexpected("a statement");
+            case "INSERT": _i++; _writes = true; return FirebirdInsert(false);
+            case "UPDATE": _i++; _writes = true; return FirebirdUpdate();
+            case "DELETE": _i++; _writes = true; return FirebirdDelete();
+            case "MERGE": _i++; _writes = true; return FirebirdMerge();
+            case "SET" when IsAt(1, "GENERATOR"):
+            {
+                _i += 2;
+                var sequence = QualifiedName("a generator");
+                Expect("TO");
+                _writes = true;
+                return new AlterSequenceStatement(sequence, new SequenceOptions { Restart = true, RestartWith = Whole() }, []) { IsGiven = true };
+            }
             case "SET" when IsAt(1, "TRANSACTION"):
             {
                 _i += 2;
