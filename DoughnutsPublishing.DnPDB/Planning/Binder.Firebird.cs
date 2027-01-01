@@ -120,6 +120,48 @@ internal sealed partial class Binder
         };
     }
 
+    // ---- Domains and collations
+
+    /// <summary>The type that a domain or the column of a table gives.</summary>
+    public SqlType KnownFb(SqlType t)
+    {
+        if (t.Wanted is not { } w) return t;
+        if (w.Column is { Length: > 0 } column)
+        {
+            var cols = Find<TableDef>(w.Name) is { } table ? ColsOf(table) : Find<ViewDef>(w.Name) is { } view ? ColumnsOf(view) : throw NoTable(root.Catalog, w.Name, w.Pos);
+            return Array.Find(cols, c => c.Name == column)?.Type ?? throw Err.Make("42703", $"column {column} does not exist in table/view {w.Name}", w.Pos);
+        }
+        if (root.Catalog.FindType(_dialect.DefaultSchema, w.Name.Name) is not DomainDef d) throw Err.Make("42704", $"Specified domain or source column {w.Name.Name} does not exist", w.Pos);
+        return w.Column != null ? d.Type : d.Type with { Domain = $"{d.Schema}.{d.Name}" };
+    }
+
+    private X CastFb(X x, SqlType type)
+    {
+        var to = KnownFb(type);
+        var domain = to.Domain;
+        x = ToFb(x, to = to with { Domain = null });
+        if (x.Type.Code != to.Code && to.IsString) x = x is XConst k ? new XConst(k.Value, to) : new XCall("CAST", to, [x], (_, v) => v[0]);
+        if (domain == null) return x;
+        var rules = DomainRules.Of(domain, root);
+        return new XCall("CAST AS " + domain, to, [x], (c, v) =>
+        {
+            try { rules.Check(c, v[0]); }
+            catch (DnpDbException ex) when (ex.SqlState is "23502" or "23514") { throw ex.As(335544880); }
+            return v[0];
+        }, strict: false);
+    }
+
+    private XMarked CollatedFb(X x, string collation)
+    {
+        var how = FirebirdCatalog.VariantOf(collation) ?? (root.Catalog.Duck('L', _dialect.DefaultSchema, collation) is { } own ? Enum.Parse<Variant>(own.Sql) : throw Err.Make("42704", $"COLLATION {collation} is not defined"));
+        return new XMarked(x, FirebirdText.MarkOf(how), x.Type with { Variant = how });
+    }
+
+    private X FoldedFb(X x, short mark) => x.Type.IsNull ? x : Constant(new XCall("FOLD", SqlType.VarChar, [x], (_, v) => SqlValue.Str(FirebirdText.Folded(v[0].AsString, (mark & SqlValue.Accents) == 0))));
+
+    /// <summary>How a string compares.</summary>
+    public static short MarkFb(X x) => x is XMarked m ? m.Mark : x.Type.IsString ? FirebirdText.MarkOf(x.Type.Variant) : SqlValue.Padded;
+
     // ---- Comparing
 
     private (X, X) MatchFb(X l, X r)
@@ -129,10 +171,12 @@ internal sealed partial class Binder
         if (a.IsString && b.IsString)
         {
             // A collation on one side counts for both
-            short x = l is XMarked m ? m.Mark : SqlValue.Padded, y = r is XMarked n ? n.Mark : SqlValue.Padded;
+            short x = MarkFb(l), y = MarkFb(r);
             if (x == y) return (l, r);
             var mark = x == SqlValue.Padded ? y : x;
-            return (new XMarked(l, mark), new XMarked(r, mark));
+            return (Marked(l), Marked(r));
+
+            X Marked(X e) => MarkFb(e) == mark ? e : e is XConst c ? new XConst(c.Value.Marked(mark), c.Type) : new XMarked(e, mark);
         }
         if (a.IsBinary && b.IsBinary) return (l, r);
         if (a.IsString || b.IsString)
@@ -164,7 +208,7 @@ internal sealed partial class Binder
                 if (!text) return new XCall("||", large ? SqlType.Blob : new SqlType(SqlTypeCode.VarBinary, Sum()), [ToFb(l, SqlType.VarBinary), ToFb(r, SqlType.VarBinary)], (_, v) => SqlValue.Bytes([.. v[0].AsBytes, .. v[1].AsBytes]));
             }
             var type = a.Code == SqlTypeCode.Clob || b.Code == SqlTypeCode.Clob ? SqlType.Clob : new SqlType(SqlTypeCode.VarChar, Sum());
-            var mark = l is XMarked m && m.Mark != SqlValue.Padded ? m.Mark : r is XMarked n && n.Mark != SqlValue.Padded ? n.Mark : SqlValue.Padded;
+            var mark = MarkFb(l) is var m && m != SqlValue.Padded ? m : MarkFb(r);
             return new XMarked(new XCall("||", type, [ToFb(l, SqlType.VarChar), ToFb(r, SqlType.VarChar)], (_, v) => SqlValue.Str(v[0].AsString + v[1].AsString)), mark);
         }
         // What comes from .NET becomes what the other side is

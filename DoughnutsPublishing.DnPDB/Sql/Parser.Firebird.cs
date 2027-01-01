@@ -107,7 +107,7 @@ internal sealed partial class Parser
             // TYPE OF COLUMN t.c, and TYPE OF a domain without its checks
             case "TYPE" when Try("OF"):
             {
-                if (!Try("COLUMN")) return Domain(Name("a domain"));
+                if (!Try("COLUMN")) return SqlType.Null with { Wanted = new WantedType(new ObjectName(null, Name("a domain")), "", position) };
                 var table = Name("a table name");
                 ExpectSymbol(".");
                 return SqlType.Null with { Wanted = new WantedType(new ObjectName(null, table), Name("a column name"), position) };
@@ -155,6 +155,7 @@ internal sealed partial class Parser
             var at = Current.Start;
             var set = Current.Kind is TokenKind.Word or TokenKind.Quoted ? NameOf(_tokens[_i++]) : throw Unexpected("a character set");
             set = set switch { "BINARY" => "OCTETS", "UTF_8" => "UTF8", "LATIN1" or "ANSI" or "ISO88591" => "ISO8859_1", "ASCII7" or "USASCII" => "ASCII", "WIN_1252" => "WIN1252", _ => set };
+            _charset = set;
             return FirebirdText.CharacterSets.Contains(set) ? set : throw Err.Make("42704", $"CHARACTER SET {set} is not defined", at);
         }
     }
@@ -165,6 +166,8 @@ internal sealed partial class Parser
     {
         switch (t.Text)
         {
+            // In the check of a domain
+            case "VALUE": _i++; return new ColumnExpr(["VALUE"]) { Pos = t.Start };
             case "CURRENT_DATE" or "CURRENT_USER" or "USER" or "CURRENT_ROLE" or "CURRENT_CONNECTION" or "CURRENT_TRANSACTION":
                 _i++;
                 return new FunctionExpr(t.Text, []) { Pos = t.Start };
@@ -257,6 +260,10 @@ internal sealed partial class Parser
                 while (Current.Kind == TokenKind.Word) Mode(ref level, ref only);
                 return new TransactionStatement(TxAction.Begin, null, level ?? IsolationLevel.Snapshot) { ReadOnly = only };
             }
+            case "SET" when IsAt(1, "STATISTICS") && IsAt(2, "INDEX"):
+                _i += 3;
+                _writes = true;
+                return new FbSwitchStatement(Name("an index"), null);
             // Of isql, which scripts have
             case "SET" when IsAt(1, "NAMES") || IsAt(1, "SQL") && IsAt(2, "DIALECT") || IsAt(1, "ROLE") || IsAt(1, "TRUSTED") || IsAt(1, "AUTODDL") || IsAt(1, "ECHO") || IsAt(1, "BAIL") || IsAt(1, "STATISTICS") || IsAt(1, "BIND")
                 || IsAt(1, "DECFLOAT") || IsAt(1, "STATEMENT") || IsAt(1, "SESSION") || IsAt(1, "OPTIMIZE") || IsAt(1, "LIST") || IsAt(1, "HEADING") || IsAt(1, "COUNT") || IsAt(1, "STATS") || IsAt(1, "PLAN"):
@@ -288,7 +295,7 @@ internal sealed partial class Parser
                 return new TransactionStatement(TxAction.Release, name, null);
             }
         }
-        return null;
+        return FirebirdDefinition();
 
         void Mode(ref IsolationLevel? level, ref bool only)
         {

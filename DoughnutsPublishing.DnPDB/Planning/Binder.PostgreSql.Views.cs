@@ -7,7 +7,7 @@ internal sealed partial class Binder
     private sealed record WrittenView(ViewDef Def, TableDef Table, Col[] Cols, int[] Origins, List<(int Slot, X[] Items)> Steps);
 
     // The view that a change names, if it names one
-    private ViewDef? ViewOf(ObjectName name) => (_dialect.Postgres ? FindPg(name) : _dialect.Oracle ? FindOra(name) : null) as ViewDef;
+    private ViewDef? ViewOf(ObjectName name) => (_dialect.Postgres ? FindPg(name) : _dialect.Oracle ? FindOra(name) : _dialect.Firebird ? Find<ViewDef>(name) : null) as ViewDef;
 
     private bool IsInstead(ViewDef v, TriggerEvent e) => _dialect.Oracle ? IsInsteadOra(v, e) : Array.Exists(v.Triggers, g => !g.Disabled && g.Time == TriggerTime.InsteadOf && (g.Events & e) != 0);
 
@@ -47,15 +47,15 @@ internal sealed partial class Binder
         catch (DnpDbException) { return false; }
     }
 
-    private static int OriginOf(WrittenView v, string name, int position)
+    private int OriginOf(WrittenView v, string name, int position)
     {
         var i = Array.FindIndex(v.Cols, c => c.Name == name);
         if (i < 0) throw Err.Make("42703", $"{v.Def.Name} has no column {name}.", position);
-        return v.Origins[i] >= 0 ? v.Origins[i] : throw Err.Make("0A000", $"Column {name} of the view {v.Def.Name} is computed, and cannot be set.", position);
+        return v.Origins[i] >= 0 ? v.Origins[i] : throw (_dialect.Firebird ? ReadOnlyFb(name, position) : Err.Make("0A000", $"Column {name} of the view {v.Def.Name} is computed, and cannot be set.", position));
     }
 
     // Columns of the table for those of the view. Without names, all of the view; -1 for what is computed.
-    private static int[] Targets(WrittenView v, List<string>? names, int position)
+    private int[] Targets(WrittenView v, List<string>? names, int position)
     {
         if (names == null) return v.Origins;
         var columns = names.Select(n => OriginOf(v, n, position)).ToArray();

@@ -27,6 +27,7 @@ internal sealed partial class Session
                         return new StatementResult(0);
                 }
             }
+            if (_temporary != null || Current.Catalog.HasSessionTables) _temporary = Ddl.SessionTables(Current, _temporary);
             var r = Execute(s, values, types, deadline, cancel);
             // The provider counts 0 rows for what changes none
             return r.Cols == null ? r.Affected < 0 ? new StatementResult(0) { Messages = r.Messages } : r : new StatementResult(r.Affected, r.Cols, new StatedRows(r), r.Extend, r.Watch) { Messages = r.Messages };

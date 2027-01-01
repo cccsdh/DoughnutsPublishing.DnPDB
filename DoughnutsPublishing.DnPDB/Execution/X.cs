@@ -287,7 +287,7 @@ internal sealed class XMarked : X
     public short Mark => _how;
     public X Inner => _e;
     public override SqlValue Eval(Ctx c) => _e.Eval(c).Marked(_how);
-    public override string ToString() => Exact ? $"{_e} COLLATE exact" : Type.Variant != _e.Type.Variant || Explicit ? $"{_e} COLLATE {MySqlText.CollationName(Type)}" : _e.ToString();
+    public override string ToString() => Exact ? $"{_e} COLLATE exact" : Type.Variant >= Variant.Unicode ? $"{_e} COLLATE {Type.Variant}" : Type.Variant != _e.Type.Variant || Explicit ? $"{_e} COLLATE {MySqlText.CollationName(Type)}" : _e.ToString();
 }
 
 /// <summary>CASE with an operand, which is evaluated once and compared with each WHEN; also COALESCE's way of stopping early.</summary>

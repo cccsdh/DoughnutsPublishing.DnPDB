@@ -414,6 +414,8 @@ internal sealed record ColumnSpec(string Name, SqlType Type)
     public ObjectName? Like { get; init; }
     public HashSet<string> Including { get; init; } = [];
     public List<ConstraintSpec> Constraints { get; init; } = [];
+    /// <summary>In Firebird, its character set.</summary>
+    public string? Charset { get; init; }
 }
 
 internal enum RefAction : byte { NoAction, Restrict, Cascade, SetNull, SetDefault }
@@ -427,6 +429,8 @@ internal abstract record ConstraintSpec
     public bool Trusts { get; set; }
     /// <summary>Whether it was written behind a column.</summary>
     public string? Column { get; set; }
+    /// <summary>USING INDEX of Firebird: DESC or nothing, a colon, and the name of the index.</summary>
+    public string? Using { get; set; }
 }
 internal sealed record KeySpec(bool Primary, List<string> Columns, bool NullsDistinct) : ConstraintSpec
 {
@@ -485,7 +489,11 @@ internal sealed record IndexKey(SourceExpr E, string Options);
 internal sealed record CreateEnumStatement(ObjectName Name, List<string> Labels) : Statement;
 /// <summary>ALTER TYPE: adds a value, before or after another one if given, or renames one.</summary>
 internal sealed record AlterEnumStatement(ObjectName Name, string Label, string? NewName, string? Neighbour, bool Before, bool IfNotExists) : Statement;
-internal sealed record CreateDomainStatement(ObjectName Name, SqlType Type, bool NotNull, SourceExpr? Default, List<(string? Name, SourceExpr Condition)> Checks) : Statement;
+internal sealed record CreateDomainStatement(ObjectName Name, SqlType Type, bool NotNull, SourceExpr? Default, List<(string? Name, SourceExpr Condition)> Checks) : Statement
+{
+    public string? Collation { get; init; }
+    public string? Charset { get; init; }
+}
 /// <summary>What: SET NOT NULL, DROP NOT NULL, SET DEFAULT, DROP DEFAULT, ADD or DROP.</summary>
 internal sealed record AlterDomainStatement(ObjectName Name, string What, string? Constraint, SourceExpr? E, bool IfExists) : Statement;
 internal sealed record RefreshStatement(ObjectName Name, bool WithData) : Statement;

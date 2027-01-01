@@ -21,7 +21,7 @@ internal sealed class TableRules
         _defaults = Array.ConvertAll(t.Columns, c => c.Default == null ? null : Valued(Normal(Parser.ParseExpression(c.Default, dialect)), c, "default"));
         b.Refused = 3763;
         _generated = [.. t.Columns.Select((c, i) => (c, i)).Where(p => p.c.Generated != null).Select(p => (p.i, Valued(b.Bind(Parser.ParseExpression(p.c.Generated!, dialect), row), p.c, "expression")))];
-        if (dialect.Duck && _generated.Length > 1) _generated = InOrder(t, _generated);
+        if ((dialect.Duck || dialect.Firebird) && _generated.Length > 1) _generated = InOrder(t, _generated);
         b.Refused = 3814;
         _checks = Array.ConvertAll(Array.FindAll(t.Checks, k => !k.Disabled), k =>
         {
@@ -46,7 +46,9 @@ internal sealed class TableRules
         X Valued(X x, ColumnDef c, string what)
         {
             if (dialect.Postgres) return Plain(b.AssignedPg(x, c.Type) ?? throw Err.Make("42804", $"The {what} of column {c.Name} is {PostgreSqlText.NameOf(x.Type)}, but the column is {PostgreSqlText.NameOf(c.Type)}."));
-            x = b.Assigned(x, c.Type);
+            // In Firebird, a default that does not fit fails when a row needs it
+            try { x = b.Assigned(x, c.Type); }
+            catch (DnpDbException ex) when (dialect.Firebird && what == "default") { return new XCall("DEFAULT", c.Type, [], (_, _) => throw ex, true, true); }
             if (dialect.MySql || dialect.Oracle || dialect.Duck || dialect.Firebird) return Plain(x);
             if (!Convert.CanAssign(x.Type, c.Type)) throw Err.Make("42804", $"The {what} of column {c.Name} is {x.Type}, but the column is {c.Type}.");
             return Plain(x);
@@ -54,7 +56,7 @@ internal sealed class TableRules
         static X Plain(X x) => x.HasSubquery ? throw Err.Unsupported("A subquery in a definition") : x;
     }
 
-    // In DuckDB, a generated column can use others, which come first then
+    // In DuckDB and Firebird, a generated column can use others, which come first then
     private static (int Column, X Value)[] InOrder(TableDef t, (int Column, X Value)[] all)
     {
         var (waiting, ordered) = (all.ToList(), new List<(int, X)>());
@@ -117,13 +119,19 @@ internal sealed class TableRules
     /// <summary>A value on its way into a column. In MySQL, the binder has converted it already.</summary>
     public static SqlValue Stored(in SqlValue v, ColumnDef c, Ctx rules) => rules.Root.Catalog.Dialect is { MySql: true } or { Oracle: true } or { Duck: true } or { Firebird: true } ? v : Convert.Store(v, c.Type, c.Name, rules.Zone);
 
-    /// <summary>Fills in generated columns and tests the row.</summary>
-    public void Finish(Ctx rules, TableDef t, SqlValue[] row)
+    /// <summary>Fills in generated columns.</summary>
+    public void Compute(Ctx rules, TableDef t, SqlValue[] row)
     {
         rules.Rows[0] = row;
         foreach (var (column, x) in _generated) row[column] = Stored(x.Eval(rules), t.Columns[column], rules);
         // Everything that is written comes by here, so that all strings in tables are marked alike
         t.Own(row);
+    }
+
+    /// <summary>Fills in generated columns and tests the row.</summary>
+    public void Finish(Ctx rules, TableDef t, SqlValue[] row)
+    {
+        Compute(rules, t, row);
         for (var i = 0; i < t.Columns.Length; i++)
             if (!t.Columns[i].Nullable && row[i].IsNull && t.Dialect.MySql && rules.Fit == Fit.Nearest) row[i] = MySqlText.Implicit(t.Columns[i]);
             else if (!t.Columns[i].Nullable && row[i].IsNull) throw Err.Make("23502", t.Dialect.Duck ? $"Constraint Error: NOT NULL constraint failed: {t.Name}.{t.Columns[i].Name}" : $"Column \"{t.Columns[i].Name}\" of table \"{t.Name}\" cannot be NULL.").For(t, null, t.Columns[i].Name);

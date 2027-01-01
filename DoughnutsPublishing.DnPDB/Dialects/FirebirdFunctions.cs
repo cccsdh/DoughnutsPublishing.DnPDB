@@ -31,7 +31,7 @@ internal static class FirebirdFunctions
                 var (s, p) = (Text(a[0]), Text(a[1]));
                 var inside = f.Name == "CONTAINING";
                 // Without regard to case, and with a collation that says so also to accents
-                var how = s is XMarked m ? m.Mark : SqlValue.Padded;
+                var how = Binder.MarkFb(s);
                 return new XCall(f.Name, SqlType.Boolean, [s, p], (_, v) => SqlValue.Bool(inside ? v[0].AsString.Contains(v[1].AsString, StringComparison.InvariantCultureIgnoreCase)
                     : how == SqlValue.Padded ? v[0].AsString.StartsWith(v[1].AsString, StringComparison.Ordinal) : System.Globalization.CultureInfo.InvariantCulture.CompareInfo.IsPrefix(v[0].AsString, v[1].AsString, SqlValue.Options(how))));
             }

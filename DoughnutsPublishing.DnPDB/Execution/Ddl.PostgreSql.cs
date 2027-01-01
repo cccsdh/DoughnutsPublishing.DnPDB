@@ -807,15 +807,18 @@ internal sealed class DomainRules
     private readonly (string Name, X Condition)[] _checks;
     private readonly int _caches;
     public X? Default { get; }
+    public string? Source => _def.Default;
+    public bool NotNull => _def.NotNull;
 
     public DomainRules(DomainDef d, Root root)
     {
         _def = d;
         var b = new Binder(root, d.Schema, [], false);
         var slot = b.NewSlot();
-        var scope = new Scope(null, null) { Sources = [new Source("", null, slot, [new Col("value", d.Type)])], Place = "a domain" };
+        var scope = new Scope(null, null) { Sources = [new Source("", null, slot, [new Col(root.Catalog.Dialect.Firebird ? "VALUE" : "value", d.Type)])], Place = "a domain" };
         _checks = Array.ConvertAll(d.Checks, k => (k.Name, b.Condition(Parser.ParseExpression(k.Sql, root.Catalog.Dialect), scope, "CHECK")));
-        if (d.Default != null) Default = b.AssignedPg(b.Bind(Parser.ParseExpression(d.Default, root.Catalog.Dialect), new Scope(null, null) { Place = "DEFAULT" }), d.Type) ?? throw Err.Make("42804", $"The default of domain {d.Name} has another type.");
+        if (d.Default != null && root.Catalog.Dialect.Firebird) Default = b.ToFb(b.Bind(Parser.ParseExpression(d.Default, root.Catalog.Dialect), new Scope(null, null) { Place = "DEFAULT" }), d.Type);
+        else if (d.Default != null) Default = b.AssignedPg(b.Bind(Parser.ParseExpression(d.Default, root.Catalog.Dialect), new Scope(null, null) { Place = "DEFAULT" }), d.Type) ?? throw Err.Make("42804", $"The default of domain {d.Name} has another type.");
         _caches = b.Caches;
     }
 

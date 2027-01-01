@@ -67,7 +67,7 @@ internal sealed partial class Binder
     /// parameters are marked when a statement starts.
     /// </summary>
     private X Marked(X x, bool always = false) => !x.Type.IsString && !(_dialect.TSql && x.Type.Code == SqlTypeCode.Uuid) || !always && x is XCol or XParam or XMarked or XCoalesce ? x
-        : x is XConst c ? new XConst(c.Value.Marked(_dialect.Strings), c.Type) : new XMarked(x, _dialect.Strings);
+        : x is XConst c ? new XConst(c.Value.Marked(_dialect.Strings), c.Type) : new XMarked(x, _dialect.Firebird ? FirebirdText.MarkOf(x.Type.Variant) : _dialect.Strings);
 
     private X ColumnOf(ColumnExpr e, Scope scope)
     {
@@ -226,6 +226,8 @@ internal sealed partial class Binder
                 var escape = l.Escape == null ? null : Bind(l.Escape, scope);
                 foreach (var x in new[] { s, p, escape })
                     if (x is { Type: { IsString: false, IsNull: false } }) throw Err.Make("42804", $"LIKE compares strings, not {x.Type}.", l.Pos);
+                // With a collation that disregards case or accents, both sides are folded first
+                if (_dialect.Firebird && (MarkFb(s) != SqlValue.Padded ? MarkFb(s) : MarkFb(p)) is var mark && mark != SqlValue.Padded && (mark & SqlValue.Case) == 0) (s, p) = (FoldedFb(s, mark), FoldedFb(p, mark));
                 X like = new XLike(s, p, escape, l.Regex, _dialect);
                 return l.Not ? XUnary.Not(like) : like;
             }
@@ -288,7 +290,7 @@ internal sealed partial class Binder
                 if (!DuckDbText.IsText(x.Type) && !x.Type.IsNull) throw Err.Make("42804", "Binder Error: collations are only supported for type varchar", c.Pos);
                 return c.Exact ? x : new XMarked(x, SqlValue.NoCase);
             }
-            case CollateExpr c when _dialect.Firebird: return new XMarked(ToFb(Bind(c.E, scope), SqlType.VarChar), FirebirdText.MarkOf(c.Called!));
+            case CollateExpr c when _dialect.Firebird: return CollatedFb(ToFb(Bind(c.E, scope), SqlType.VarChar), c.Called!);
             case CollateExpr c:
             {
                 var x = _dialect.Postgres ? Settled(Bind(c.E, scope)) : Assigned(Bind(c.E, scope), SqlType.VarChar);
@@ -300,6 +302,7 @@ internal sealed partial class Binder
             // The type of the elements goes into the array
             case CastExpr { E: ArrayExpr a, Type.Element: { } element } c:
                 return Cast(a.Items.Count == 0 ? new XConst(SqlValue.Array([]), c.Type) : ArrayOf(a with { Items = [.. a.Items.Select(i => new CastExpr(i, element) { Pos = i.Pos })] }, scope), c.Type, c.Pos);
+            case CastExpr c when _dialect.Firebird: return CastFb(Bind(c.E, scope), c.Type);
             case CastExpr c: return Cast(Bind(c.E, scope), c.Type, c.Pos);
             case ConvertExpr c: return CastTSql(Bind(c.E, scope), c.Type, c.Style == null ? null : Bind(c.Style, scope), c.Try, c.Pos);
             case ExtractExpr x when _dialect.Firebird: return ExtractFb(x, scope);

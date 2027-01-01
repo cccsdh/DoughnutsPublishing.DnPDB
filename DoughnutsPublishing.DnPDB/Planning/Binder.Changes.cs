@@ -52,6 +52,9 @@ internal sealed partial class Binder
     /// <summary>Whether values may be given for identity and generated columns.</summary>
     private void CheckGiven(ColumnDef c, bool isDefault, bool? overridingSystem, int position, bool updates = false)
     {
+        if (_dialect.Firebird && !isDefault && c.Generated != null) throw Err.Make("42000", $"attempted update of read-only column {c.Name}", position).As(335544359);
+        if (_dialect.Firebird && !isDefault && c.Identity is { Always: true } && overridingSystem == null)
+            throw Err.Make("42000", $"OVERRIDING clause should be used when an identity column defined as 'GENERATED ALWAYS' is present in the INSERT's field list: {c.Name}", position).As(335545137);
         if (isDefault && !(_dialect.Duck && c.Generated != null)) return;
         if (c.Generated != null && _dialect.Duck) throw Err.Make("428C9", updates ? $"Binder Error: Cant update column \"{c.Name}\" because it is a generated column!" : "Binder Error: Cannot insert into a generated column", position);
         if (c.Generated != null) throw Err.Make("428C9", $"Column {c.Name} is generated, and only takes DEFAULT.", position) is var no && _dialect.Oracle ? no.As(54013) : no;
@@ -65,6 +68,8 @@ internal sealed partial class Binder
         var instead = view != null && IsInstead(view, TriggerEvent.Insert);
         var written = view == null || instead ? null : Written(view, s.Pos);
         var t = instead ? Standing(view!) : written?.Table ?? Table(s.Table, s.Pos);
+        if (_dialect.Firebird && s.OverridingSystem != null && !(written != null ? Targets(written, s.Columns, s.Pos) : Targets(t, s.Columns, s.Pos)).Any(i => i >= 0 && t.Columns[i].Identity != null))
+            throw Err.Make("42000", $"OVERRIDING clause can be used only when an identity column is present in the INSERT's field list for table/view {s.Table.Name}", s.Pos).As(335545134);
         if (s.Source == null)
         {
             var one = new OneRowInto(NewSlot());
@@ -124,7 +129,7 @@ internal sealed partial class Binder
             if (_dialect.Postgres && s.Columns == null && n < columns.Length) columns = columns[..n];
             if (_dialect.Duck && n != columns.Length) throw Err.Make("42601", s.Columns == null ? $"Binder Error: table \"{t.Name}\" has {columns.Length} columns but {n} values were supplied" : $"Binder Error: Column name/value mismatch for insert on \"{t.Name}\": expected {columns.Length} columns but {n} values were supplied", s.Pos);
             if (n != columns.Length) throw _dialect.MySql ? Miscounted(columns.Length, n, s.Pos) : _dialect.Oracle ? Err.Make("42601", $"INSERT has {columns.Length} column(s) and {n} value(s).", s.Pos).As(n < columns.Length ? 947 : 913) : Err.Make("42601", $"INSERT has {columns.Length} column(s) and {n} value(s).", s.Pos);
-            if (Array.IndexOf(columns, -1) is >= 0 and var computed) throw Err.Make("0A000", $"Column {written!.Cols[computed].Name} of the view {view!.Name} is computed, and cannot be set.", s.Pos);
+            if (Array.IndexOf(columns, -1) is >= 0 and var computed) throw _dialect.Firebird ? ReadOnlyFb(written!.Cols[computed].Name, s.Pos) : Err.Make("0A000", $"Column {written!.Cols[computed].Name} of the view {view!.Name} is computed, and cannot be set.", s.Pos);
         }
     }
 
@@ -216,12 +221,14 @@ internal sealed partial class Binder
 
     private (ChangePlan, TableDef) Merge(MergeStatement s, Cte_? ctes)
     {
-        var (t, target, _) = Target(s.Table, s.Alias, s.Pos, ctes);
+        var written = _dialect.Firebird && ViewOf(s.Table) is { } view ? Written(view, s.Pos) : null;
+        var (t, target) = written != null ? (written.Table, ThroughFb(written, s.Alias)) : Target(s.Table, s.Alias, s.Pos, ctes) is var own ? (own.Item1, own.Item2) : default;
         var from = BindFrom(s.Source, null, ctes, []);
         var both = new Scope(null, ctes) { Sources = [target, .. from.Sources], Merged = from.Merged };
         CheckNames(both.Sources);
         var on = new List<X>();
         Split(Condition(s.On, both, "ON"), on);
+        if (written != null) LimitFb(written.Def, target.Slot, on);
         // Every source row, with the target rows that match it or none
         var op = new Loop(Plan(from.Rel, [], SlotSet.Empty), Access(target.Slot, t, on, from.Rel.Slots), true);
         both.Place = "MERGE";
@@ -235,7 +242,7 @@ internal sealed partial class Binder
             if (c.Fails) return new MergeAction(c.Matched, condition, null, null, null) { BySource = c.BySource, Fails = true, Message = c.Message == null ? null : ToText(Bind(c.Message, scope)) };
             if (c.Nothing) return new MergeAction(c.Matched, condition, null, null, null) { BySource = c.BySource, Nothing = true };
             if (c.Values == null) return new MergeAction(c.Matched, condition, c.Set == null ? null : Assignments(t, c.Set, scope, target), null, null) { BySource = c.BySource, Gone = c.Gone == null ? null : Condition(c.Gone, scope, "MERGE") };
-            var columns = Targets(t, c.Columns, s.Pos);
+            var columns = written != null ? Targets(written, c.Columns, s.Pos) : Targets(t, c.Columns, s.Pos);
             if (_dialect.TSql && c.Columns == null) columns = Array.FindAll(columns, i => !IsAutomatic(t.Columns[i]));
             if (columns.Length != c.Values.Count) throw Err.Make("42601", $"INSERT has {columns.Length} column(s) and {c.Values.Count} value(s).", s.Pos);
             _taken = [];
@@ -249,7 +256,7 @@ internal sealed partial class Binder
         if (_dialect.Oracle)
             foreach (var a in actions.Where(a => a.Set != null).SelectMany(a => a.Set!))
                 if (on.Exists(x => Uses(x, target.Slot, t.Columns[a.Column].Name))) throw Err.Make("42809", $"Columns referenced in the ON Clause cannot be updated: {t.Columns[a.Column].Name}", s.Pos).As(38104);
-        return (new MergePlan(t, op, target.Slot, actions, [.. from.Sources.Select(f => f.Slot)]) { Output = _dialect.Postgres || _dialect.Oracle || _dialect.Duck || _dialect.Firebird ? Returning(s, t, from.Sources) : Output(s, t, only) }, t);
+        return (new MergePlan(t, op, target.Slot, actions, [.. from.Sources.Select(f => f.Slot)]) { Output = _dialect.Postgres || _dialect.Oracle || _dialect.Duck || _dialect.Firebird ? Returning(s, t, from.Sources, written) : Output(s, t, only) }, t);
     }
 }
 

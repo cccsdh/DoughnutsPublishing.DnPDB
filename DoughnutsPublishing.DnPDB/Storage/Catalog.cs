@@ -17,7 +17,7 @@ internal sealed record ColumnDef(string Name, SqlType Type)
     /// <summary>Whether SHOW says that a generated value is stored. In Oracle, whether NULL gives the default, too.</summary>
     public bool Stored { get; init; }
     public string? Comment { get; init; }
-    /// <summary>In DuckDB, such as NOCASE.</summary>
+    /// <summary>In DuckDB, such as NOCASE. In Firebird, the character set it was given.</summary>
     public string? Collation { get; init; }
     /// <summary>In Oracle, whether only statements that name it see it.</summary>
     public bool Invisible { get; init; }
@@ -96,6 +96,8 @@ internal sealed record TableDef(int Id, string Schema, string Name, ColumnDef[] 
             row = Dialect.Own(row);
             if (Dialect.Duck && (_collated ??= Array.Exists(Columns, c => c.Collation != null)) == true)
                 for (var i = 0; i < Columns.Length; i++) if (Columns[i].Collation?.Contains("NOCASE", StringComparison.OrdinalIgnoreCase) == true) row[i] = row[i].Marked(SqlValue.NoCase);
+            if (Dialect.Firebird && (_collated ??= Array.Exists(Columns, c => c.Type.Variant >= Variant.Unicode)) == true)
+                for (var i = 0; i < Columns.Length; i++) if (Columns[i].Type.Variant >= Variant.Unicode) row[i] = row[i].Marked(FirebirdText.MarkOf(Columns[i].Type.Variant));
             return row;
         }
         var marks = _marks ??= Array.ConvertAll(Columns, c => MySqlText.MarkOf(c.Type));
@@ -211,6 +213,7 @@ internal sealed record RoutineDef(string Schema, string Name, string Sql)
 /// <summary>
 /// What DuckDB knows besides tables, views and sequences: types (Y) and macros (M, and F for those with rows), with their text. For everything else,
 /// by the kinds T, V, I, S, N and G, there is one of these too, with its comment, the number of its creation, and for a table the types it uses.
+/// In Firebird, these are exceptions (X) with their messages, collations (L), comments (C), and for views (V) and sequences (G) the order of their creation.
 /// </summary>
 internal sealed record DuckDef(string Schema, char Kind, string Name, string Sql, string? Comment, long Made)
 {
@@ -231,7 +234,11 @@ internal sealed record RoutineSet(string Schema, string Name, RoutineDef[] All);
 internal sealed record SynonymDef(string Schema, string Name, string Target, string TargetName);
 
 /// <summary>A type with fewer values than the one it is made of. In its checks, VALUE is the value.</summary>
-internal sealed record DomainDef(string Schema, string Name, SqlType Type, bool NotNull, string? Default, CheckDef[] Checks);
+internal sealed record DomainDef(string Schema, string Name, SqlType Type, bool NotNull, string? Default, CheckDef[] Checks)
+{
+    /// <summary>In Firebird, its character set.</summary>
+    public string? Charset { get; init; }
+}
 
 /// <summary>A procedure is kept as the statement that made it.</summary>
 internal sealed record ProcedureDef(string Schema, string Name, string Sql)
@@ -375,8 +382,8 @@ internal sealed class Catalog
     public bool HasRoutines => _hasRoutines ??= _objects.Values.Any(o => o is RoutineSet);
     public IEnumerable<RoutineDef> AllRoutines => _objects.Values.OfType<RoutineSet>().OrderBy(r => (r.Schema, r.Name)).SelectMany(r => r.All);
 
-    /// <summary>In DuckDB, a sequence can have the name of a table.</summary>
-    public string SequenceName(string name) => Dialect.Duck ? "\0q:" + name : name;
+    /// <summary>In DuckDB and Firebird, a sequence can have the name of a table.</summary>
+    public string SequenceName(string name) => Dialect.Duck || Dialect.Firebird ? "\0q:" + name : name;
     public DuckDef? Duck(char kind, string schema, string name) => Find(schema, DuckDef.Key(kind, name)) as DuckDef;
     public IEnumerable<DuckDef> Ducks(char kind) => _objects.Values.OfType<DuckDef>().Where(d => d.Kind == kind).OrderBy(d => d.Made);
     private long? _lastMade;

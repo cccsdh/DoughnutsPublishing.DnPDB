@@ -64,7 +64,7 @@ internal sealed partial class Parser
             Expect("UPDATE");
             if (Try("OF")) Separated(() => QualifiedName("a column name"));
         }
-        if (Try("WITH")) { Expect("LOCK"); if (Try("SKIP")) Expect("LOCKED"); }
+        if (Is("WITH") && IsAt(1, "LOCK")) { _i += 2; if (Try("SKIP")) Expect("LOCKED"); }
         if (Try("OPTIMIZE")) { Expect("FOR"); if (!Try("ALL")) Expect("FIRST"); Expect("ROWS"); }
         return new Query(body) { With = with, Recursive = recursive, OrderBy = order, Offset = offset, Fetch = fetch };
     }

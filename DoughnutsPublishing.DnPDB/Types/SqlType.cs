@@ -67,7 +67,9 @@ internal enum Variant : byte
     /// <summary>VARIANT of DuckDB, which is JSON here.</summary>
     Dynamic,
     /// <summary>DECIMAL of Firebird, whose NUMERIC has no mark, and what comes from literals and whole numbers, such as INT128.</summary>
-    Decimal, Scaled
+    Decimal, Scaled,
+    /// <summary>Strings of Firebird with another collation than by character: by language, and without regard to case, and to accents as well.</summary>
+    Unicode, UnicodeNoCase, UnicodeNoAccent
 }
 
 /// <summary>The values of a type made with CREATE TYPE, each with the number by which it sorts. Two are the same type if their names are.</summary>

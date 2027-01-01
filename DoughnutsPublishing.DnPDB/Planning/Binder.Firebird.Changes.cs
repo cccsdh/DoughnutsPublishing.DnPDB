@@ -11,18 +11,24 @@ internal sealed partial class Binder
     /// <summary>The row that UPDATE OR INSERT brings, whose columns nobody sees.</summary>
     private const string Brought = "$BROUGHT";
 
-    private (ChangePlan, TableDef) ChangeFb(ChangeStatement s, Cte_? ctes) => Bound(s is InsertStatement { Matching: { } keys } i ? Merged(i, keys) : s, ctes);
+    private (ChangePlan, TableDef) ChangeFb(ChangeStatement s, Cte_? ctes)
+    {
+        var (table, deletes) = s switch { InsertStatement i => (i.Table, false), UpdateStatement u => (u.Table, false), DeleteStatement d => (d.Table, true), _ => (((MergeStatement)s).Table, false) };
+        return GuardedOra(table, deletes, s.Pos, () => Bound(s is InsertStatement { Matching: { } keys } i ? Merged(i, keys) : s, ctes));
+    }
 
     // UPDATE OR INSERT is a MERGE with one row. NULL matches NULL
     private MergeStatement Merged(InsertStatement s, List<string> keys)
     {
         var view = ViewOf(s.Table);
-        var t = view == null ? Table(s.Table, s.Pos) : Written(view, s.Pos).Table;
-        var columns = s.Columns ?? [.. Targets(t, null, s.Pos).Select(i => t.Columns[i].Name)];
+        var written = view == null ? null : Written(view, s.Pos);
+        var t = written?.Table ?? Table(s.Table, s.Pos);
+        string NameOf(int column) => written == null ? t.Columns[column].Name : Array.IndexOf(written.Origins, column) is >= 0 and var i ? written.Cols[i].Name : "";
+        var columns = s.Columns ?? (written != null ? [.. written.Cols.Select(c => c.Name)] : [.. Targets(t, null, s.Pos).Select(i => t.Columns[i].Name)]);
         var values = ((ValuesBody)s.Source!.Body).Rows[0];
         if (columns.Count != values.Count) throw Err.Make("42601", $"count of column list and variable list do not match: {columns.Count} and {values.Count}", s.Pos);
         var primary = keys.Count == 0;
-        if (primary) keys = t.PrimaryKey is { } key ? [.. key.Columns.Select(i => t.Columns[i].Name)] : throw FirebirdErrors.Wrong("Primary key required on table " + t.Name, s.Pos);
+        if (primary) keys = t.PrimaryKey is { } key ? [.. key.Columns.Select(NameOf)] : throw FirebirdErrors.Wrong("Primary key required on table " + t.Name, s.Pos);
         var items = values.Select((e, i) => new SelectItem(e is DefaultExpr ? new LiteralExpr(SqlValue.Null, SqlType.Null) : e, "$" + i, false, null, s.Pos)).ToList();
         Expr? on = null;
         foreach (var k in keys)
@@ -43,6 +49,24 @@ internal sealed partial class Binder
         ColumnExpr Column(string table, string name) => new([table, name]) { Pos = s.Pos };
     }
 
+    private static DnpDbException ReadOnlyFb(string column, int position) => Err.Make("42000", $"attempted update of read-only column {column}", position).As(335544359);
+
+    // The rows of a table under the names that a view gives its columns
+    private Source ThroughFb(WrittenView v, string? alias) => new(alias ?? v.Def.Name, null, NewSlot(), ShownFb(v));
+    private Col[] ShownFb(WrittenView v) => [.. ColsOf(v.Table).Select((c, i) => c with { Name = Array.IndexOf(v.Origins, i) is >= 0 and var at ? v.Cols[at].Name : $"\u0001{i}" })];
+
+    // MERGE only meets the rows that the view shows
+    private void LimitFb(ViewDef v, int slot, List<X> conditions)
+    {
+        var s = (SelectBody)v.Query(_dialect).Body;
+        var from = (NamedTable)s.From[0];
+        var below = ViewOf(from.Name);
+        var cols = below != null ? ShownFb(Written(below, -1)) : ColsOf(Table(from.Name));
+        var scope = new Scope(null, null) { Sources = [new Source(from.Alias ?? from.Name.Name, null, slot, cols)], Place = "WHERE" };
+        if (s.Where != null) Split(Condition(s.Where, scope, "WHERE"), conditions);
+        if (below != null) LimitFb(below, slot, conditions);
+    }
+
     // ORDER BY and ROWS of UPDATE and DELETE
     private Op SomeFb(Op op, ChangeStatement s, Scope scope)
     {
@@ -57,13 +81,13 @@ internal sealed partial class Binder
 
     private X NextFb(NextValueExpr n, Scope scope)
     {
-        var s = Find<SequenceDef>(n.Sequence) ?? throw Err.Make("HY000", $"invalid request BLR: generator {n.Sequence.Name} is not defined", n.Pos).As(335544343);
-        var (schema, name) = (s.Schema, s.Name);
-        if (n.Step == null) return new XCall($"NEXT VALUE FOR {name}", SqlType.BigInt, [], (c, _) => SqlValue.Int(Now(c).State.Move(Now(c).Increment) - Now(c).Increment), true, true);
+        var (schema, name) = (_dialect.DefaultSchema, root.Catalog.SequenceName(n.Sequence.Name));
+        if (root.Catalog.Find(schema, name) is not SequenceDef) throw Err.Make("HY000", $"invalid request BLR: generator {n.Sequence.Name} is not defined", n.Pos).As(335544343);
+        if (n.Step == null) return new XCall($"NEXT VALUE FOR {n.Sequence.Name}", SqlType.BigInt, [], (c, _) => SqlValue.Int(Now(c).State.Move(Now(c).Increment) - Now(c).Increment), true, true);
         // The number that stands there is the one given last
-        return new XCall($"GEN_ID {name}", SqlType.BigInt, [ToFb(Bind(n.Step, scope), SqlType.BigInt)], (c, v) => SqlValue.Int(unchecked(Now(c).State.Move(v[0].Bits) - Now(c).Increment)), true, true);
+        return new XCall($"GEN_ID {n.Sequence.Name}", SqlType.BigInt, [ToFb(Bind(n.Step, scope), SqlType.BigInt)], (c, v) => SqlValue.Int(unchecked(Now(c).State.Move(v[0].Bits) - Now(c).Increment)), true, true);
 
-        SequenceDef Now(Ctx c) => c.Root.Catalog.Find(schema, name) as SequenceDef ?? throw Err.Make("42704", $"generator {name} is not defined");
+        SequenceDef Now(Ctx c) => c.Root.Catalog.Find(schema, name) as SequenceDef ?? throw Err.Make("42704", $"generator {n.Sequence.Name} is not defined");
     }
 
     // ---- Aggregates
@@ -90,7 +114,7 @@ internal sealed partial class Binder
     public X Equal(X l, X r) { (l, r) = MatchFb(l, r); return new XSame(l, r); }
 
     /// <summary>A result compares as the string it was made of.</summary>
-    public X Like(X from, X made) => new XMarked(made, from is XMarked m ? m.Mark : SqlValue.Padded);
+    public X Like(X from, X made) => new XMarked(made, MarkFb(from));
 
     private X? DbKeyFb(ColumnExpr e, Scope scope)
     {

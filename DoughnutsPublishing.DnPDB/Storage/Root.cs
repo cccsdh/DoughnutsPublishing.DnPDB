@@ -210,8 +210,8 @@ internal sealed class TableData
         foreach (var i in Indexes) i?.Clear();
     }
 
-    // Whether NULL makes a key differ from all others. In Oracle, only one that is NULL as a whole does.
-    private bool Escapes(IndexDef index, SqlValue[] key) => index.NullsDistinct && HasNull(key) && !(Def.Dialect.Oracle && Array.Exists(key[..^1], v => !v.IsNull));
+    // Whether NULL makes a key differ from all others. In Oracle and Firebird, only one that is NULL as a whole does.
+    private bool Escapes(IndexDef index, SqlValue[] key) => index.NullsDistinct && HasNull(key) && !((Def.Dialect.Oracle || Def.Dialect.Firebird) && Array.Exists(key[..^1], v => !v.IsNull));
 
     private static bool HasNull(SqlValue[] key)
     {
@@ -236,6 +236,12 @@ internal sealed class TableData
             return Err.Make("23505", $"Constraint Error: Duplicate key \"{string.Join(", ", texts)}\" violates {(index.Primary ? "primary key" : "unique")} constraint.").For(Def, index.Name);
         }
         var what = index.Primary ? "primary key" : index.Constraint ? "unique constraint" : "unique index";
+        if (Def.Dialect.Firebird)
+        {
+            var key = string.Join(", ", index.Columns.Select(c => $"\"{(Def.Columns[c].Hidden ? "<expression>" : Def.Columns[c].Name)}\" = {(row[c].IsNull ? "NULL" : row[c].Kind == Kind.String ? $"'{row[c]}'" : row[c].ToString())}"));
+            return index.Constraint ? Err.Make("23505", $"violation of PRIMARY or UNIQUE KEY constraint \"{index.Name}\" on table \"{Def.Name}\". Problematic key value is ({key})").For(Def, index.Name)
+                : Err.Make("23505", $"attempt to store duplicate value (visible to active transactions) in unique index \"{index.Name}\". Problematic key value is ({key})").For(Def, index.Name).As(335544349);
+        }
         return Err.Make("23505", $"Duplicate value ({values}) for {what} \"{index.Name}\" of table \"{Def.Name}\".").For(Def, index.Name, Def.Dialect.Oracle ? string.Join(",", index.Columns.Select(c => Def.Columns[c].Name)) : null);
     }
 }

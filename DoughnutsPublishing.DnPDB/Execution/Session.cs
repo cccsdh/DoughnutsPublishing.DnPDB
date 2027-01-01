@@ -416,7 +416,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
         if (_tx == null) return;
         if (Doomed && (Dialect.Postgres || Dialect.Duck)) { Rollback(); return; }
         if (Dialect.Postgres) FinishPg();
-        if (Dialect.Oracle) FinishOra();
+        if (Dialect.Oracle || Dialect.Firebird) FinishOra();
         try
         {
             if (_tx.Work != null) database.Commit(_tx.Work, _tx.Log);
@@ -643,7 +643,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 if (s is TruncateStatement) root.Truncated = true;
                 result = new StatementResult(s is CreateTableStatement { As: not null } && !Dialect.Oracle && !Dialect.Duck ? count : -1);
             }
-            if (_tx == null && root.Temporary != null && (Dialect.Postgres || Dialect.Oracle)) EndTemporary(root);
+            if (_tx == null && root.Temporary != null && (Dialect.Postgres || Dialect.Oracle || Dialect.Firebird)) EndTemporary(root);
             if (_tx == null && Dialect.Oracle && root.Catalog.Refreshes) root = new Ddl(Context(root, null, [], deadline, cancel)).RefreshAll();
             if (_tx == null) database.Commit(root, log);
             else
@@ -651,7 +651,7 @@ internal sealed partial class Session(Database database, int lockTimeout, bool s
                 _tx.Work = root.Temporary == null ? root : root.With(null);
                 _tx.Log = log;
             }
-            if (_temporary != null || Dialect.Postgres || Dialect.MySql || Dialect.Oracle || Dialect.Duck) _temporary = root.Temporary;
+            if (_temporary != null || Dialect.Postgres || Dialect.MySql || Dialect.Oracle || Dialect.Duck || Dialect.Firebird) _temporary = root.Temporary;
             return result;
         }
         catch (Exception ex)

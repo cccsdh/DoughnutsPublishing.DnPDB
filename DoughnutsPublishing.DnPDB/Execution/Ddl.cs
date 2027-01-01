@@ -16,6 +16,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
         if (Catalog.Dialect.MySql && RunMy(s) is { } own) return (_root, own);
         if (Catalog.Dialect.Oracle && RunOra(s) is { } theirs) return (_root, theirs);
         if (Catalog.Dialect.Duck && RunDuck(s) is { } duck) return (_root, duck);
+        if (Catalog.Dialect.Firebird && RunFb(s) is { } fire) return (_root, fire);
         switch (s)
         {
             case CreateSchemaStatement x:
@@ -133,7 +134,8 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
             broken = false;
             foreach (var v in Catalog.Views)
             {
-                try { new Binder(_root, v.Path ?? v.Schema, [], false).Query(v.Query(Catalog.Dialect), null, null); }
+                // Each session has temporary tables of its own, which follow what is defined here
+                try { new Binder(Catalog.Dialect.Firebird ? _root.With(null) : _root, v.Path ?? v.Schema, [], false).Query(v.Query(Catalog.Dialect), null, null); }
                 catch (DnpDbException ex)
                 {
                     if (!cascade) throw Err.Make("2BP01", $"View {v.Schema}.{v.Name} depends on this: {ex.Message}");
@@ -482,7 +484,9 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
         {
             SqlValue[] wide = [.. row[..^1], SqlValue.Null, row[^1]];
             if (column.Generated == null && (!Catalog.Dialect.TSql || !column.Nullable || a.Column.WithValues)) wide[at] = TableRules.Default(rc, probe, at);
-            rules.Finish(rc, def, wide);
+            // In Firebird, rows that exist pass no check
+            if (Catalog.Dialect.Firebird) rules.Compute(rc, def, wide);
+            else rules.Finish(rc, def, wide);
             return wide;
         }, identity);
         foreach (var k in a.Column.Constraints)
@@ -665,7 +669,7 @@ internal sealed partial class Ddl(Ctx c, Root? temporary = null)
                     Catalog.Dialect.Own(next);
                     return next;
                 });
-                CheckRows(Catalog.Table(t.Id));
+                if (!Catalog.Dialect.Firebird) CheckRows(Catalog.Table(t.Id));
                 CheckViews(false);
                 if (a.Nullable is { } nullable && nullable != x.Nullable && x.Identity == null)
                 {

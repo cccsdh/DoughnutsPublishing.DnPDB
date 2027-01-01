@@ -360,12 +360,19 @@ internal static class FirebirdText
         "WIN1250", "WIN1251", "WIN1252", "WIN1253", "WIN1254", "BIG_5", "GB_2312", "WIN1255", "WIN1256", "WIN1257", "KOI8R", "KOI8U", "WIN1258", "TIS620", "GBK", "CP943C", "GB18030"
     ];
 
-    /// <summary>How strings of a collation compare. Those that only order otherwise are as they are without one.</summary>
-    public static short MarkOf(string collation) => collation switch
+    /// <summary>A string in upper case, and perhaps without its accents.</summary>
+    public static string Folded(string s, bool accents)
     {
-        _ when collation.EndsWith("_CI_AI") => SqlValue.MySql | SqlValue.Padded,
-        _ when collation.EndsWith("_CI") => SqlValue.MySql | SqlValue.Accents | SqlValue.Padded,
-        "UNICODE" => SqlValue.MySql | SqlValue.Accents | SqlValue.Case | SqlValue.Padded,
+        if (accents) s = string.Concat(s.Normalize(System.Text.NormalizationForm.FormD).Where(ch => char.GetUnicodeCategory(ch) != UnicodeCategory.NonSpacingMark)).Normalize();
+        return s.ToUpperInvariant();
+    }
+
+    /// <summary>How strings of a collation compare. Those that only order otherwise are as they are without one.</summary>
+    public static short MarkOf(Variant collation) => collation switch
+    {
+        Variant.UnicodeNoAccent => SqlValue.MySql | SqlValue.Padded,
+        Variant.UnicodeNoCase => SqlValue.MySql | SqlValue.Accents | SqlValue.Padded,
+        Variant.Unicode => SqlValue.MySql | SqlValue.Accents | SqlValue.Case | SqlValue.Padded,
         _ => SqlValue.Padded
     };
 }

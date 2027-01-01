@@ -132,7 +132,7 @@ internal sealed partial class Binder(Root root, string schema, SqlType[] paramet
     public T? Find<T>(ObjectName name) where T : class =>
         _dialect.Duck ? FindDuck(name) as T :
         name.Database != null && !Same(name.Database, root.Catalog.Called) ? null :
-        _dialect.Oracle ? FindOra(name) as T : _dialect.Postgres ? FindPg(name) as T : _dialect.MySql && root.Temporary != null && (name.Schema == null || root.Catalog.SameSchema(name.Schema, _dialect.DefaultSchema)) && Temporary(name.Name) is T own ? own : _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
+        _dialect.Oracle ? FindOra(name) as T : _dialect.Postgres ? FindPg(name) as T : (_dialect.MySql || _dialect.Firebird) && root.Temporary != null && (name.Schema == null || root.Catalog.SameSchema(name.Schema, _dialect.DefaultSchema)) && Temporary(name.Name) is T own ? own : _dialect.TSql && Parser.IsTemporary(name.Name) ? Temporary(name.Name) as T :
         (name.Schema != null ? root.Catalog.Find(name.Schema, name.Name) : root.Catalog.Find(schema, name.Name) ?? (_dialect.MySql || _dialect.Oracle ? null : root.Catalog.Find(_dialect.DefaultSchema, name.Name))) as T;
 
     public TableDef Table(ObjectName name, int position = -1)
