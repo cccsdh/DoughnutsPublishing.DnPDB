@@ -399,11 +399,11 @@ internal static class MySqlFunctions
             case "VERSION": Need(0); return new XConst(SqlValue.Str("9.7.0"), SqlType.VarChar);
             case "USER" or "CURRENT_USER" or "SESSION_USER" or "SYSTEM_USER": return new XConst(SqlValue.Str(f.Name == "CURRENT_USER" ? "root@%" : "root@localhost"), SqlType.VarChar);
             case "CURRENT_ROLE": return new XConst(SqlValue.Str("NONE"), SqlType.VarChar);
-            case "CONNECTION_ID": Need(0); return Session(SqlType.BigInt, c => SqlValue.Int(c.Session.ConnectionId));
+            case "CONNECTION_ID": Need(0); return Session(MySqlText.UnsignedLong, c => SqlValue.Dec(c.Session.ConnectionId));
             case "LAST_INSERT_ID":
                 Need(0, 1);
-                if (a.Length == 0) return Session(SqlType.BigInt, c => SqlValue.Int(c.Session.LastInsertId));
-                return new XCall("LAST_INSERT_ID", SqlType.BigInt, [I(0)], (c, v) => { c.Session.LastInsertId = v[0].IsNull ? 0 : v[0].Bits; return v[0]; }, false, true);
+                if (a.Length == 0) return Session(MySqlText.UnsignedLong, c => SqlValue.Dec((ulong)c.Session.LastInsertId));
+                return new XCall("LAST_INSERT_ID", MySqlText.UnsignedLong, [I(0)], (c, v) => { c.Session.LastInsertId = v[0].IsNull ? 0 : v[0].Bits; return v[0].IsNull ? v[0] : SqlValue.Dec((ulong)v[0].Bits); }, false, true);
             case "ROW_COUNT": Need(0); return Session(SqlType.BigInt, c => SqlValue.Int(c.Session.RowCount));
             case "FOUND_ROWS": Need(0); return Session(SqlType.BigInt, c => SqlValue.Int(c.Session.FoundRows));
             case "SLEEP": Need(1); return new XCall("SLEEP", SqlType.BigInt, [N(0)], (c, v) => { c.Cancel.WaitHandle.WaitOne(TimeSpan.FromSeconds(Math.Clamp(v[0].AsDouble, 0, 86400))); return SqlValue.Int(0); }, true, true);

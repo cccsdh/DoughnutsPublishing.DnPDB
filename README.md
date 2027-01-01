@@ -12,6 +12,8 @@ A small SQL database for local development and tests, written entirely in .NET. 
 
 All need .NET 10.
 
+**[User guide](https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/docs/guide.md)**: tests for SQL Server, PostgreSQL, MySQL, Oracle, Db2, DuckDB and Firebird, with and without Entity Framework Core
+
 ## ADO.NET
 
 ```csharp
@@ -143,7 +145,7 @@ var options = new DbContextOptionsBuilder<LibraryContext>().UseDnPDB(mine.Connec
 
 ## SQL
 
-Joins, `LATERAL`, `WITH RECURSIVE`, window functions, `GROUPING SETS`, `MERGE`, SQL/JSON, sequences, identity and generated columns, foreign keys with actions, `INFORMATION_SCHEMA`, and `SELECT ... FROM FINAL TABLE (INSERT ...)` to get generated values. [docs/conformance.md](docs/conformance.md) lists each ISO feature, what is missing, and the extensions.
+Joins, `LATERAL`, `WITH RECURSIVE`, window functions, `GROUPING SETS`, `MERGE`, SQL/JSON, sequences, identity and generated columns, foreign keys with actions, `INFORMATION_SCHEMA`, and `SELECT ... FROM FINAL TABLE (INSERT ...)` to get generated values. [docs/conformance.md](https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/docs/conformance.md) lists each ISO feature, what is missing, and the extensions.
 
 Without a dialect, other databases' syntax is an error that names the ISO form: `FETCH FIRST n ROWS ONLY` rather than `LIMIT` or `TOP`, `LOCALTIMESTAMP` rather than `GETDATE()`. Errors are `DnpDbException`, with the ISO `SqlState` and the line and column.
 
@@ -167,7 +169,7 @@ The database then takes the other one's syntax, functions and schema scripts, an
 - **DuckDB:** `FROM` first, `SELECT * EXCLUDE`, `GROUP BY ALL`, `PIVOT`, lists, structs and maps with lambdas, macros, and CSV and JSON files in queries, `COPY` and `EXPORT DATABASE`; `NULL` sorts last, and the messages are those of DuckDB.
 - **Firebird:** `FIRST` and `SKIP`, `RETURNING`, `UPDATE OR INSERT`, domains, all of PSQL with procedures, functions, packages and triggers, `EXECUTE BLOCK`, `SET TERM`, and the `RDB$` tables.
 
-Your code still opens a `DnpDbConnection`. [docs/dialects.md](docs/dialects.md) has the details and the limits.
+Your code still opens a `DnpDbConnection`. [docs/dialects.md](https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/docs/dialects.md) has the details and the limits, and the [user guide](https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/docs/guide.md) a worked example for each.
 
 ## Limits
 

@@ -2,7 +2,7 @@
 
 <p>Tests that touch a database usually force a choice. You can run a real database server, and wait for it to install or for its container to start. Or you can swap in a fake that ignores foreign keys, and find the mistake later.</p>
 
-<p><strong>DnPDB</strong> is a third option: a small relational database written entirely in .NET, which runs inside your own process. You add a NuGet package and open a connection. It speaks standard SQL, works with ADO.NET and Entity Framework Core 10, and is free under the MIT License.</p>
+<p><strong>DnPDB</strong> is a third option: a small relational database written entirely in .NET, which runs inside your own process. You add a NuGet package and open a connection. It speaks standard SQL, can stand in for SQL Server, PostgreSQL, MySQL, Oracle, Db2, DuckDB or Firebird, works with ADO.NET and Entity Framework Core 10, and is free under the MIT License.</p>
 
 <!--more-->
 
@@ -102,6 +102,49 @@ public void HalfPrice_HalvesThePrice()
 
 <p>Tests can run in parallel, in any order, with nothing to clean up. On a build server there is no database service to configure either: if it can run <code>dotnet test</code>, it can run these tests.</p>
 
+<h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">Stand in for the database you really use</h2>
+
+<p>Most applications do not run on standard SQL alone. They have T-SQL procedures, PostgreSQL upserts or Oracle packages, and those are the parts that most need a test. So DnPDB can now take on the SQL of seven other databases. Add <code>Dialect=</code> to the connection string:</p>
+
+<pre style="margin:1em 0;padding:16px;overflow-x:auto;white-space:pre;border-radius:8px;font:14px/1.5 Consolas,Menlo,monospace;background:#12302f;color:#eaf6f4;"><code>[TestMethod]
+public void AnOrderNeedsAPositiveTotal()
+{
+    using var db = new DnpDbConnection(
+        "Database=:memory:;Dialect=SQLSERVER");
+    db.Open();
+    db.Execute("""
+        CREATE TABLE Orders (
+            Id    INT IDENTITY PRIMARY KEY,
+            Total MONEY NOT NULL CHECK (Total &gt; 0))
+        """);
+
+    var error = Assert.ThrowsExactly&lt;DnpDbException&gt;(() =&gt;
+        db.Execute("INSERT INTO Orders (Total) VALUES (0)"));
+
+    // SQL Server's number for a broken CHECK
+    Assert.AreEqual(547, error.Number);
+}</code></pre>
+
+<p>That is SQL Server’s syntax, and SQL Server’s error number. These are the dialects:</p>
+
+<div style="overflow-x:auto;"><table style="border-collapse:collapse;width:100%;"><tr><th style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;">Your database</th><th style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;">Dialect</th><th style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;">Some of what runs</th></tr>
+<tr><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;">SQL Server</td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>SQLSERVER</code></td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>TOP</code>, <code>MERGE</code>, <code>GO</code>, T-SQL batches and stored procedures</td></tr>
+<tr><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;">PostgreSQL</td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>POSTGRESQL</code></td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>ON CONFLICT</code>, <code>jsonb</code>, arrays, PL/pgSQL with triggers</td></tr>
+<tr><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;">MySQL</td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>MYSQL</code></td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>ON DUPLICATE KEY UPDATE</code>, <code>ENUM</code>, JSON, procedures and triggers</td></tr>
+<tr><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;">Oracle</td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>ORACLE</code></td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>CONNECT BY</code>, <code>ROWNUM</code>, PL/SQL with packages and triggers</td></tr>
+<tr><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;">Db2</td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>DB2</code></td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>CURRENT DATE + 1 MONTH</code>, <code>WITH UR</code>, scripts from <code>db2look</code></td></tr>
+<tr><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;">DuckDB</td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>DUCKDB</code></td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>GROUP BY ALL</code>, lists and structs, CSV and JSON files</td></tr>
+<tr><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;">Firebird</td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>FIREBIRD</code></td><td style="padding:6px 10px;border-bottom:1px solid #c9dcda;text-align:left;vertical-align:top;"><code>UPDATE OR INSERT</code>, domains, PSQL with packages and triggers</td></tr></table></div>
+
+<p>A dialect is more than syntax. Where databases give different answers to the same question, DnPDB gives the one of yours. To SQL Server and MySQL <code>'a' = 'A'</code> is true, to Oracle an empty string is <code>NULL</code>, and in PostgreSQL an error stops the transaction until you roll it back. The test scripts of every dialect were compared with the real database.</p>
+
+<p>Entity Framework Core works with all of them:</p>
+
+<pre style="margin:1em 0;padding:16px;overflow-x:auto;white-space:pre;border-radius:8px;font:14px/1.5 Consolas,Menlo,monospace;background:#12302f;color:#eaf6f4;"><code>var options = new DbContextOptionsBuilder&lt;BakeryContext&gt;()
+    .UseDnPDB("Database=test;Dialect=POSTGRESQL").Options;</code></pre>
+
+<p>Your code still opens a <code>DnpDbConnection</code>, because DnPDB is not a server that <code>SqlConnection</code> could connect to. The <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/docs/guide.md">user guide</a> shows how to arrange that, with tested examples for each database, with and without Entity Framework Core.</p>
+
 <h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">Develop with Entity Framework Core</h2>
 
 <p>In an application, register DnPDB like any other provider:</p>
@@ -109,7 +152,7 @@ public void HalfPrice_HalvesThePrice()
 <pre style="margin:1em 0;padding:16px;overflow-x:auto;white-space:pre;border-radius:8px;font:14px/1.5 Consolas,Menlo,monospace;background:#12302f;color:#eaf6f4;"><code>services.AddDbContext&lt;BakeryContext&gt;(options =&gt;
     options.UseDnPDB("File=bakery.db"));</code></pre>
 
-<p>LINQ queries, <code>SaveChanges</code>, bulk updates, transactions, migrations and scaffolding all work. DnPDB passes 8,554 of the tests that Microsoft wrote for EF Core providers and fails none; 42 are skipped. The <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/docs/conformance.md#entity-framework-core-conformance">conformance page</a> explains which, and why.</p>
+<p>LINQ queries, <code>SaveChanges</code>, bulk updates, transactions, migrations and scaffolding all work. With standard SQL, DnPDB passes 8,554 of the tests that Microsoft wrote for EF Core providers and fails none; 42 are skipped. With some dialects a few fail, mostly because that database stores times with fewer decimals. The <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/docs/conformance.md#entity-framework-core-conformance">conformance page</a> explains which, and why.</p>
 
 <h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">Share it between programs</h2>
 
@@ -138,7 +181,7 @@ Glazed   | 2026-12-01 | 40       | 40
 Glazed   | 2026-12-02 | 25       | 65
 Jam      | 2026-12-02 | 60       | 60</pre>
 
-<p>Other databases’ own syntax does not run, but the error tells you what to write instead. This is the answer to <code>SELECT doughnut FROM sale LIMIT 1</code>:</p>
+<p>Without a dialect, other databases’ own syntax does not run, but the error tells you what to write instead. This is the answer to <code>SELECT doughnut FROM sale LIMIT 1</code>:</p>
 
 <pre style="margin:1em 0;padding:16px;overflow-x:auto;white-space:pre;border-radius:8px;font:14px/1.5 Consolas,Menlo,monospace;background:#eaf6f4;color:#12302f;">Unexpected 'LIMIT'. ISO SQL limits rows with OFFSET n ROWS
 FETCH FIRST m ROWS ONLY. (line 1, column 27)</pre>
@@ -170,11 +213,12 @@ FETCH FIRST m ROWS ONLY. (line 1, column 27)</pre>
 <ul><li><strong>Users, permissions or encryption.</strong> It has none.</li>
 <li><strong>More data than fits in memory.</strong> All data is in memory while a database is open, also with a file.</li>
 <li><strong>Many writers at once.</strong> One transaction writes at a time. Readers never wait.</li>
-<li><strong>Stored procedures, triggers, T-SQL or PL/pgSQL.</strong> Test those parts against the real database.</li></ul>
+<li><strong>Every feature of your production database.</strong> A dialect covers most of the SQL, not all, and nothing about speed, locks or permissions. Keep <a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/docs/guide.md#what-to-test-on-the-real-database">a few tests</a> against the real one.</li></ul>
 
 <h2 style="margin:1.6em 0 .5em;font-size:22px;line-height:1.25;font-weight:bold;text-transform:none;letter-spacing:normal;color:#12302f;">Try it</h2>
 
 <ul><li><a href="https://cccsdh.github.io/DoughnutsPublishing.DnPDB/">Website</a>, with more examples</li>
+<li><a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/blob/main/docs/guide.md">User guide</a>, with examples for each database</li>
 <li><a href="https://www.nuget.org/packages/DoughnutsPublishing.DnPDB">Package on NuGet</a></li>
 <li><a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB">Source on GitHub</a></li>
 <li><a href="https://github.com/cccsdh/DoughnutsPublishing.DnPDB/issues">Report a problem or ask for something</a></li></ul>

@@ -11,5 +11,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="DoughnutsPublishing.DnPDB.Tests" />
     <None Include="..\README.md" Pack="true" PackagePath="\" Condition="Exists('..\README.md')" />
+    <!-- The other packages depend on this one, or are a tool -->
+    <None Include="..\docs\guide.md;..\docs\dialects.md;..\docs\conformance.md" Pack="true" PackagePath="docs\" />
   </ItemGroup>
 </Project>
